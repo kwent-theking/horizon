@@ -12,7 +12,8 @@ concurrency:
   cancel-in-progress: true
 jobs:
   quick:
-    if: ${{ github.event_name == 'push' && startsWith(github.event.head_commit.message, 'ci: quick checks') }}
+    if: >-
+      ${{ github.event_name == 'push' && startsWith(github.event.head_commit.message, 'ci: quick checks') }}
     permissions:
       contents: read
     runs-on: ubuntu-latest
@@ -56,7 +57,8 @@ jobs:
           path: ${{ runner.temp }}/focused/
           retention-days: 7
   test:
-    if: ${{ github.event_name != 'push' || !startsWith(github.event.head_commit.message, 'ci: quick checks') }}
+    if: >-
+      ${{ github.event_name != 'push' || !startsWith(github.event.head_commit.message, 'ci: quick checks') }}
     runs-on: ubuntu-latest
     timeout-minutes: 150
     steps:
@@ -177,7 +179,8 @@ jobs:
           done
           exit $fail
   windows-exe:
-    if: ${{ github.event_name != 'push' || !startsWith(github.event.head_commit.message, 'ci: quick checks') }}
+    if: >-
+      ${{ github.event_name != 'push' || !startsWith(github.event.head_commit.message, 'ci: quick checks') }}
     runs-on: windows-latest
     timeout-minutes: 150
     steps:
@@ -200,7 +203,8 @@ jobs:
             target/fast/horizon-prepare.exe
           retention-days: 7
   launcher:
-    if: ${{ github.event_name != 'push' || !startsWith(github.event.head_commit.message, 'ci: quick checks') }}
+    if: >-
+      ${{ github.event_name != 'push' || !startsWith(github.event.head_commit.message, 'ci: quick checks') }}
     runs-on: windows-latest
     timeout-minutes: 120
     steps:
