@@ -1,0 +1,35 @@
+name: Horizon Windows launcher smoke
+on:
+  push:
+    branches: [ci/proto-d]
+permissions:
+  actions: read
+  contents: read
+jobs:
+  launcher:
+    runs-on: windows-latest
+    timeout-minutes: 8
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: horizon-friends-launcher
+          path: launcher/target/release
+          github-token: ${{ github.token }}
+          run-id: 46192288832
+      - name: start the Windows friends launcher
+        shell: bash
+        run: |
+          set -euo pipefail
+          launcher=launcher/target/release/horizon-friends-launcher.exe
+          smoke_dir=$(mktemp -d)
+          trap 'rm -f -- "$smoke_dir/config.json" "$smoke_dir/help.log" "$smoke_dir/error.log"; rmdir -- "$smoke_dir"' EXIT
+          "$launcher" --help > "$smoke_dir/help.log"
+          grep -F -- '--update-only' "$smoke_dir/help.log"
+          printf '{\n' > "$smoke_dir/config.json"
+          status=0
+          "$launcher" --update-only --config "$(cygpath -w "$smoke_dir/config.json")" \
+            < /dev/null > "$smoke_dir/error.log" 2>&1 || status=$?
+          cat "$smoke_dir/error.log"
+          test "$status" = 1
+          grep -F 'Friends launcher:' "$smoke_dir/error.log"
+          grep -F 'EOF while parsing an object' "$smoke_dir/error.log"
