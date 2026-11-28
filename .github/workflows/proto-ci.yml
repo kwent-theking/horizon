@@ -1,0 +1,63 @@
+name: Horizon focused CI
+on:
+  push:
+    branches: [ci/proto-b]
+permissions:
+  contents: read
+jobs:
+  focused:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        tool: [cargo, nextest]
+    env:
+      FILTERS: steering_wheel bearing_rotor
+      TOOL: ${{ matrix.tool }}
+      CARGO_TERM_COLOR: never
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - run: sudo apt-get update && sudo apt-get install -y libasound2-dev libudev-dev pkg-config
+      - uses: Swatinem/rust-cache@v2
+        if: false
+      - name: Install nextest
+        if: matrix.tool == 'nextest'
+        uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83
+        with:
+          tool: cargo-nextest@0.9.152
+      - name: Run the selected test cases
+        shell: bash
+        run: |
+          set -euo pipefail
+          options=(--locked -p horizon-client --bin horizon-client)
+          mkdir -p "$RUNNER_TEMP/focused"
+          output="$RUNNER_TEMP/focused/tests.log"
+          read -r -a filters <<< "$FILTERS"
+          start=$SECONDS
+          if [[ $TOOL == nextest ]]; then
+            filtersets=()
+            for filter in "${filters[@]}"; do
+              filtersets+=(-E "test($filter)")
+            done
+            cargo nextest run "${options[@]}" --no-tests=fail --status-level=pass "${filtersets[@]}" 2>&1 | tee "$output"
+          else
+            for filter in "${filters[@]}"; do
+              cargo test "${options[@]}" "$filter" 2>&1 | tee -a "$output"
+            done
+          fi
+          seconds=$((SECONDS - start))
+          # Every requested filter must actually have a passing test in the log.
+          for filter in "${filters[@]}"; do
+            grep -E "^(test .*\.\.\. ok|[[:space:]]*PASS[[:space:]])" "$output" | grep -F "$filter" >/dev/null
+          done
+          printf '%s %s %s seconds (%s)\n' "$GITHUB_SHA" "$TOOL" "$seconds" "$FILTERS" | tee "$RUNNER_TEMP/focused/timing.txt" >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: focused-${{ matrix.tool }}
+          path: ${{ runner.temp }}/focused/
+          retention-days: 7
