@@ -11,8 +11,14 @@ jobs:
     steps:
       - uses: actions/download-artifact@v4
         with:
-          pattern: focused-*
-          path: ${{ runner.temp }}/pc4
+          name: focused-cargo
+          path: ${{ runner.temp }}/pc4/focused-cargo
+          run-id: 46195623759
+          github-token: ${{ github.token }}
+      - uses: actions/download-artifact@v4
+        with:
+          name: focused-nextest
+          path: ${{ runner.temp }}/pc4/focused-nextest
           run-id: 46195623759
           github-token: ${{ github.token }}
       - name: Compare the tests and timing in the original artifacts
@@ -31,24 +37,33 @@ jobs:
               "cargo": r"^test (\S+) \.\.\. ok$",
               "nextest": r"^[ \t]*PASS[ \t]+\[[^\]\n]+\][ \t]+\S+[ \t]+(\S+)[ \t]*$",
           }
+          def fail(message):
+              print(f"::error title=Original pc-4 comparison::{message}")
+              raise SystemExit(1)
+
           tests = {}
           seconds = {}
           for tool, pattern in patterns.items():
               directory = root / f"focused-{tool}"
+              for filename in ("tests.log", "timing.txt"):
+                  if not (directory / filename).is_file():
+                      fail(f"{tool}: missing {filename} from the named artifact")
               log = (directory / "tests.log").read_text()
               tests[tool] = collections.Counter(re.findall(pattern, log, re.M))
               for name in filters:
                   if not any(name in test for test in tests[tool]):
-                      raise SystemExit(f"{tool}: no passing test found for {name}")
+                      fail(f"{tool}: no passing test found for {name} ({sum(tests[tool].values())} parsed)")
               timing = (directory / "timing.txt").read_text().strip()
               expected = rf"{sha} {tool} (\d+) seconds \({' '.join(filters)}\)"
               match = re.fullmatch(expected, timing)
               if match is None:
-                  raise SystemExit(f"{tool}: timing does not match the run SHA and filters")
+                  fail(f"{tool}: timing does not match the run SHA and filters")
               seconds[tool] = int(match[1])
 
           if tests["cargo"] != tests["nextest"]:
-              raise SystemExit("Cargo and Nextest reported different passing test lists")
+              only_cargo = ", ".join((tests["cargo"] - tests["nextest"]).elements())
+              only_nextest = ", ".join((tests["nextest"] - tests["cargo"]).elements())
+              fail(f"Only Cargo: {only_cargo or 'none'}. Only Nextest: {only_nextest or 'none'}")
 
           counts = [sum(count for test, count in tests["cargo"].items() if name in test)
                     for name in filters]
