@@ -33,23 +33,35 @@ jobs:
           root = Path(sys.argv[1])
           sha = "e42858d76fbd06575b03709ff4c01ef7e6a94789"
           filters = ("steering_wheel", "bearing_rotor")
-          patterns = {
-              "cargo": r"^test (\S+) \.\.\. ok$",
-              "nextest": r"^[ \t]*PASS[ \t]+\[[^\]\n]+\][ \t]+\S+[ \t]+(\S+)[ \t]*$",
-          }
+          def passing_tests(log, tool):
+              for row in log.splitlines():
+                  line = re.sub(r"\x1b\[[0-9;]*m", "", row).strip()
+                  if tool == "cargo":
+                      match = re.fullmatch(r"test ([\w:]+) \.\.\. ok", line)
+                      if match:
+                          yield match[1]
+                  elif line.startswith("PASS "):
+                      for field in line.split():
+                          if re.fullmatch(r"\w+(?:::\w+)+", field) and any(name in field for name in filters):
+                              yield field
+
           def fail(message):
               print(f"::error title=Original pc-4 comparison::{message}")
               raise SystemExit(1)
 
           tests = {}
           seconds = {}
-          for tool, pattern in patterns.items():
+          for tool in ("cargo", "nextest"):
               directory = root / f"focused-{tool}"
               for filename in ("tests.log", "timing.txt"):
                   if not (directory / filename).is_file():
                       fail(f"{tool}: missing {filename} from the named artifact")
               log = (directory / "tests.log").read_text()
-              tests[tool] = collections.Counter(re.findall(pattern, log, re.M))
+              tests[tool] = collections.Counter(passing_tests(log, tool))
+              if not tests[tool]:
+                  rows = [row for row in log.splitlines() if row.lstrip().startswith("PASS ")]
+                  sample = re.sub(r"[^ -~]", "?", rows[0])[:160] if rows else "none"
+                  fail(f"{tool}: no test names parsed, first PASS row: {sample}")
               for name in filters:
                   if not any(name in test for test in tests[tool]):
                       fail(f"{tool}: no passing test found for {name} ({sum(tests[tool].values())} parsed)")
