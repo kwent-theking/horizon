@@ -1,85 +1,84 @@
-name: Horizon pc-4 comparison audit
+name: Horizon Aeronautics fixtures
 on:
   push:
     branches: [ci/proto-d]
 permissions:
-  actions: read
+  contents: read
 jobs:
-  compare:
+  aeronautics:
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    timeout-minutes: 45
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/checkout@v4
         with:
-          name: focused-cargo
-          path: ${{ runner.temp }}/pc4/focused-cargo
-          run-id: 46195623759
-          github-token: ${{ github.token }}
-      - uses: actions/download-artifact@v4
-        with:
-          name: focused-nextest
-          path: ${{ runner.temp }}/pc4/focused-nextest
-          run-id: 46195623759
-          github-token: ${{ github.token }}
-      - name: Compare the tests and timing in the original artifacts
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Install build and Vulkan dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libasound2-dev libudev-dev pkg-config mesa-vulkan-drivers libvulkan1
+      - name: Fetch the pinned fixture assets
         shell: bash
         run: |
-          python3 - "$RUNNER_TEMP/pc4" <<'PYTHON'
-          import collections
-          import re
+          set -euo pipefail
+          cd "$RUNNER_TEMP"
+          fetch() {
+            curl --fail --location --retry 4 --max-time 180 "$1" -o "$2"
+            printf '%s  %s\n' "$3" "$2" | sha512sum --check
+          }
+          fetch 'https://cdn.modrinth.com/data/LNytGWDc/versions/UjX6dr61/create-1.21.1-6.0.10.jar' create.jar '11cc8fc049d2f67f6548c7abfada6b82a3adb5c7ca410a742de04bbca76e03862c518721b88d806f6e6d768a4d68531fdb903a85859b25d1484d550cc7bafd4b'
+          fetch 'https://cdn.modrinth.com/data/oWaK0Q19/versions/44pLdPGg/create-aeronautics-bundled-1.21.1-1.3.2.jar' aeronautics.jar 'dc7e8e1148fa442243889ba29412207137e1bb86206e6c92bc0a589f1374a466e93de22bdbf14f753984d86c29308fbbdc0f14a4b9618b14c0ac1666a36b46f5'
+          python3 - "$GITHUB_WORKSPACE/research-lock.json" <<'PYTHON'
+          import hashlib
+          import json
           import sys
+          import urllib.request
           from pathlib import Path
 
-          root = Path(sys.argv[1])
-          sha = "e42858d76fbd06575b03709ff4c01ef7e6a94789"
-          filters = ("steering_wheel", "bearing_rotor")
-          def passing_tests(log, tool):
-              for row in log.splitlines():
-                  line = re.sub(r"\x1b\[[0-9;]*m", "", row).strip()
-                  if tool == "cargo":
-                      match = re.fullmatch(r"test ([\w:]+) \.\.\. ok", line)
-                      if match:
-                          yield match[1]
-                  elif line.startswith("PASS "):
-                      for field in line.split():
-                          if re.fullmatch(r"\w+(?:::\w+)+", field) and any(name in field for name in filters):
-                              yield field
+          def get(url, expected):
+              for attempt in range(4):
+                  try:
+                      with urllib.request.urlopen(url, timeout=90) as response:
+                          data = response.read()
+                      break
+                  except OSError:
+                      if attempt == 3:
+                          raise
+              if hashlib.sha1(data).hexdigest() != expected:
+                  raise SystemExit("A pinned vanilla asset did not match its SHA-1")
+              return data
 
-          def fail(message):
-              print(f"::error title=Original pc-4 comparison::{message}")
-              raise SystemExit(1)
-
-          tests = {}
-          seconds = {}
-          for tool in ("cargo", "nextest"):
-              directory = root / f"focused-{tool}"
-              for filename in ("tests.log", "timing.txt"):
-                  if not (directory / filename).is_file():
-                      fail(f"{tool}: missing {filename} from the named artifact")
-              log = (directory / "tests.log").read_text()
-              tests[tool] = collections.Counter(passing_tests(log, tool))
-              if not tests[tool]:
-                  rows = [row for row in log.splitlines() if row.lstrip().startswith("PASS ")]
-                  sample = re.sub(r"[^ -~]", "?", rows[0])[:160] if rows else "none"
-                  fail(f"{tool}: no test names parsed, first PASS row: {sample}")
-              for name in filters:
-                  if not any(name in test for test in tests[tool]):
-                      fail(f"{tool}: no passing test found for {name} ({sum(tests[tool].values())} parsed)")
-              timing = (directory / "timing.txt").read_text().strip()
-              expected = rf"{sha} {tool} (\d+) seconds \({' '.join(filters)}\)"
-              match = re.fullmatch(expected, timing)
-              if match is None:
-                  fail(f"{tool}: timing does not match the run SHA and filters")
-              seconds[tool] = int(match[1])
-
-          if tests["cargo"] != tests["nextest"]:
-              only_cargo = ", ".join((tests["cargo"] - tests["nextest"]).elements())
-              only_nextest = ", ".join((tests["nextest"] - tests["cargo"]).elements())
-              fail(f"Only Cargo: {only_cargo or 'none'}. Only Nextest: {only_nextest or 'none'}")
-
-          counts = [sum(count for test, count in tests["cargo"].items() if name in test)
-                    for name in filters]
-          print(f"::notice title=Original pc-4 logs verified::Cargo {seconds['cargo']}s, "
-                f"Nextest {seconds['nextest']}s. Same passing tests: "
-                f"{counts[0]} steering_wheel, {counts[1]} bearing_rotor.")
+          pin = json.loads(Path(sys.argv[1]).read_text())["minecraft"]["manifest_sha1"]
+          manifest = json.loads(get(f"https://piston-meta.mojang.com/v1/packages/{pin}/26.3.json", pin))
+          client = manifest["downloads"]["client"]
+          Path("minecraft.jar").write_bytes(get(client["url"], client["sha1"]))
           PYTHON
+      - name: Check part poses and render the pinned Aeronautics fixture
+        shell: bash
+        env:
+          CARGO_TERM_COLOR: never
+          WGPU_BACKEND: vulkan
+          XDG_RUNTIME_DIR: ${{ runner.temp }}
+          HORIZON_AERONAUTICS_FIXTURE_JAR: ${{ runner.temp }}/aeronautics.jar
+          HORIZON_CREATE_FIXTURE_JAR: ${{ runner.temp }}/create.jar
+          HORIZON_CREATE_FIXTURE_VANILLA_JAR: ${{ runner.temp }}/minecraft.jar
+          HORIZON_AERONAUTICS_FIXTURE_PNG: ${{ runner.temp }}/aeronautics-parts.png
+        run: |
+          set -euo pipefail
+          cargo test --locked -p horizon-client --bin horizon-client aeronautics::tests:: | tee "$RUNNER_TEMP/aeronautics-tests.log"
+          tests=$(sed -nE 's/^test result: ok\. ([1-9][0-9]*) passed;.*/\1/p' "$RUNNER_TEMP/aeronautics-tests.log")
+          [[ $tests =~ ^[1-9][0-9]*$ ]]
+          cargo test --locked -p horizon-client --bin horizon-client \
+            game::kinetics::scene_test::aeronautics_parts_fixture_public_assets -- \
+            --exact --ignored --nocapture | tee "$RUNNER_TEMP/aeronautics-render.log"
+          test -s "$HORIZON_AERONAUTICS_FIXTURE_PNG"
+          printf '::notice title=Aeronautics verified::%s pose tests passed. The offscreen fixture produced aeronautics-parts.png.\n' "$tests"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: aeronautics-parts
+          path: |
+            ${{ runner.temp }}/aeronautics-parts.png
+            ${{ runner.temp }}/aeronautics-tests.log
+            ${{ runner.temp }}/aeronautics-render.log
+          if-no-files-found: error
+          retention-days: 7
