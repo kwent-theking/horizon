@@ -122,7 +122,7 @@ pub(crate) fn warn_once(message: String) {
 }
 
 /// The server's name for `id` in `registry`, when its table is loaded.
-fn server_name(registry: &str, id: i32) -> Option<String> {
+pub(crate) fn server_name(registry: &str, id: i32) -> Option<String> {
     server_names()
         .read()
         .ok()

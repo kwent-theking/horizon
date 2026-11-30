@@ -1,0 +1,26 @@
+name: Simulate Horizon mod menus
+
+on:
+  push:
+    branches: [ci/menu-simulation]
+
+permissions:
+  contents: read
+
+jobs:
+  menus:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Install Linux build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libasound2-dev libudev-dev pkg-config
+      - name: Simulate NeoForge menu opening, slot layout and interactions
+        run: cargo test --locked --profile fast -p horizon-client --bin horizon-client game::mod_menus:: -- --nocapture
+      - name: Verify item translation and Iron's spell data
+        run: cargo test --locked --profile fast -p horizon-protocol --lib

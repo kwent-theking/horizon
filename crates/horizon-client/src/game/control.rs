@@ -631,6 +631,13 @@ impl Game<'_> {
                     // The port, or the game rules' search and number boxes.
                     Screen::WorldOptions if text == "\\b" => self.world_options_text(None),
                     Screen::WorldOptions => self.world_options_text(Some(text)),
+                    Screen::Inventory if self.mod_menu_focus() => {
+                        if text == "\\b" {
+                            self.mod_menu_key(KeyCode::Backspace);
+                        } else {
+                            self.mod_menu_text(text);
+                        }
+                    }
                     Screen::Inventory if self.mod_browser_typing() => {
                         self.mod_browser_text((text != "\\b").then_some(text), text == "\\b")
                     }
@@ -1108,6 +1115,7 @@ impl Game<'_> {
         // The particles made so far, by type.
         status["particles"] = json!(self.particles.made());
         status["bearing_rotors"] = self.bearing_render_status();
+        status["mod_menu"] = self.mod_menu_status();
         // The world border this side knows of.
         status["border"] = json!({ "center": self.border.center(), "size": self.border.size() });
         // The scoreboard sidebar the HUD shows.

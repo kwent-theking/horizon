@@ -335,6 +335,14 @@ pub(crate) fn exact_components(r: &mut Reader, w: &mut Writer) -> Result<()> {
 /// component).
 fn typed(r: &mut Reader, w: &mut Writer, depth: u32) -> Result<i32> {
     let kind = r.varint()?;
+    if name_767(kind).is_none()
+        && let Some(name) = crate::translation::server_name(COMPONENT_REGISTRY, kind)
+        && let Some((id, data)) = ported_mod_component(&name, r)?
+    {
+        w.varint(id);
+        w.nbt(&data);
+        return Ok(1);
+    }
     let mut value = Writer::new();
     let Some(name) = value_767(kind, r, &mut value, depth)? else {
         return Ok(0);
@@ -344,6 +352,82 @@ fn typed(r: &mut Reader, w: &mut Writer, depth: u32) -> Result<i32> {
     w.varint(id);
     w.bytes(&value.data);
     Ok(1)
+}
+
+fn ported_mod_component(
+    name: &str,
+    r: &mut Reader<'_>,
+) -> Result<Option<(i32, horizon_world::nbt::Tag)>> {
+    use super::component::{
+        APOTHEOSIS_AFFIX_NAME, APOTHEOSIS_AFFIXES, APOTHEOSIS_RARITY, IRON_AFFINITY_DATA,
+        IRON_SPELL_CONTAINER,
+    };
+    use horizon_world::nbt::Tag;
+    Ok(Some(match name {
+        "apotheosis:affixes" => {
+            let count = r.count(256)?;
+            let rolls = (0..count)
+                .map(|_| {
+                    let id = r.string(32767)?;
+                    Ok((id.as_str().into(), Tag::Float(r.f32()?.to_bits())))
+                })
+                .collect::<Result<_>>()?;
+            (APOTHEOSIS_AFFIXES, Tag::Compound(rolls))
+        }
+        "apotheosis:rarity" => {
+            let rarity = r.string(32767)?;
+            (APOTHEOSIS_RARITY, Tag::String(rarity.as_str().into()))
+        }
+        "apotheosis:affix_name" => (APOTHEOSIS_AFFIX_NAME, r.nbt()?),
+        "irons_spellbooks:affinity_data" => (IRON_AFFINITY_DATA, r.nbt()?),
+        "irons_spellbooks:spell_container" => (IRON_SPELL_CONTAINER, iron_spell_container(r)?),
+        _ => return Ok(None),
+    }))
+}
+
+fn iron_spell_container(r: &mut Reader<'_>) -> Result<horizon_world::nbt::Tag> {
+    use horizon_world::nbt::Tag;
+
+    let max_spells = r.i32()?;
+    let spell_wheel = Tag::Byte(i8::from(r.bool()?));
+    let must_equip = Tag::Byte(i8::from(r.bool()?));
+    let improved = Tag::Byte(i8::from(r.bool()?));
+    let count = r.i32()?;
+    if count < 0 || count > max_spells || count as usize > r.remaining() / 10 {
+        return Err(Error::new("invalid spell count in Iron's spell container"));
+    }
+    let spells = (0..count)
+        .map(|_| {
+            let id = r.string(32767)?;
+            let level = r.i32()?;
+            let locked = r.bool()?;
+            let index = r.i32()?;
+            if !(0..max_spells).contains(&index) {
+                return Err(Error::new("spell slot outside Iron's spell container"));
+            }
+            Ok(Tag::Compound(
+                [
+                    ("id".into(), Tag::String(id.as_str().into())),
+                    ("level".into(), Tag::Int(level)),
+                    ("locked".into(), Tag::Byte(i8::from(locked))),
+                    ("index".into(), Tag::Int(index)),
+                ]
+                .into_iter()
+                .collect(),
+            ))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    Ok(Tag::Compound(
+        [
+            ("maxSpells".into(), Tag::Int(max_spells)),
+            ("spellWheel".into(), spell_wheel),
+            ("mustEquip".into(), must_equip),
+            ("improved".into(), improved),
+            ("data".into(), Tag::List(spells)),
+        ]
+        .into_iter()
+        .collect(),
+    ))
 }
 
 /// Reads one 1.21.1 value of component type `kind` and writes it in 26.3's
@@ -735,6 +819,38 @@ mod tests {
         buf::Codec,
         item::{Component, Slot, Stack, component},
     };
+
+    #[test]
+    fn iron_spell_container_preserves_the_spell_and_slot() {
+        use horizon_world::nbt::Tag;
+
+        let mut packet = Writer::new();
+        packet.i32(3);
+        packet.bool(true);
+        packet.bool(false);
+        packet.bool(false);
+        packet.i32(1);
+        packet.string("irons_spellbooks:magic_missile");
+        packet.i32(1);
+        packet.bool(true);
+        packet.i32(2);
+        let mut reader = Reader::new(&packet.data);
+        let decoded = iron_spell_container(&mut reader).unwrap();
+        assert_eq!(reader.remaining(), 0);
+        assert_eq!(decoded.get("maxSpells"), Some(&Tag::Int(3)));
+        let Some(Tag::List(spells)) = decoded.get("data") else {
+            panic!("spell records missing");
+        };
+        assert_eq!(spells[0].get("index"), Some(&Tag::Int(2)));
+        assert_eq!(spells[0].get("locked"), Some(&Tag::Byte(1)));
+        assert_eq!(
+            spells[0].get("id"),
+            Some(&Tag::String("irons_spellbooks:magic_missile".into()))
+        );
+
+        *packet.data.last_mut().unwrap() = 3;
+        assert!(iron_spell_container(&mut Reader::new(&packet.data)).is_err());
+    }
 
     /// A network NBT string tag (TAG_String, no root name).
     fn nbt_string(s: &str) -> Vec<u8> {

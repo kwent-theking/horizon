@@ -60,6 +60,9 @@ impl Game<'_> {
             && self.title.is_none()
             && let Ok((ox, oy)) = self.gui_origin()
         {
+            if self.screen == Screen::Inventory {
+                nodes.extend(self.mod_menu_nodes((ox, oy)));
+            }
             nodes.extend(self.slots().into_iter().map(|i| {
                 let (x, y) = self.slot_position(i);
                 Node {

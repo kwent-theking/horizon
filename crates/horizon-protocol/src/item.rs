@@ -11,6 +11,18 @@ use std::sync::Arc;
 mod skip;
 pub(crate) mod v767;
 
+/// Read one Minecraft 1.21.1 optional stack in a mod payload.
+pub fn decode_slot_767(reader: &mut Reader<'_>) -> Result<Option<Stack>> {
+    let mut translated = Writer::new();
+    v767::slot(reader, &mut translated)?;
+    Slot::read(&mut Reader::new(&translated.data))
+}
+
+/// Consume a Minecraft 1.21.1 component patch carried by a fluid key.
+pub fn skip_component_patch_767(reader: &mut Reader<'_>) -> Result<()> {
+    v767::skip_patch(reader, 0)
+}
+
 /// minecraft:data_component_type registry ids (26.3).
 pub mod component {
     pub const CUSTOM_DATA: i32 = 0;
@@ -55,6 +67,12 @@ pub mod component {
     pub const OMINOUS_BOTTLE_AMPLIFIER: i32 = 65;
     pub const CONTAINER: i32 = 77;
     pub const PAINTING_VARIANT: i32 = 109;
+    // Private translation ids used only between Horizon's 767 bridge and its client.
+    pub const APOTHEOSIS_AFFIXES: i32 = 0x7f00_0001;
+    pub const APOTHEOSIS_RARITY: i32 = 0x7f00_0002;
+    pub const APOTHEOSIS_AFFIX_NAME: i32 = 0x7f00_0003;
+    pub const IRON_AFFINITY_DATA: i32 = 0x7f00_0004;
+    pub const IRON_SPELL_CONTAINER: i32 = 0x7f00_0005;
 }
 
 /// A written book's content (`WrittenBookContent.STREAM_CODEC`): the
@@ -239,7 +257,12 @@ impl Component {
             UNBREAKABLE | CREATIVE_SLOT_LOCK => Self::Unit,
             ENCHANTMENT_GLINT_OVERRIDE => Self::Bool(r.bool()?),
             CUSTOM_NAME | ITEM_NAME => Self::Text(r.nbt()?),
-            CUSTOM_DATA => Self::Nbt(r.nbt()?),
+            CUSTOM_DATA
+            | APOTHEOSIS_AFFIXES
+            | APOTHEOSIS_RARITY
+            | APOTHEOSIS_AFFIX_NAME
+            | IRON_AFFINITY_DATA
+            | IRON_SPELL_CONTAINER => Self::Nbt(r.nbt()?),
             ITEM_MODEL => Self::Ident(r.string(32767)?),
             LORE => {
                 let n = r.count(256)?;
