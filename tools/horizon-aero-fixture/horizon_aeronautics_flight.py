@@ -5,7 +5,6 @@ import math
 import os
 import re
 import subprocess
-import time
 import uuid
 
 from client128 import export_states
@@ -99,7 +98,7 @@ def scenario(console, ctl, wait, evidence):
         'setblock 91 191 81 minecraft:orange_concrete',
         *mounts, *drive_commands(ORIGIN, powered=True),
         'sable assemble area 81 187 81 85 189 85',
-        'sable forceload add @l', 'sable name set @l HorizonThrust',
+        'sable forceload add @l',
         'sable teleport @l 83.5 191 83.5 0 0',
         label='AERO_POWER_ASSEMBLE', timeout=90,
     )
