@@ -71,7 +71,7 @@
   "horizon.pages.open.horizon_graphics": "Horizon Graphics...",
   "horizon.pages.open.controller_binds": "Controller Binds...",
   "horizon.pages.open.horizon_settings": "Horizon Settings...",
-  "horizon.mods.empty": "No mods: put .hmod files in the horizon-mods folder",
+  "horizon.mods.empty": "Put additional .hmod mods in the horizon-mods folder",
   "horizon.mods.stopped": " (Stopped)",
   "horizon.mods.dev": " (Dev)",
   "horizon.mods.settings": "Settings",

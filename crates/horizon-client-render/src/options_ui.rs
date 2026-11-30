@@ -3789,6 +3789,45 @@ mod tests {
         let loaded = Settings::parse(&settings.serialize());
         assert_eq!(temperature::percent(&loaded.file), 125);
         assert_eq!(temperature::position(&loaded.file), [1.0, 0.0]);
+        assert!(
+            ui.key(
+                &mut settings,
+                &atlas,
+                winit::keyboard::KeyCode::ArrowLeft,
+                None
+            )
+            .contains(&Event::Changed)
+        );
+        assert!((temperature::position(&settings.file)[0] - 0.99).abs() < 0.001);
+        let reset = ui
+            .layout(&settings, size.0, size.1)
+            .0
+            .into_iter()
+            .find(|widget| {
+                matches!(
+                    widget.kind,
+                    WKind::Button {
+                        act: Act::ResetTemperaturePosition,
+                        ..
+                    }
+                )
+            })
+            .unwrap();
+        assert!(
+            ui.click(
+                &mut settings,
+                &atlas,
+                reset.x + 2.0,
+                reset.y + 2.0,
+                size,
+                framebuffer,
+                false,
+                false
+            )
+            .contains(&Event::Changed)
+        );
+        assert_eq!(settings.file.int("horizonTemperaturePosition"), 0);
+        assert_eq!(temperature::percent(&settings.file), 125);
     }
     fn atlas() -> HudAtlas {
         HudAtlas::build(std::path::Path::new("/nonexistent/horizon-test-assets")).unwrap()
