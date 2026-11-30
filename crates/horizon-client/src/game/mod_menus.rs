@@ -711,6 +711,9 @@ mod tests {
             ("ae2:drive", 10),
             ("ae2:condenser", 3),
             ("ae2:spatialioport", 2),
+            ("ae2:me_chest", 1),
+            ("ae2:skychest", 36),
+            ("ae2:wireless_access_point", 3),
         ] {
             let menu = Menu::open(id, None, &[], None).unwrap();
             assert_eq!(menu.slot_count(), own);

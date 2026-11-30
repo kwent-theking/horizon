@@ -870,6 +870,9 @@ impl HudAtlas {
                     "ae2/textures/guis/condenser.png",
                     "ae2/textures/guis/spatialio.png",
                     "ae2/textures/guis/priority.png",
+                    "ae2/textures/guis/me_chest.png",
+                    "ae2/textures/guis/skychest.png",
+                    "ae2/textures/guis/wireless_access_point.png",
                     "ae2/textures/gui/sprites/big_scroller.png",
                     "ae2/textures/gui/sprites/big_scroller_disabled.png",
                     // These stock models refer to the legacy plural directory.

@@ -17,6 +17,7 @@ const PRIORITY_ID: &str = "ae2:priority";
 const TAB: [f32; 4] = [152.0, -5.0, 20.0, 20.0];
 const MODE: [f32; 4] = [129.0, 53.0, 16.0, 16.0];
 const UNIT: [f32; 4] = [-18.0, 6.0, 16.0, 16.0];
+const WIRELESS_PANEL: [f32; 4] = [174.0, 0.0, 31.0, 92.0];
 const PRIORITY_FIELD: [f32; 4] = [60.0, 55.0, 61.0, 12.0];
 const STEPS: [i32; 4] = [1, 10, 100, 1000];
 const STACK_STEPS: [i32; 4] = [1, 16, 32, 64];
@@ -25,6 +26,9 @@ const INK: u32 = 0xff404040;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Kind {
     Drive,
+    MeChest,
+    SkyChest,
+    WirelessAccessPoint,
     Condenser,
     SpatialIo,
     Priority,
@@ -34,6 +38,9 @@ impl Kind {
     pub(super) fn from_id(id: &str) -> Option<Self> {
         Some(match id {
             "ae2:drive" => Self::Drive,
+            "ae2:me_chest" => Self::MeChest,
+            "ae2:skychest" => Self::SkyChest,
+            "ae2:wireless_access_point" => Self::WirelessAccessPoint,
             "ae2:condenser" => Self::Condenser,
             "ae2:spatialioport" => Self::SpatialIo,
             PRIORITY_ID => Self::Priority,
@@ -44,6 +51,9 @@ impl Kind {
     pub(super) fn own_slots(self) -> usize {
         match self {
             Self::Drive => 10,
+            Self::MeChest => 1,
+            Self::SkyChest => 36,
+            Self::WirelessAccessPoint => 3,
             Self::Condenser => 3,
             Self::SpatialIo => 2,
             Self::Priority => 0,
@@ -57,6 +67,14 @@ impl Kind {
     fn assets(self) -> (&'static str, &'static str, &'static str, f32) {
         match self {
             Self::Drive => ("ae2:guis/drive", "gui.ae2.Drive", "ME Drive", 201.0),
+            Self::MeChest => ("ae2:guis/me_chest", "gui.ae2.MEChest", "ME Chest", 168.0),
+            Self::SkyChest => ("ae2:guis/skychest", "gui.ae2.SkyChest", "Sky Chest", 187.0),
+            Self::WirelessAccessPoint => (
+                "ae2:guis/wireless_access_point",
+                "gui.ae2.Wireless",
+                "Wireless Access Point",
+                168.0,
+            ),
             Self::Condenser => (
                 "ae2:guis/condenser",
                 "gui.ae2.Condenser",
@@ -131,6 +149,13 @@ struct Spatial {
     required: i64,
     efficiency: i64,
     size: [i32; 3],
+    forge_units: bool,
+}
+
+#[derive(Clone, Copy, Default)]
+struct WirelessAccessPoint {
+    range: i64,
+    drain: i64,
     forge_units: bool,
 }
 
@@ -272,7 +297,8 @@ fn editable_priority(text: &str) -> bool {
 }
 
 enum Contents {
-    Drive,
+    Storage,
+    WirelessAccessPoint(WirelessAccessPoint),
     Condenser(Condenser),
     Spatial(Spatial),
     Priority(Priority),
@@ -286,7 +312,10 @@ pub(in crate::game) struct State {
 impl State {
     pub(super) fn open(kind: Kind, extra: &[u8]) -> Option<Self> {
         let contents = match kind {
-            Kind::Drive => Contents::Drive,
+            Kind::Drive | Kind::MeChest | Kind::SkyChest => Contents::Storage,
+            Kind::WirelessAccessPoint => {
+                Contents::WirelessAccessPoint(WirelessAccessPoint::default())
+            }
             Kind::Condenser => Contents::Condenser(Condenser::default()),
             Kind::SpatialIo => Contents::Spatial(Spatial::default()),
             Kind::Priority => Contents::Priority(Priority::from_open_data(extra).ok()?),
@@ -323,6 +352,14 @@ impl State {
                         71.0 + (index % 2) as f32 * 18.0,
                         14.0 + (index / 2) as f32 * 18.0,
                     )),
+                    Kind::MeChest if index == 0 => Some((80.0, 37.0)),
+                    Kind::SkyChest if index < self.kind.own_slots() => Some((
+                        8.0 + (index % 9) as f32 * 18.0,
+                        18.0 + (index / 9) as f32 * 18.0,
+                    )),
+                    Kind::WirelessAccessPoint => [(80.0, 47.0), (179.0, 6.0), (179.0, 64.0)]
+                        .get(index)
+                        .copied(),
                     Kind::Condenser => [(51.0, 52.0), (105.0, 52.0), (101.0, 26.0)]
                         .get(index)
                         .copied(),
@@ -340,7 +377,9 @@ impl State {
         channel: &str,
         bytes: &[u8],
     ) -> Result<bool> {
-        if channel != GUI_SYNC || matches!(self.kind, Kind::Drive | Kind::Priority) {
+        if channel != GUI_SYNC
+            || matches!(&self.contents, Contents::Storage | Contents::Priority(_))
+        {
             return Ok(false);
         }
         let mut reader = Reader::new(bytes);
@@ -352,6 +391,21 @@ impl State {
         no_trailing(&reader)?;
 
         match &mut self.contents {
+            Contents::WirelessAccessPoint(data) => {
+                let mut next = *data;
+                while let Some(field) = sync_field(&mut fields)? {
+                    match field {
+                        1 => next.range = fields.i64()?,
+                        2 => next.drain = fields.i64()?,
+                        _ => {
+                            return Err(Error::new(format!(
+                                "unknown AE2 wireless access point field {field}"
+                            )));
+                        }
+                    }
+                }
+                *data = next;
+            }
             Contents::Condenser(data) => {
                 let mut next = *data;
                 while let Some(field) = sync_field(&mut fields)? {
@@ -391,7 +445,15 @@ impl State {
 
     pub(super) fn status(&self) -> Value {
         match &self.contents {
-            Contents::Drive => json!({ "cell_slots": self.kind.own_slots() }),
+            Contents::Storage if self.kind == Kind::SkyChest => {
+                json!({ "slots": self.kind.own_slots() })
+            }
+            Contents::Storage => json!({ "cell_slots": self.kind.own_slots() }),
+            Contents::WirelessAccessPoint(data) => json!({
+                "range_x10": data.range,
+                "drain_x100": data.drain,
+                "display_unit": if data.forge_units { "FE" } else { "AE" }
+            }),
             Contents::Condenser(data) => json!({
                 "required_energy": data.required,
                 "stored_power": data.stored,
@@ -434,7 +496,13 @@ impl State {
         window: i32,
     ) -> Click {
         match &mut self.contents {
-            Contents::Drive if button == 0 && contains(TAB, point) => switch(Some(PRIORITY_ID)),
+            Contents::Storage
+                if matches!(self.kind, Kind::Drive | Kind::MeChest)
+                    && button == 0
+                    && contains(TAB, point) =>
+            {
+                switch(Some(PRIORITY_ID))
+            }
             Contents::Condenser(_) if button <= 1 && contains(MODE, point) => {
                 let mut packet = Writer::new();
                 packet.string("condenser_output");
@@ -442,6 +510,10 @@ impl State {
                 Click::Send("ae2:config_button", packet.data)
             }
             Contents::Spatial(data) if button <= 1 && contains(UNIT, point) => {
+                data.forge_units = !data.forge_units;
+                Click::Consumed
+            }
+            Contents::WirelessAccessPoint(data) if button <= 1 && contains(UNIT, point) => {
                 data.forge_units = !data.forge_units;
                 Click::Consumed
             }
@@ -474,7 +546,7 @@ impl State {
             enabled: true,
         };
         match self.kind {
-            Kind::Drive => vec![node(
+            Kind::Drive | Kind::MeChest => vec![node(
                 "ae2-open-priority",
                 "Priority".into(),
                 WidgetKind::Button,
@@ -492,6 +564,13 @@ impl State {
                 WidgetKind::Button,
                 UNIT,
             )],
+            Kind::WirelessAccessPoint => vec![node(
+                "ae2-wireless-units",
+                "Energy units".into(),
+                WidgetKind::Button,
+                UNIT,
+            )],
+            Kind::SkyChest => Vec::new(),
             Kind::Priority => {
                 let mut nodes = vec![
                     node("ae2-priority-back", "Back".into(), WidgetKind::Button, TAB),
@@ -529,23 +608,27 @@ impl State {
         let (sprite, title_key, fallback, height) = self.kind.assets();
         let size = self.size();
         if !draw_texture(batch, atlas, sprite, origin, [0.0, 0.0, size.0, size.1]) {
-            batch.fill(atlas, ox, oy, size.0, size.1, 0xff515151);
-            batch.fill(
-                atlas,
-                ox + 1.0,
-                oy + 1.0,
-                size.0 - 2.0,
-                size.1 - 2.0,
-                0xffc6c6c6,
-            );
-            if self.kind.has_inventory() {
-                for slot in (0..36).chain(300..300 + self.kind.own_slots()) {
-                    if let Some((x, y)) = self.slot_position(slot) {
-                        batch.fill(atlas, ox + x - 1.0, oy + y - 1.0, 18.0, 18.0, 0xffeeeeee);
-                        batch.fill(atlas, ox + x - 1.0, oy + y - 1.0, 17.0, 17.0, 0xff555555);
-                        batch.fill(atlas, ox + x, oy + y, 16.0, 16.0, 0xff8b8b8b);
-                    }
+            let finish = if self.kind == Kind::SkyChest {
+                0xffb9c2af
+            } else {
+                0xffc6c6c6
+            };
+            recessed_panel(batch, atlas, [ox, oy, size.0, size.1], finish);
+            for slot in (0..36).chain(300..300 + self.kind.own_slots()) {
+                if let Some((x, y)) = self.slot_position(slot)
+                    && x < size.0
+                {
+                    slot_frame(batch, atlas, ox + x, oy + y);
                 }
+            }
+        }
+        if self.kind == Kind::WirelessAccessPoint {
+            let [x, y, w, h] = WIRELESS_PANEL;
+            if !draw_texture(batch, atlas, sprite, (ox + x, oy + y), [203.0, 0.0, w, h]) {
+                recessed_panel(batch, atlas, [ox + x, oy + y, w, h], 0xffc6c6c6);
+                slot_frame(batch, atlas, ox + 179.0, oy + 6.0);
+                slot_frame(batch, atlas, ox + 179.0, oy + 64.0);
+                batch.text(atlas, "↓", ox + x + 12.0, oy + 41.0, INK, false);
             }
         }
         let name =
@@ -554,13 +637,44 @@ impl State {
             } else {
                 title.to_string()
             };
-        line(batch, atlas, origin, 8.0, 6.0, &name);
+        let title_y = if self.kind == Kind::WirelessAccessPoint {
+            7.0
+        } else {
+            6.0
+        };
+        let ink = if self.kind == Kind::SkyChest {
+            0xff545e57
+        } else {
+            INK
+        };
+        panel_line(batch, atlas, origin, (8.0, title_y), &name, ink);
         if self.kind.has_inventory() {
-            line(batch, atlas, origin, 8.0, height - 95.0, inventory);
+            panel_line(batch, atlas, origin, (8.0, height - 95.0), inventory, ink);
         }
 
         match &self.contents {
-            Contents::Drive => button_icon(batch, atlas, origin, TAB, ([144.0, 64.0], "P")),
+            Contents::Storage => {
+                if matches!(self.kind, Kind::Drive | Kind::MeChest) {
+                    button_icon(batch, atlas, origin, TAB, ([144.0, 64.0], "P"));
+                }
+            }
+            Contents::WirelessAccessPoint(data) => {
+                if data.range > 0 {
+                    let range = (data.range as f64 / 10.0).to_string();
+                    let power = format!("{}/t", format_power(data.drain, data.forge_units));
+                    for (key, fallback, value, y) in [
+                        ("gui.ae2.WirelessRange", "Range: %s m", range, 20.0),
+                        ("gui.ae2.PowerUsageRate", "Energy Usage: %s", power, 32.0),
+                    ] {
+                        let text =
+                            format_translation(&translate(key, fallback), &[Text::literal(value)])
+                                .plain();
+                        let x = (88.0 - HudBatch::text_width(atlas, &text) * 0.5).max(7.0);
+                        line(batch, atlas, origin, x, y, &text);
+                    }
+                }
+                power_button(batch, atlas, origin, data.forge_units);
+            }
             Contents::Condenser(data) => {
                 let fraction = if data.required > 0 {
                     (data.stored as f64 / data.required as f64).clamp(0.0, 1.0) as f32
@@ -628,17 +742,7 @@ impl State {
                     translate("gui.ae2.SCSInvalid", "SCS Size: Invalid")
                 };
                 line(batch, atlas, origin, 13.0, 93.0, &size);
-                button_icon(
-                    batch,
-                    atlas,
-                    origin,
-                    UNIT,
-                    if data.forge_units {
-                        ([64.0, 160.0], "FE")
-                    } else {
-                        ([0.0, 160.0], "AE")
-                    },
-                );
+                power_button(batch, atlas, origin, data.forge_units);
             }
             Contents::Priority(priority) => {
                 button_icon(batch, atlas, origin, TAB, ([96.0, 16.0], "<"));
@@ -785,9 +889,40 @@ fn contains([x, y, w, h]: [f32; 4], (px, py): (f32, f32)) -> bool {
 }
 
 fn line(batch: &mut HudBatch, atlas: &HudAtlas, (ox, oy): (f32, f32), x: f32, y: f32, text: &str) {
+    panel_line(batch, atlas, (ox, oy), (x, y), text, INK);
+}
+
+fn panel_line(
+    batch: &mut HudBatch,
+    atlas: &HudAtlas,
+    (ox, oy): (f32, f32),
+    (x, y): (f32, f32),
+    text: &str,
+    color: u32,
+) {
     let first = batch.vertices.len();
-    batch.text(atlas, text, ox + x, oy + y, INK, false);
+    batch.text(atlas, text, ox + x, oy + y, color, false);
     batch.clip_since(first, ox + x, oy + y, ox + 169.0, oy + y + 10.0);
+}
+
+fn recessed_panel(batch: &mut HudBatch, atlas: &HudAtlas, [x, y, w, h]: [f32; 4], color: u32) {
+    batch.fill(atlas, x, y, w, h, 0xff515151);
+    batch.fill(atlas, x + 1.0, y + 1.0, w - 2.0, h - 2.0, color);
+}
+
+fn slot_frame(batch: &mut HudBatch, atlas: &HudAtlas, x: f32, y: f32) {
+    batch.fill(atlas, x - 1.0, y - 1.0, 18.0, 18.0, 0xffeeeeee);
+    batch.fill(atlas, x - 1.0, y - 1.0, 17.0, 17.0, 0xff555555);
+    batch.fill(atlas, x, y, 16.0, 16.0, 0xff8b8b8b);
+}
+
+fn power_button(batch: &mut HudBatch, atlas: &HudAtlas, origin: (f32, f32), forge_units: bool) {
+    let icon = if forge_units {
+        ([64.0, 160.0], "FE")
+    } else {
+        ([0.0, 160.0], "AE")
+    };
+    button_icon(batch, atlas, origin, UNIT, icon);
 }
 
 fn button_label(
@@ -902,6 +1037,77 @@ mod tests {
         assert_eq!(condenser.slot_position(302), Some((101.0, 26.0)));
         assert_eq!(spatial.slot_position(301), Some((113.0, 48.0)));
         assert_eq!(spatial.slot_position(302), None);
+    }
+
+    #[test]
+    fn me_chest_and_sky_chest_share_inventory_coordinates_without_sharing_controls() {
+        let mut me = State::open(Kind::MeChest, &[]).unwrap();
+        let mut sky = State::open(Kind::SkyChest, &[]).unwrap();
+        assert_eq!(me.slot_position(300), Some((80.0, 37.0)));
+        assert!(me.slot_position(301).is_none());
+        assert_eq!(sky.slot_position(300), Some((8.0, 18.0)));
+        assert_eq!(sky.slot_position(308), Some((152.0, 18.0)));
+        assert_eq!(sky.slot_position(309), Some((8.0, 36.0)));
+        assert_eq!(sky.slot_position(335), Some((152.0, 72.0)));
+        assert!(sky.slot_position(336).is_none());
+        assert_eq!(sky.slot_position(9), Some((8.0, 103.0)));
+        assert!(matches!(
+            sky.click((160.0, 5.0), 0, false, 41),
+            Click::Ignored
+        ));
+        let Click::Send(SWITCH_GUI, packet) = me.click((160.0, 5.0), 0, false, 41) else {
+            panic!("ME Chest priority control");
+        };
+        let mut reader = Reader::new(&packet);
+        assert!(reader.bool().unwrap());
+        assert_eq!(reader.string(32).unwrap(), PRIORITY_ID);
+        assert_eq!(reader.remaining(), 0);
+    }
+
+    #[test]
+    fn wireless_access_point_applies_64_bit_sync_and_keeps_link_slots_server_owned() {
+        let mut state = State::open(Kind::WirelessAccessPoint, &[]).unwrap();
+        assert_eq!(state.slot_position(300), Some((80.0, 47.0)));
+        assert_eq!(state.slot_position(301), Some((179.0, 6.0)));
+        assert_eq!(state.slot_position(302), Some((179.0, 64.0)));
+        assert!(matches!(
+            state.click((180.0, 10.0), 0, false, 18),
+            Click::Ignored
+        ));
+        assert!(matches!(
+            state.click((180.0, 68.0), 0, false, 18),
+            Click::Ignored
+        ));
+
+        let mut fields = Writer::new();
+        fields.i16(1);
+        fields.i64(298);
+        fields.i16(2);
+        fields.i64(4_000_000_000);
+        fields.i16(-1);
+        let packet = framed(18, fields);
+        assert!(!state.apply_payload(19, GUI_SYNC, &packet).unwrap());
+        assert!(state.apply_payload(18, GUI_SYNC, &packet).unwrap());
+        assert_eq!(
+            state.status(),
+            json!({"range_x10": 298, "drain_x100": 4_000_000_000_i64, "display_unit": "AE"})
+        );
+
+        let mut delta = Writer::new();
+        delta.i16(1);
+        delta.i64(409);
+        delta.i16(-1);
+        assert!(
+            state
+                .apply_payload(18, GUI_SYNC, &framed(18, delta))
+                .unwrap()
+        );
+        assert_eq!(state.status()["drain_x100"], json!(4_000_000_000_i64));
+        assert!(matches!(
+            state.click((-14.0, 8.0), 0, false, 18),
+            Click::Consumed
+        ));
+        assert_eq!(state.status()["display_unit"], "FE");
     }
 
     #[test]

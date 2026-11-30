@@ -430,15 +430,19 @@ fn iron_spell_container(r: &mut Reader<'_>) -> Result<horizon_world::nbt::Tag> {
     ))
 }
 
-/// AE2's portable cell components have no equivalent in a native item patch.
-/// The open ME menu supplies storage and upgrade contents independently.
-fn skip_ae2_cell_component(
+/// AE2 item components with no equivalent in a native item patch.
+/// Open menus synchronize stored items and linked output stacks from the server.
+fn skip_ae2_component(
     name: &str,
     r: &mut Reader<'_>,
     depth: u32,
     key_name: impl Fn(i32) -> Option<String>,
 ) -> Result<bool> {
     match name {
+        "ae2:wireless_link_target" => {
+            skip::ident(r)?;
+            r.i64()?; // Block position of the access point.
+        }
         "ae2:stored_energy" | "ae2:energy_capacity" => {
             r.f64()?;
         }
@@ -503,7 +507,7 @@ fn value_767(
         }
         if let Some(name) = crate::translation::server_name(COMPONENT_REGISTRY, kind)
             && matches!(name.get(..4), Some("ae2:"))
-            && skip_ae2_cell_component(&name, r, depth, |id| {
+            && skip_ae2_component(&name, r, depth, |id| {
                 crate::translation::server_name("ae2:keytypes", id)
             })?
         {
@@ -1348,6 +1352,23 @@ mod tests {
     }
 
     #[test]
+    fn ae2_wireless_link_target_leaves_the_next_field_aligned() {
+        let mut wire = Writer::new();
+        wire.string("example:dimension");
+        wire.i64(crate::buf::pack_block_pos([221, 64, -293]));
+        wire.varint(251);
+
+        let mut reader = Reader::new(&wire.data);
+        assert!(skip_ae2_component("ae2:wireless_link_target", &mut reader, 1, |_| None).unwrap());
+        assert_eq!(reader.varint().unwrap(), 251);
+        assert_eq!(reader.remaining(), 0);
+        let mut truncated = Reader::new(&wire.data[..wire.data.len() - 3]);
+        assert!(
+            skip_ae2_component("ae2:wireless_link_target", &mut truncated, 1, |_| None).is_err()
+        );
+    }
+
+    #[test]
     fn ae2_portable_cell_components_leave_the_next_slot_aligned() {
         let mut cell = Writer::new();
         cell.varint(3);
@@ -1370,17 +1391,17 @@ mod tests {
         cell.u8(42);
         let mut reader = Reader::new(&cell.data);
         assert!(
-            skip_ae2_cell_component("ae2:storage_cell_inv", &mut reader, 1, |id| {
+            skip_ae2_component("ae2:storage_cell_inv", &mut reader, 1, |id| {
                 (id == 9).then(|| "ae2:i".into())
             })
             .unwrap()
         );
-        assert!(skip_ae2_cell_component("ae2:stored_energy", &mut reader, 1, |_| None).unwrap());
+        assert!(skip_ae2_component("ae2:stored_energy", &mut reader, 1, |_| None).unwrap());
         assert_eq!(reader.u8().unwrap(), 42);
         assert_eq!(reader.remaining(), 0);
         let truncated = &cell.data[..5];
         assert!(
-            skip_ae2_cell_component(
+            skip_ae2_component(
                 "ae2:storage_cell_inv",
                 &mut Reader::new(truncated),
                 1,
