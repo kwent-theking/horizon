@@ -6582,6 +6582,7 @@ impl Game<'_> {
         // max(Hud.leftHeight, Hud.rightHeight) after the bars: the item name and
         // the action bar sit above it.
         let mut bar_height = 39;
+        let mut message_y = h - 59.0;
         if show_hud {
             self.draw_spyglass(&mut batch);
             // Hud.extractCrosshair / extractItemHotbar / extractPlayerHealth /
@@ -6746,6 +6747,50 @@ impl Game<'_> {
                     self.audio.capture = capture;
                 }
             }
+            if let Some(sample) = self
+                .remote
+                .as_ref()
+                .and_then(|remote| remote.survival_temperature())
+                .filter(|_| self.settings.file.bool("horizonTemperatureVisible"))
+            {
+                let atlas = &self.gui.atlas;
+                let options = &self.settings.file;
+                let text = sample.hud_text(options.int("horizonTemperatureUnits") == 1);
+                use horizon_client_render::temperature_hud as temperature;
+                let reading = temperature::Reading::new(atlas, options, &text);
+                let position = options.int("horizonTemperaturePosition");
+                let tw = reading.width;
+                let pad = reading.padding;
+                let (x, y) = match position {
+                    1 => (7.0 + pad, 7.0 + pad),
+                    2 => {
+                        let effects_height: f32 = if self.potions.effects.list.is_empty() {
+                            0.0
+                        } else {
+                            50.0
+                        };
+                        let slots = self.toast_slots_used();
+                        let toast_height = (u32::BITS - slots.leading_zeros()) as f32 * 32.0;
+                        (
+                            w - tw - 7.0 - pad,
+                            7.0 + effects_height.max(toast_height) + pad,
+                        )
+                    }
+                    temperature::CUSTOM_POSITION => {
+                        reading.custom_origin([w, h], temperature::position(options))
+                    }
+                    _ => (
+                        (w - tw) / 2.0,
+                        h - bar_height as f32 + 7.0 - reading.height - pad,
+                    ),
+                };
+                reading.draw(&mut batch, atlas, &text, (x, y));
+                if position == 0 {
+                    // Keep the item name and transient messages above the reading.
+                    bar_height += (reading.height + 2.0 * pad + 5.0).ceil() as i32;
+                    message_y = message_y.min(h - bar_height as f32 - 24.0);
+                }
+            }
             if contextual == ContextualBar::Locator {
                 let draws = self.locator_bar_draws(wi, hi);
                 hud_layout::paint(&mut batch, &self.gui.atlas, &draws);
@@ -6768,7 +6813,7 @@ impl Game<'_> {
             && at.elapsed() < Duration::from_secs(3)
         {
             let tw = HudBatch::text_width(atlas, text);
-            batch.text(atlas, text, (w - tw) / 2.0, h - 59.0, u32::MAX, true);
+            batch.text(atlas, text, (w - tw) / 2.0, message_y, u32::MAX, true);
         }
         self.draw_chat(&mut batch);
         self.draw_tab_list(&mut batch);

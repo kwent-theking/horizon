@@ -15,7 +15,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        suite: [menus, protocol]
+        suite: [menus, protocol, temperature-hud]
     steps:
       - uses: actions/checkout@v4
         with:
@@ -42,3 +42,8 @@ jobs:
       - name: Verify item translation and Iron's spell data
         if: matrix.suite == 'protocol'
         run: cargo test --locked --profile fast -p horizon-protocol --lib
+      - name: Verify Mod Menu and temperature HUD controls
+        if: matrix.suite == 'temperature-hud'
+        run: |
+          cargo test --locked --profile fast -p horizon-client-render --lib temperature_
+          cargo test --locked --profile fast -p horizon-client --lib homeostatic

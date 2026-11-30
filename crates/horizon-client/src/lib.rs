@@ -83,6 +83,7 @@ pub mod modsync;
 pub mod motion;
 pub mod multiplayer;
 pub mod music;
+pub mod homeostatic;
 pub mod net;
 pub mod nether_portal;
 pub mod offline_name;

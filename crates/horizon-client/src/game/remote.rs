@@ -165,6 +165,7 @@ pub(super) struct Remote {
     /// RU: суб-уровни Sable (движущиеся группы чанков).
     pub(super) sublevels: horizon_client::sublevel::SubLevelManager,
     sable_dimension: Option<String>,
+    temperature: Option<horizon_client::homeostatic::Temperature>,
     pub(super) wheel_enabled: bool,
     wheel: steering_wheel::Input,
     wheel_server: Option<([i32; 3], bool)>,
@@ -639,6 +640,7 @@ impl Game<'_> {
             block_map: &[],
             decoder: ChunkDecoder::new(),
             sublevels: Default::default(),
+            temperature: None,
             sable_dimension: None,
             wheel_enabled: false,
             wheel: Default::default(),
@@ -1233,6 +1235,11 @@ impl Game<'_> {
                     }
                 }
                 Event::Sable(packet) => self.handle_sable_packet(*packet),
+                Event::HomeostaticTemperature(sample) => {
+                    if let Some(remote) = self.remote.as_mut() {
+                        remote.temperature = Some(sample);
+                    }
+                }
                 Event::PlayerAnim(event) => {
                     if let Some(r) = &self.remote {
                         let local = horizon_client::player_anim::LocalPlayer {
@@ -1260,6 +1267,7 @@ impl Game<'_> {
                         r.tab_players.clear();
                         r.listed.clear();
                         r.sable_dimension = None;
+                        r.temperature = None;
                     }
                     self.set_registries(registries);
                 }
@@ -1450,6 +1458,7 @@ impl Game<'_> {
         r.position_sender = Default::default();
         r.deck_rider = Default::default();
         r.predictions.clear();
+        r.temperature = None;
         self.set_mode_id(spawn.game_type);
         self.dim = Dim::from_id(&spawn.dimension);
         // ClientPacketListener.handleLogin / handleRespawn: the server's
@@ -7906,6 +7915,14 @@ impl Game<'_> {
             "entity_id": r.entity_id,
             "dimension": r.dimension.name,
             "game_mode": r.game_mode,
+            "temperature": r.survival_temperature().map(|sample| serde_json::json!({
+                "local": sample.local,
+                "skin": sample.skin,
+                "core": sample.core,
+                "celsius": horizon_client::homeostatic::Temperature::celsius(sample.local),
+                "hud": sample.hud_text(self.settings.file.int("horizonTemperatureUnits") == 1),
+                "hud_visible": self.settings.file.bool("horizonTemperatureVisible"),
+            })),
             "chunks": self.world.chunks.len(),
             "entities": r.entities.values().fold(std::collections::BTreeMap::<&str, u32>::new(), |mut m, t| {
                 *m.entry(t.kind.as_str()).or_default() += 1;
@@ -8457,6 +8474,10 @@ impl horizon_client::interaction_input::InteractionWorld for RemoteInputWorld<'_
 }
 
 impl Remote {
+    pub(super) fn survival_temperature(&self) -> Option<horizon_client::homeostatic::Temperature> {
+        self.temperature.filter(|_| self.game_mode == 0)
+    }
+
     pub(super) fn player_is_spectator(&self, id: i32) -> bool {
         self.level_players
             .get(&id)

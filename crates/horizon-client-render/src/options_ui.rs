@@ -12,6 +12,7 @@ use crate::{
     keybinds::{self, CATEGORIES, KeyBinds, MAPPINGS},
     lang::{self, LanguageInfo},
     settings::{SOUND_SOURCES, Settings},
+    temperature_hud as temperature,
     text::{self, Style, Text},
     ui,
 };
@@ -181,6 +182,11 @@ impl Opt {
             Opt::SharePresence => "sharePresence",
             Opt::DirectionalAudio => "directionalAudio",
             Opt::MusicToast => "musicToast",
+            Opt::TemperatureVisible => "horizonTemperatureVisible",
+            Opt::TemperaturePosition => "horizonTemperaturePosition",
+            Opt::TemperatureStyle => "horizonTemperatureStyle",
+            Opt::TemperatureUnits => "horizonTemperatureUnits",
+            Opt::TemperatureSize => "horizonTemperatureScale",
             _ => return None,
         })
     }
@@ -199,6 +205,11 @@ impl Opt {
             Opt::Volume(_) => "soundCategory.master",
             Opt::SoundDevice => "options.audioDevice",
             Opt::GuiScale => "options.guiScale",
+            Opt::TemperatureVisible => "horizon.temperature.visible",
+            Opt::TemperaturePosition => "horizon.temperature.position",
+            Opt::TemperatureStyle => "horizon.temperature.style",
+            Opt::TemperatureUnits => "horizon.temperature.units",
+            Opt::TemperatureSize => "horizon.temperature.size",
             Opt::ViewBobbing => "options.viewBobbing",
             Opt::Gamma => "options.gamma",
             Opt::MaxFps => "options.framerateLimit",
@@ -314,6 +325,11 @@ impl Opt {
             | Opt::GlintSpeed
             | Opt::GlintStrength
             | Opt::PanoramaSpeed => Kind::Slider(s.file.double(self.file_key().unwrap()) as f32),
+            Opt::TemperatureSize => unit(
+                temperature::percent(&s.file) as f32,
+                temperature::MIN_PERCENT as f32,
+                temperature::MAX_PERCENT as f32,
+            ),
             Opt::Fov => unit(s.fov, 30.0, 110.0),
             Opt::RenderDistance => unit(
                 s.render_distance as f32,
@@ -383,6 +399,39 @@ impl Opt {
     pub fn label(self, s: &Settings) -> Text {
         let c = self.caption();
         match self {
+            Opt::TemperatureVisible => generic(c, on_off(s.file.bool("horizonTemperatureVisible"))),
+            Opt::TemperaturePosition => generic(
+                c,
+                tr([
+                    "horizon.temperature.above_bars",
+                    "horizon.temperature.top_left",
+                    "horizon.temperature.top_right",
+                    "horizon.temperature.custom",
+                ][s
+                    .file
+                    .int("horizonTemperaturePosition")
+                    .clamp(0, temperature::CUSTOM_POSITION) as usize]),
+            ),
+            Opt::TemperatureStyle => generic(
+                c,
+                tr(if s.file.int("horizonTemperatureStyle") == 0 {
+                    "horizon.temperature.text"
+                } else {
+                    "horizon.temperature.badge"
+                }),
+            ),
+            Opt::TemperatureUnits => generic(
+                c,
+                Text::literal(if s.file.int("horizonTemperatureUnits") == 0 {
+                    "°C"
+                } else {
+                    "°F"
+                }),
+            ),
+            Opt::TemperatureSize => generic(
+                c,
+                Text::literal(format!("{}%", temperature::percent(&s.file))),
+            ),
             Opt::ChatDelay => tr("options.chat.delay_none"),
             Opt::FovEffects
             | Opt::DarknessPulsing
@@ -704,6 +753,13 @@ impl Opt {
         let v = v.clamp(0.0, 1.0);
         let step = |lo: f32, hi: f32| (lo + v * (hi - lo)).round();
         match self {
+            Opt::TemperatureSize => s.file.set(
+                "horizonTemperatureScale",
+                crate::options_file::V::Int(step(
+                    temperature::MIN_PERCENT as f32,
+                    temperature::MAX_PERCENT as f32,
+                ) as i32),
+            ),
             Opt::FovEffects | Opt::DarknessPulsing => s.file.set(
                 self.file_key().unwrap(),
                 crate::options_file::V::Double(f64::from(v).powi(2)),
@@ -798,7 +854,20 @@ impl Opt {
                     value + 1
                 };
             }
-            Opt::TextBackground
+            Opt::TemperaturePosition | Opt::TemperatureStyle | Opt::TemperatureUnits => {
+                let key = self.file_key().unwrap();
+                let count = if self == Opt::TemperaturePosition {
+                    4
+                } else {
+                    2
+                };
+                s.file.set(
+                    key,
+                    crate::options_file::V::Int(i32::from(next(s.file.int(key) as u8, count))),
+                );
+            }
+            Opt::TemperatureVisible
+            | Opt::TextBackground
             | Opt::HideLightningFlashes
             | Opt::HideSplashTexts
             | Opt::HighContrastBlockOutlines
@@ -1029,6 +1098,8 @@ pub enum Page {
     /// Horizon Settings: every page Horizon adds, as a mod's settings
     /// screen hangs off vanilla's Options.
     Horizon,
+    Temperature,
+    TemperatureLayout,
     /// AI Agent: agent control on or off, whether an agent is connected, the connection details.
     Agent,
     /// SkinCustomizationScreen: the skin layers and Main Hand.
@@ -1060,6 +1131,7 @@ enum Act {
     NativeKey(usize, usize),
     NativeButton(usize, usize),
     OpenModFolder,
+    ResetTemperaturePosition,
     /// Credits & Attribution's Credits button (WinScreen without the poem).
     Credits,
     CopyAgentDetails,
@@ -1177,6 +1249,7 @@ pub struct OptionsUi {
     /// `mods.installed`, `None` when nothing is selected.
     /// RU: выбранный мод на странице Mods (клик = выбор, повтор = toggle).
     pub(crate) mods_selected: Option<usize>,
+    temperature_dragging: bool,
     /// Packs: the packs found and the selection the screen opens with.
     pub pack_infos: Vec<crate::pack_screen::PackInfo>,
     pub pack_selection: Vec<String>,
@@ -1221,6 +1294,7 @@ impl Default for OptionsUi {
             language_search: search,
             settings_search,
             mods_selected: None,
+            temperature_dragging: false,
             pack_infos: Vec::new(),
             pack_selection: Vec::new(),
             pack_screen: None,
@@ -1436,6 +1510,8 @@ impl OptionsUi {
             Page::Extras => "horizon.pages.extras",
             Page::Credits => "credits_and_attribution.screen.title",
             Page::Horizon => "horizon.pages.settings",
+            Page::Temperature => "horizon.temperature.title",
+            Page::TemperatureLayout => "horizon.temperature.layout",
             Page::Agent => "horizon.pages.agent",
         }
     }
@@ -1525,6 +1601,7 @@ impl OptionsUi {
     }
 
     fn list_rows(&self, s: &Settings) -> Vec<Row> {
+        let open = |key: &str, page| button(0.0, 0.0, 150.0, tr(key), Act::Push(page));
         match self.page() {
             Page::Extras => {
                 // Each section's switches two to a row, as vanilla's
@@ -1574,8 +1651,6 @@ impl OptionsUi {
             Page::Horizon => {
                 // Two to a row, as vanilla's OptionsList.addSmall lays out
                 // buttons; each opens a page built from vanilla's widgets.
-                let open =
-                    |key: &str, page: Page| button(0.0, 0.0, 150.0, tr(key), Act::Push(page));
                 vec![
                     Row::Buttons(
                         open("horizon.pages.open.graphics", Page::Graphics),
@@ -1592,6 +1667,7 @@ impl OptionsUi {
                         open("horizon.pages.open.extras", Page::Extras),
                         Some(open("horizon.pages.open.mods", Page::Mods)),
                     ),
+                    Row::Buttons(open("horizon.temperature.open", Page::Temperature), None),
                     // No AI hides the AI Agent page and everything AI.
                     Row::Buttons(
                         self.extra_button(s, crate::extras::Item::DiscordPresence),
@@ -1609,6 +1685,19 @@ impl OptionsUi {
                     }),
                 )
                 .collect()
+            }
+            Page::Temperature => {
+                let mut rows = pairs(&[
+                    Opt::TemperatureVisible,
+                    Opt::TemperaturePosition,
+                    Opt::TemperatureStyle,
+                    Opt::TemperatureUnits,
+                ]);
+                rows.push(Row::Buttons(
+                    option_widget(s, Opt::TemperatureSize, 0.0, 0.0, 150.0),
+                    Some(open("horizon.temperature.layout", Page::TemperatureLayout)),
+                ));
+                rows
             }
             Page::Agent => {
                 let mut rows = vec![Row::Buttons(
@@ -1801,9 +1890,6 @@ impl OptionsUi {
             }
             Page::Font => pairs(&[Opt::ForceUnicode, Opt::JapaneseGlyphs]),
             Page::Mods => {
-                if s.mods.installed.is_empty() {
-                    return vec![Row::Header("horizon.mods.empty")];
-                }
                 // The Mods page's search box, as the settings search does:
                 // case-insensitive substring over title and id.
                 let query = self.settings_search.value.to_lowercase();
@@ -1819,22 +1905,41 @@ impl OptionsUi {
                     })
                     .map(|(i, _)| i)
                     .collect();
-                if listed.is_empty() {
-                    return Vec::new();
-                }
-                // ModMenu's header, exactly its wording: "42/115 Mods
-                // Displayed" while searching, "115 Mods" otherwise.
-                // RU: счётчик в формате ModMenu.
-                let count = if query.is_empty() {
-                    Text::literal(format!("{} Mods", s.mods.installed.len()))
-                } else {
-                    Text::literal(format!(
-                        "{}/{} Mods Displayed",
-                        listed.len(),
-                        s.mods.installed.len()
-                    ))
-                };
+                let temperature_installed = s.mods.installed.iter().any(|m| m.id == "homeostatic");
+                let temperature_visible = !temperature_installed
+                    && (query.is_empty()
+                        || "homeostatic".contains(&query)
+                        || lang::get("horizon.temperature.title")
+                            .to_lowercase()
+                            .contains(&query));
+                let count = Text::translate(
+                    "horizon.mods.displayed",
+                    &[
+                        Text::literal(
+                            (listed.len() + usize::from(temperature_visible)).to_string(),
+                        ),
+                        Text::literal(
+                            (s.mods.installed.len() + usize::from(!temperature_installed))
+                                .to_string(),
+                        ),
+                    ],
+                );
                 let mut rows = vec![Row::Count(count)];
+                if temperature_visible {
+                    rows.push(Row::Buttons(
+                        inactive(button(
+                            0.0,
+                            0.0,
+                            150.0,
+                            Text::literal("Homeostatic"),
+                            Act::None,
+                        )),
+                        Some(open("horizon.mods.settings", Page::Temperature)),
+                    ));
+                }
+                if s.mods.installed.is_empty() && query.is_empty() {
+                    rows.push(Row::Header("horizon.mods.empty"));
+                }
                 rows.extend(listed.into_iter().map(|i| {
                     let installed = &s.mods.installed[i];
                     // ModMenu's list entry look: the mod's title, its id
@@ -1858,15 +1963,14 @@ impl OptionsUi {
                     let dead = installed.dev || installed.id.is_empty();
                     // A native mod gets its settings page's button beside
                     // the toggle.
-                    if installed.native.is_some() {
+                    if installed.native.is_some() || installed.id == "homeostatic" {
                         let toggle = button(0.0, 0.0, 150.0, label, Act::ToggleMod(i));
-                        let settings = button(
-                            0.0,
-                            0.0,
-                            150.0,
-                            tr("horizon.mods.settings"),
-                            Act::ModSettings(i),
-                        );
+                        let act = if installed.id == "homeostatic" {
+                            Act::Push(Page::Temperature)
+                        } else {
+                            Act::ModSettings(i)
+                        };
+                        let settings = button(0.0, 0.0, 150.0, tr("horizon.mods.settings"), act);
                         Row::Buttons(if dead { inactive(toggle) } else { toggle }, Some(settings))
                     } else {
                         let widget = button(0.0, 0.0, 310.0, label, Act::ToggleMod(i));
@@ -1918,6 +2022,18 @@ impl OptionsUi {
         // (list top, list bottom, content height)
         let (mut top, mut bottom, mut content) = (33.0, h - 33.0, 0.0);
         match page {
+            Page::TemperatureLayout => {
+                let width = (cx - 12.0).clamp(30.0, 150.0);
+                out.push(button(
+                    cx - width - 4.0,
+                    h - 27.0,
+                    width,
+                    tr("horizon.temperature.reset_position"),
+                    Act::ResetTemperaturePosition,
+                ));
+                out.push(button(cx + 4.0, h - 27.0, width, tr("gui.done"), Act::Done));
+                return (out, 0.0, 0.0, 0.0);
+            }
             Page::Main => {
                 out.push(Widget {
                     x: 0.0,
@@ -2432,6 +2548,36 @@ impl OptionsUi {
         let max = (content - (bottom - top)).max(0.0);
         self.scroll = self.scroll.clamp(0.0, max);
     }
+    fn temperature_preview((width, height): (f32, f32)) -> [f32; 4] {
+        [
+            12.0,
+            34.0,
+            (width - 24.0).max(1.0),
+            (height - 69.0).max(1.0),
+        ]
+    }
+
+    fn temperature_preview_reading(
+        atlas: &HudAtlas,
+        s: &Settings,
+    ) -> (&'static str, temperature::Reading) {
+        let text = if s.file.int("horizonTemperatureUnits") == 1 {
+            "70 °F"
+        } else {
+            "21 °C"
+        };
+        (text, temperature::Reading::new(atlas, &s.file, text))
+    }
+
+    fn temperature_preview_position(s: &Settings) -> [f32; 2] {
+        match s.file.int("horizonTemperaturePosition") {
+            1 => [0.0, 0.0],
+            2 => [1.0, 0.0],
+            temperature::CUSTOM_POSITION => temperature::position(&s.file),
+            _ => [0.5, 0.9],
+        }
+    }
+
     pub fn draw(
         &mut self,
         s: &Settings,
@@ -2496,6 +2642,31 @@ impl OptionsUi {
         let (widgets, top, bottom, content) = self.layout(s, w, h);
         let in_world = self.in_world;
         ui::menu_background(batch, atlas, 0.0, 0.0, w, h, in_world);
+        if self.page() == Page::TemperatureLayout {
+            let [x, y, width, height] = Self::temperature_preview((w, h));
+            let hint = tr("horizon.temperature.drag_hint");
+            batch.text_styled(
+                atlas,
+                &hint,
+                ((w - atlas.font.width_text(&hint)) / 2.0).max(0.0),
+                15.0,
+                u32::MAX,
+                true,
+            );
+            batch.fill(atlas, x, y, width, height, rgba(57, 77, 84, 255));
+            batch.fill(
+                atlas,
+                x + 1.0,
+                y + 1.0,
+                (width - 2.0).max(0.0),
+                (height - 2.0).max(0.0),
+                rgba(24, 32, 39, 255),
+            );
+            let (sample, reading) = Self::temperature_preview_reading(atlas, s);
+            let (px, py) =
+                reading.custom_origin([width, height], Self::temperature_preview_position(s));
+            reading.draw(batch, atlas, sample, (x + px, y + py));
+        }
         let list = bottom > top;
         if list {
             ui::list_background(batch, atlas, top, bottom, in_world);
@@ -2729,6 +2900,25 @@ impl OptionsUi {
             }
             return Vec::new();
         }
+        if self.page() == Page::TemperatureLayout && !right {
+            let [left, top, width, height] = Self::temperature_preview(size);
+            if (!drag && ui::hovered((x, y), left, top, width, height))
+                || (drag && self.temperature_dragging)
+            {
+                self.temperature_dragging = true;
+                let (_, reading) = Self::temperature_preview_reading(atlas, s);
+                let start = reading.custom_origin([width, height], [0.0, 0.0]);
+                let end = reading.custom_origin([width, height], [1.0, 1.0]);
+                temperature::set_position(
+                    &mut s.file,
+                    [
+                        (x - left - start.0 - reading.width / 2.0) / (end.0 - start.0).max(1.0),
+                        (y - top - start.1 - reading.height / 2.0) / (end.1 - start.1).max(1.0),
+                    ],
+                );
+                return Vec::new();
+            }
+        }
         if let Some(level) = Self::graphics_level(self.page()) {
             use crate::graphics_ui::Action;
             let mut events = Vec::new();
@@ -2931,6 +3121,12 @@ impl OptionsUi {
                         }
                         Act::NativeButton(i, b) => events.push(Event::NativeButton(i, b)),
                         Act::OpenModFolder => events.push(Event::OpenModFolder),
+                        Act::ResetTemperaturePosition => {
+                            temperature::set_position(&mut s.file, [0.5, 0.85]);
+                            s.file
+                                .set("horizonTemperaturePosition", crate::options_file::V::Int(0));
+                            events.push(Event::Changed);
+                        }
                         Act::PickShaderPack(i) => {
                             if let Some(pack) = s.shader_packs.get(i) {
                                 s.horizon.shader_pack = if s.horizon.shader_pack == pack.file {
@@ -2984,7 +3180,8 @@ impl OptionsUi {
         // release, even if the pointer has left the widget or its value stayed.
         let slider = self.dragging.take().is_some();
         let graphics_slider = self.graphics.release();
-        if slider || graphics_slider {
+        let temperature = std::mem::take(&mut self.temperature_dragging);
+        if slider || graphics_slider || temperature {
             vec![Event::ButtonClick, Event::Changed]
         } else {
             Vec::new()
@@ -3146,6 +3343,7 @@ impl OptionsUi {
         self.scroll = 0.0;
         self.scrollbar_drag_y = None;
         self.dragging = None;
+        self.temperature_dragging = false;
         self.slider_value = None;
         self.selected_key = None;
         self.selected_pad_action = None;
@@ -3314,6 +3512,18 @@ impl OptionsUi {
         }
         if key == K::Escape {
             return self.back(s);
+        }
+        if self.page() == Page::TemperatureLayout {
+            let [dx, dy] = match key {
+                K::ArrowLeft => [-0.01, 0.0],
+                K::ArrowRight => [0.01, 0.0],
+                K::ArrowUp => [0.0, -0.01],
+                K::ArrowDown => [0.0, 0.01],
+                _ => return Vec::new(),
+            };
+            let [x, y] = Self::temperature_preview_position(s);
+            temperature::set_position(&mut s.file, [x + dx, y + dy]);
+            return vec![Event::Changed];
         }
         if self.page() == Page::Language {
             if !self.language_search.key(key, false, false)
@@ -3523,6 +3733,62 @@ mod tests {
         assert!(file.set_text("renderDistance", "129").is_err());
         assert!(file.set_text("renderDistance", "1").is_err());
         assert_eq!(file.int("renderDistance"), 128);
+    }
+
+    #[test]
+    fn temperature_mod_settings_open_the_layout_editor_and_persist_drag_and_scale() {
+        let mut ui = OptionsUi::default();
+        let atlas = atlas();
+        let mut settings = Settings::default();
+        let size = (480.0, 270.0);
+        let framebuffer = [480, 270];
+        ui.show(Page::Mods);
+        for page in [Page::Temperature, Page::TemperatureLayout] {
+            let widget = ui.layout(&settings, size.0, size.1).0.into_iter().find(|widget| {
+                matches!(widget.kind, WKind::Button { act: Act::Push(target), .. } if target == page)
+            }).unwrap();
+            ui.click(
+                &mut settings,
+                &atlas,
+                widget.x + 2.0,
+                widget.y + 2.0,
+                size,
+                framebuffer,
+                false,
+                false,
+            );
+            assert_eq!(ui.page(), page);
+        }
+        ui.click(
+            &mut settings,
+            &atlas,
+            240.0,
+            133.0,
+            size,
+            framebuffer,
+            false,
+            false,
+        );
+        ui.click(
+            &mut settings,
+            &atlas,
+            470.0,
+            35.0,
+            size,
+            framebuffer,
+            true,
+            false,
+        );
+        assert!(ui.release().contains(&Event::Changed));
+        assert_eq!(temperature::position(&settings.file), [1.0, 0.0]);
+        assert_eq!(
+            settings.file.int("horizonTemperaturePosition"),
+            temperature::CUSTOM_POSITION
+        );
+        set_slider(Opt::TemperatureSize, &mut settings, 0.5);
+        let loaded = Settings::parse(&settings.serialize());
+        assert_eq!(temperature::percent(&loaded.file), 125);
+        assert_eq!(temperature::position(&loaded.file), [1.0, 0.0]);
     }
     fn atlas() -> HudAtlas {
         HudAtlas::build(std::path::Path::new("/nonexistent/horizon-test-assets")).unwrap()

@@ -162,6 +162,7 @@ pub enum Event {
     /// NeoForge advertised Sable's clientbound play channels.
     SableNegotiated,
     SteeringWheelSupport(bool),
+    HomeostaticTemperature(crate::homeostatic::Temperature),
     Sable(Box<crate::sable::Packet>),
     SableEntity(Box<play::Clientbound>, bool),
     /// A decoded player-animation payload (Iron's Spells, Better Combat).
@@ -1132,6 +1133,17 @@ fn receive_play(
             play::Clientbound::Disconnect(d) => return Ok(plain(&d.reason, lang)),
             play::Clientbound::CustomPayload(p) if p.channel == "minecraft:brand" => {
                 receive_brand(&p, send);
+            }
+            play::Clientbound::CustomPayload(p)
+                if probed_protocol == Some(767)
+                    && p.channel == crate::homeostatic::TEMPERATURE_CHANNEL =>
+            {
+                if probe.is_none()
+                    && let Some(sample) = crate::homeostatic::Temperature::decode(&p.data)
+                    && send.send(Event::HomeostaticTemperature(sample)).is_err()
+                {
+                    return Ok("Disconnected".into());
+                }
             }
             play::Clientbound::CustomPayload(p) if crate::sable::is_clientbound(&p.channel) => {
                 match crate::sable::decode(&p.channel, &p.data) {

@@ -80,6 +80,7 @@ pub mod sprites;
 pub mod streaming;
 pub mod tab_list;
 pub mod telemetry;
+pub mod temperature_hud;
 pub mod testgen;
 pub mod title_edition;
 pub mod trims;
