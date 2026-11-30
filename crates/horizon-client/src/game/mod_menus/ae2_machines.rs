@@ -466,7 +466,7 @@ impl State {
     }
 
     pub(super) fn nodes(&self, (ox, oy): (f32, f32), alternate: bool) -> Vec<Node> {
-        let node = |id: &str, label: String, kind, [x, y, w, h]| Node {
+        let node = |id: &str, label: String, kind, [x, y, w, h]: [f32; 4]| Node {
             id: id.into(),
             kind,
             label: Some(label),
