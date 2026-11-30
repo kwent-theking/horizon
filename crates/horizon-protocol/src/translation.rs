@@ -57,7 +57,7 @@ pub fn is_active() -> bool {
 
 /// The registries whose server names the unknown-id log lines quote, and the
 /// sound events CBC's blast waves name by registry id.
-const NAMED_REGISTRIES: [&str; 7] = [
+const NAMED_REGISTRIES: &[&str] = &[
     "minecraft:item",
     "minecraft:entity_type",
     "minecraft:command_argument_type",

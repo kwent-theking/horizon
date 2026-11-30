@@ -522,11 +522,19 @@ impl State {
         if self.toolbox && index < TOOLBOX_SLOTS {
             return Some((
                 SIZE.0 - 20.0 + (index % 3) as f32 * CELL,
-                height - 84.0 + (index / 3) as f32 * CELL,
+                self.toolbox_top(height) + 6.0 + (index / 3) as f32 * CELL,
             ));
         }
         let index = index - if self.toolbox { TOOLBOX_SLOTS } else { 0 };
         (index < self.variant.upgrades()).then_some((VIEW_CELLS_X, 6.0 + index as f32 * CELL))
+    }
+
+    fn toolbox_top(&self, height: f32) -> f32 {
+        if self.variant == Variant::PortableItem {
+            (height - 90.0).max(9.0 + self.variant.upgrades() as f32 * CELL)
+        } else {
+            height - 90.0
+        }
     }
 
     fn max_scroll(&self) -> usize {
@@ -879,7 +887,7 @@ impl State {
             );
         }
         if self.toolbox {
-            let target = [ox + width - 21.0, oy + height - 90.0];
+            let target = [ox + width - 21.0, oy + self.toolbox_top(height)];
             if !texture(
                 batch,
                 atlas,
@@ -1429,6 +1437,15 @@ mod tests {
             -1,
             0,
         );
+    }
+
+    #[test]
+    fn portable_item_cell_keeps_fourth_upgrade_clear_of_toolbox_at_minimum_height() {
+        let state = State::new(Variant::PortableItem, &[], Some(4));
+        assert_eq!(state.size().1, SIZE.1);
+        let (_, tool_y) = state.slot_position(300).unwrap();
+        let (_, upgrade_y) = state.slot_position(300 + TOOLBOX_SLOTS + 3).unwrap();
+        assert!(upgrade_y + CELL <= tool_y);
     }
 
     #[test]
