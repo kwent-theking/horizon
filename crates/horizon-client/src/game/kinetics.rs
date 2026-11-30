@@ -21,6 +21,7 @@ mod deployer;
 mod extra_addons;
 mod flap_display;
 pub(super) mod fluids;
+pub(super) mod gyro_bearing;
 pub(super) mod plot_aeronautics;
 mod indicators;
 mod instruments;
@@ -1361,10 +1362,11 @@ impl Game<'_> {
                 }
             }
 
-            let Some(spec) = spec_for_block(fact_name) else {
+            let spec = spec_for_block(fact_name);
+            if spec.is_none() && aero_part.is_none() {
                 continue;
-            };
-            let speed = if spec.block_name == specs::ENCASED_FAN.block_name {
+            }
+            let speed = if spec.is_some_and(|spec| spec.block_name == specs::ENCASED_FAN.block_name) {
                 fan_speed(speed)
             } else {
                 speed
@@ -1380,6 +1382,16 @@ impl Game<'_> {
                 .registry
                 .state(state)
                 .map(|s| &s.properties);
+            if matches!(aero_part, Some(aeronautics::Part::GyroBearing)) {
+                let facing = block_state_props.and_then(|props| props.get("facing"))
+                    .map_or("up", String::as_str);
+                let angle = aeronautics::angle_at(
+                    self.world.aeronautics_part_poses.get(&(x, y, z)).copied(), time,
+                );
+                self.emit_create_parts(at, light_val,
+                    gyro_bearing::plate_parts(facing, glam::Quat::IDENTITY, angle), out);
+                continue;
+            }
             if let Some(part) = aero_part {
                 let parts = part.parts(
                     |name| {
@@ -1395,6 +1407,7 @@ impl Game<'_> {
                 self.emit_create_parts(at, light_val, parts, out);
                 continue;
             }
+            let Some(spec) = spec else { continue };
             let axis_prop = block_state_props
                 .and_then(|p| p.get("axis"))
                 .map(|s| s.as_str());

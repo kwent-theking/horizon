@@ -14,6 +14,7 @@ use std::f32::consts::{FRAC_PI_2, PI};
 pub(super) const WOODEN: &str = "aeronautics:wooden_propeller";
 pub(super) const ANDESITE: &str = "aeronautics:andesite_propeller";
 pub(super) const SMART: &str = "aeronautics:smart_propeller";
+pub(super) const DRONEWORKS: &str = "droneworks:drone_propeller";
 pub(super) const BEARING: &str = "aeronautics:propeller_bearing";
 pub(super) const ENVELOPE_BE: &str = "aeronautics:envelope_encased_shaft";
 pub(super) const ANALOG: &str = "simulated:analog_transmission";
@@ -53,7 +54,9 @@ pub(super) enum Part {
     Wooden,
     Andesite,
     Smart,
+    DroneworksRotor,
     Bearing,
+    GyroBearing,
     EnvelopeShaft,
     Analog,
     AugerCog,
@@ -69,7 +72,9 @@ pub(super) fn is_kinetic_be(name: &str) -> bool {
         WOODEN
             | ANDESITE
             | SMART
+            | DRONEWORKS
             | BEARING
+            | super::gyro_bearing::BLOCK
             | ENVELOPE_BE
             | ANALOG
             | AUGER_BE
@@ -96,7 +101,9 @@ impl Part {
             WOODEN => Self::Wooden,
             ANDESITE => Self::Andesite,
             SMART => Self::Smart,
+            DRONEWORKS => Self::DroneworksRotor,
             BEARING => Self::Bearing,
+            super::gyro_bearing::BLOCK => Self::GyroBearing,
             ANALOG => Self::Analog,
             AUGER_COG => Self::AugerCog,
             WINCH => Self::Winch,
@@ -124,8 +131,10 @@ impl Part {
         use AeronauticsPartPose::*;
         matches!(
             (self, pose),
-            (Self::Wooden | Self::Andesite | Self::Smart, Rotor { .. })
-                | (Self::Bearing | Self::Borehead, Bearing { .. })
+            (
+                Self::Wooden | Self::Andesite | Self::Smart | Self::DroneworksRotor,
+                Rotor { .. }
+            ) | (Self::Bearing | Self::GyroBearing | Self::Borehead, Bearing { .. })
                 | (Self::Analog, CogSpeed(_))
                 | (Self::Swivel, SwivelCogSpeed(_))
                 | (Self::Spring, SpringAngle(_))
@@ -142,11 +151,18 @@ impl Part {
         use AeronauticsPartPose::*;
         let previous = previous.filter(|&pose| self.keeps_pose(pose));
         match self {
-            Self::Wooden | Self::Andesite | Self::Smart => {
+            Self::Wooden | Self::Andesite | Self::Smart | Self::DroneworksRotor => {
                 // airpressure/miniprop.nbt pairs Speed:64f with RotationSpeed:19.199995f.
-                let rate = degrees(tag, "RotationSpeed").or_else(|| {
-                    has_kinetic_speed(tag).then_some(rpm * DEGREES_PER_TICK_PER_RPM as f32)
-                });
+                let rate = if matches!(self, Self::DroneworksRotor)
+                    && degrees(tag, "Speed") == Some(0.0)
+                {
+                    // Droneworks can send the shaft stop before its visual rate has settled.
+                    Some(0.0)
+                } else {
+                    degrees(tag, "RotationSpeed").or_else(|| {
+                        has_kinetic_speed(tag).then_some(rpm * DEGREES_PER_TICK_PER_RPM as f32)
+                    })
+                };
                 let Some(degrees_per_tick) = rate.filter(|rate| rate.is_finite()) else {
                     return previous;
                 };
@@ -156,7 +172,7 @@ impl Part {
                     tick,
                 })
             }
-            Self::Bearing | Self::Borehead => {
+            Self::Bearing | Self::GyroBearing | Self::Borehead => {
                 let Some(angle) = degrees(tag, "Angle") else {
                     return previous;
                 };
@@ -222,7 +238,7 @@ impl Part {
         };
         let mut shaft_input = None;
         let (main, extra) = match self {
-            Self::Wooden | Self::Andesite | Self::Smart => {
+            Self::Wooden | Self::Andesite | Self::Smart | Self::DroneworksRotor => {
                 let reversed = prop("reversed") == Some("true");
                 let model = match (self, reversed) {
                     (Self::Wooden, false) => "aeronautics:block/wooden_propeller/propeller",
@@ -231,6 +247,8 @@ impl Part {
                     (Self::Andesite, true) => {
                         "aeronautics:block/andesite_propeller/propeller_reversed"
                     }
+                    (Self::DroneworksRotor, false) => DRONEWORKS_ROTOR,
+                    (Self::DroneworksRotor, true) => DRONEWORKS_ROTOR_REVERSED,
                     (_, false) => "aeronautics:block/smart_propeller/propeller",
                     (_, true) => "aeronautics:block/smart_propeller/propeller_reversed",
                 };
@@ -273,6 +291,7 @@ impl Part {
                 ),
                 Some(shaft_half()),
             ),
+            Self::GyroBearing => (shaft_half(), None),
             Self::EnvelopeShaft => (shaft(axis), None),
             Self::Analog | Self::AugerCog => {
                 let base = axis_y_rotation(axis);
@@ -397,7 +416,7 @@ fn block_rotation(x: f32, y: f32) -> Quat {
     Quat::from_rotation_y(-y) * Quat::from_rotation_x(-x)
 }
 
-fn up_mount(facing: &str) -> Quat {
+pub(super) fn up_mount(facing: &str) -> Quat {
     match facing {
         "up" => Quat::IDENTITY,
         "down" => block_rotation(PI, 0.0),

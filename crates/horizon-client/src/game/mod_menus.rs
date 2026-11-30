@@ -107,13 +107,24 @@ impl Menu {
     pub(super) fn incoming_slot(&self, id: &str, wire_slot: usize) -> Option<usize> {
         match self {
             Self::Storage(state) => Self::map_slot(state.slot_count(), wire_slot, true),
-            Self::Supplementaries(state) => Self::map_slot(state.slot_count(), wire_slot, false),
+            Self::Supplementaries(state) => {
+                let wire_own = state.wire_slots();
+                if (state.slot_count()..wire_own).contains(&wire_slot) {
+                    None
+                } else {
+                    Self::map_slot(wire_own, wire_slot, false)
+                }
+            }
             _ => Self::server_slot(id, wire_slot),
         }
     }
 
     pub(super) fn outgoing_slot(&self, id: &str, internal: usize) -> Option<usize> {
-        (0..self.slot_count() + 36).find(|&wire| self.incoming_slot(id, wire) == Some(internal))
+        let wire_own = match self {
+            Self::Supplementaries(state) => state.wire_slots(),
+            _ => self.slot_count(),
+        };
+        (0..wire_own + 36).find(|&wire| self.incoming_slot(id, wire) == Some(internal))
     }
 
     pub(super) fn slot_locked(&self, internal: usize) -> bool {
@@ -648,6 +659,23 @@ mod tests {
             assert_eq!(menu.incoming_slot(id, capacity + 27), Some(0));
             assert_eq!(menu.outgoing_slot(id, 35), Some(capacity + 26));
         }
+    }
+
+    #[test]
+    fn supplementaries_sack_skips_locked_padding_on_the_wire() {
+        let mut extra = Writer::new();
+        extra.bool(true);
+        extra.i64(pack_block_pos([0, 64, 0]));
+        extra.i32(20);
+        let id = "supplementaries:sack";
+        let menu = Menu::open(id, None, &extra.data, None).unwrap();
+        assert_eq!(menu.slot_count(), 20);
+        assert_eq!(menu.incoming_slot(id, 19), Some(319));
+        assert_eq!(menu.incoming_slot(id, 20), None);
+        assert_eq!(menu.incoming_slot(id, 26), None);
+        assert_eq!(menu.incoming_slot(id, 27), Some(9));
+        assert_eq!(menu.outgoing_slot(id, 8), Some(62));
+        assert_eq!(menu.outgoing_slot(id, 320), None);
     }
 
     #[test]

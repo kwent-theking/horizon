@@ -135,6 +135,7 @@ enum Received {
 
 pub(super) struct Remote {
     pub(super) plot_aeronautics: super::kinetics::plot_aeronautics::PlotParts,
+    pub(super) gyro_bearings: super::kinetics::gyro_bearing::GyroBearings,
     pub session: Session,
     /// The server's block state ids to ours (`server_states`): a modded
     /// 767 host's table, else empty (same numbering).
@@ -620,6 +621,7 @@ impl Game<'_> {
         self.boss_overlay.reset();
         self.remote = Some(Remote {
             plot_aeronautics: Default::default(),
+            gyro_bearings: Default::default(),
             session,
             brand: "unknown".into(),
             quiet_commands: false,

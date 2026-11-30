@@ -1,7 +1,7 @@
 //! Spin of an Aeronautics propeller contraption around its spawn axis.
 
 use super::{packet, text, valid_position};
-use glam::{DVec3, Mat4, Vec3};
+use glam::{DVec3, Mat4, Quat, Vec3};
 use horizon_client::world::AeronauticsPartPose;
 use horizon_world::nbt::Tag;
 
@@ -37,11 +37,15 @@ impl Rotor {
         })
     }
 
-    pub(super) fn transform(&self, angle: Option<f32>) -> Mat4 {
-        let pivot = Vec3::splat(0.5);
-        Mat4::from_translation(pivot)
-            * Mat4::from_axis_angle(self.axis, angle.unwrap_or(self.spawn_angle).to_radians())
-            * Mat4::from_translation(-pivot)
+    pub(super) fn transform(&self, angle: Option<f32>, tilt: Option<(Vec3, Quat)>) -> Mat4 {
+        let center = Vec3::splat(0.5);
+        let spin = Mat4::from_axis_angle(self.axis, angle.unwrap_or(self.spawn_angle).to_radians());
+        let (lever, tilt) = tilt.map_or((Vec3::ZERO, Quat::IDENTITY), |(normal, tilt)| (normal * 0.75, tilt));
+        Mat4::from_translation(center - lever)
+            * Mat4::from_quat(tilt)
+            * Mat4::from_translation(lever)
+            * spin
+            * Mat4::from_translation(-center)
     }
 }
 
@@ -73,6 +77,7 @@ pub(super) struct RenderedRotor {
     pub(super) entity: i32,
     pub(super) vertices: usize,
     pub(super) point_from_anchor: [f32; 3],
+    pub(super) plot_normal: Option<[f32; 3]>,
 }
 
 #[cfg(test)]
@@ -90,7 +95,7 @@ mod tests {
         assert_eq!(rotor.controller, [5, 300, 7]);
         let sail = Vec3::new(1.5, 0.5, 0.5);
         assert!(rotor
-            .transform(None)
+            .transform(None, None)
             .transform_point3(sail)
             .abs_diff_eq(Vec3::new(0.5, -0.5, 0.5), 1e-5));
         let pose = AeronauticsPartPose::Bearing {
@@ -100,7 +105,7 @@ mod tests {
         };
         let angle = controller_angle(pose, 27, 1.0, false);
         assert!(rotor
-            .transform(angle)
+            .transform(angle, None)
             .transform_point3(sail)
             .abs_diff_eq(Vec3::new(0.5, 1.5, 0.5), 1e-5));
         assert_eq!(controller_angle(pose, 27, 1.0, true), Some(0.0));

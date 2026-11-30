@@ -12,7 +12,7 @@ mod shot;
 
 use super::Game;
 use ejector::SpringEjector;
-use glam::{DVec3, Mat4, Vec3};
+use glam::{DVec3, Mat4, Quat, Vec3};
 use horizon_client::{block_entity_render::vertex_light, mesher::Vertex};
 use horizon_client_core::nbt_value::text;
 use horizon_core::position::BlockPos;
@@ -63,6 +63,7 @@ pub(super) struct ControllerPose {
     pub(super) piston_offset: Option<f64>,
     pub(super) cannon_angles: Option<(f32, f32)>,
     bearing_angle: Option<f32>,
+    bearing_tilt: Option<(Vec3, Quat)>,
 }
 
 pub(super) struct VisualPose<'a> {
@@ -551,7 +552,7 @@ impl State {
                 ejector_scale = recoil.map_or(1.0, |shot| shot.scale(alpha));
                 rest
             }
-            Drive::Bearing(rotor) => rotor.transform(control.bearing_angle),
+            Drive::Bearing(rotor) => rotor.transform(control.bearing_angle, control.bearing_tilt),
         };
         Some(VisualPose {
             anchor,
@@ -627,7 +628,35 @@ impl Game<'_> {
             {
                 continue;
             }
-            let control = state
+            let plot_bearing = if let Drive::Bearing(rotor) = &body.drive {
+                let controller = DVec3::from_array(rotor.controller.map(f64::from));
+                if let Some((_, ship)) = remote.sublevels.plot_at(controller) {
+                    let Some(ship) = ship else { continue };
+                    let Some(level) = remote.sublevels.get(ship) else { continue };
+                    let [x, y, z] = rotor.controller;
+                    let Some(block) = self.pack.assets.registry.state(level.block(x, y, z)) else { continue };
+                    let normal = match block.properties.get("facing").map(String::as_str) {
+                        Some("up") => Vec3::Y,
+                        Some("down") => Vec3::NEG_Y,
+                        Some("north") => Vec3::NEG_Z,
+                        Some("south") => Vec3::Z,
+                        Some("west") => Vec3::NEG_X,
+                        Some("east") => Vec3::X,
+                        _ => continue,
+                    };
+                    let anchor = controller + normal.as_dvec3();
+                    let gyro = remote.gyro_bearings.pose(rotor.controller, alpha);
+                    let bearing = gyro
+                        .and_then(|(_, _, bearing)| bearing)
+                        .or_else(|| remote.plot_aeronautics.bearing_pose(ship, rotor.controller));
+                    Some((level, anchor, gyro.map(|(normal, tilt, _)| (normal, tilt)), bearing))
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            let mut control = state
                 .controller(id)
                 .map_or_else(ControllerPose::default, |[x, y, z]| {
                     let pos = (x, y, z);
@@ -657,18 +686,34 @@ impl Game<'_> {
                             .and_then(|pose| bearing::controller_angle(
                                 *pose, self.world.game_time, alpha, entity.stalled,
                             )),
+                        ..ControllerPose::default()
                     }
                 });
+            if let Some((_, _, tilt, pose)) = plot_bearing {
+                control.bearing_tilt = tilt;
+                control.bearing_angle = pose.and_then(|pose| bearing::controller_angle(
+                    pose, self.world.game_time, alpha, entity.stalled,
+                ));
+            }
+            let plot_normal = control.bearing_tilt.map(|(normal, _)| normal);
             let Some(visual) = state.visual(id, alpha, control) else {
                 continue;
             };
-            let relative = visual.anchor - camera;
+            let (relative, translation) = plot_bearing.map_or_else(
+                || {
+                    let point = visual.anchor - camera;
+                    (point, Mat4::from_translation(point.as_vec3()))
+                },
+                |(level, anchor, _, _)| {
+                    let pose = level.render_pose(alpha);
+                    (pose.to_world(anchor) - camera, pose.model_matrix(anchor, camera).as_mat4())
+                },
+            );
             if relative.length_squared() > (range + body.radius).powi(2) {
                 continue;
             }
             let relative = relative.as_vec3();
             let rotor_start = out.len();
-            let translation = Mat4::from_translation(relative);
             let fixed = visual.blocks.iter().map(|block| (block, visual.transform));
             let moving = visual
                 .moving_blocks
@@ -686,7 +731,13 @@ impl Game<'_> {
                     continue;
                 }
                 let sample = (camera + center.as_dvec3()).floor().as_ivec3();
-                let light = vertex_light(self.world.light(sample.x, sample.y, sample.z));
+                let light = vertex_light(plot_bearing.map_or_else(
+                    || self.world.light(sample.x, sample.y, sample.z),
+                    |(level, anchor, _, _)| {
+                        let at = anchor.as_ivec3() + local.as_ivec3();
+                        level.light(at.x, at.y, at.z)
+                    },
+                ));
                 let [x, y, z] = block.local;
                 self.block_model_vertices(
                     block.state,
@@ -722,6 +773,7 @@ impl Game<'_> {
                     entity: id,
                     vertices: out.len() - rotor_start,
                     point_from_anchor: (Vec3::from_array(last.pos) - relative).to_array(),
+                    plot_normal: plot_normal.map(|normal| visual.transform.transform_vector3(normal).to_array()),
                 });
             }
         }

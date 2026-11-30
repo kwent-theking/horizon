@@ -52,6 +52,8 @@ jobs:
           cargo test --locked --profile fast -p horizon-client --lib sublevel::collision:: | tee collision-tests.log
           grep -F 'a_rotated_ship_wall_blocks_walking_until_the_wall_is_removed ... ok' collision-tests.log
           cargo test --locked --profile fast -p horizon-client --lib sublevel::tests::
+          cargo test --locked --profile fast -p horizon-client --bin horizon-client game::kinetics::gyro_bearing::
+          cargo test --locked --profile fast -p horizon-client --bin horizon-client game::create_contraption::bearing::
           cargo test --locked --profile fast -p horizon-port-pack --lib vertical_facing_preserves_mod_bearing_mounts
       - name: Verify item translation and Iron's spell data
         if: matrix.suite == 'protocol'

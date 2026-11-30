@@ -36,7 +36,7 @@ impl Container {
     }
 }
 
-pub(super) struct State {
+pub(in crate::game) struct State {
     container: Container,
     slots: usize,
     columns: usize,
@@ -80,6 +80,10 @@ impl State {
         self.slots
     }
 
+    pub(super) fn wire_slots(&self) -> usize {
+        self.slots.div_ceil(self.columns) * self.columns
+    }
+
     pub(super) fn slot_position(&self, internal: usize) -> Option<(f32, f32)> {
         match internal {
             0..=8 => Some((8.0 + internal as f32 * CELL, 142.0)),
@@ -96,10 +100,9 @@ impl State {
                     return None;
                 }
                 let row = index / self.columns;
-                let row_width = self.columns.min(self.slots - row * self.columns);
                 let rows = self.slots.div_ceil(self.columns);
                 Some((
-                    89.0 - row_width as f32 * 9.0 + (index % self.columns) as f32 * CELL,
+                    89.0 - self.columns as f32 * 9.0 + (index % self.columns) as f32 * CELL,
                     44.0 - rows as f32 * 9.0 + row as f32 * CELL,
                 ))
             }
@@ -185,16 +188,17 @@ mod tests {
     }
 
     #[test]
-    fn sack_renders_default_grid_and_centres_partial_rows_at_custom_capacity() {
+    fn sack_renders_default_grid_and_hides_registered_padding_at_custom_capacity() {
         let state = State::open("supplementaries:sack", &tile(9)).unwrap();
         assert_eq!(state.slot_position(300), Some((62.0, 17.0)));
         assert_eq!(state.slot_position(308), Some((98.0, 53.0)));
         let state = State::open("supplementaries:sack", &tile(20)).unwrap();
         assert_eq!(state.slot_count(), 20);
+        assert_eq!(state.wire_slots(), 27);
         assert_eq!(state.slot_position(308), Some((152.0, 17.0)));
         assert_eq!(state.slot_position(317), Some((152.0, 35.0)));
-        assert_eq!(state.slot_position(318), Some((71.0, 53.0)));
-        assert_eq!(state.slot_position(319), Some((89.0, 53.0)));
+        assert_eq!(state.slot_position(318), Some((8.0, 53.0)));
+        assert_eq!(state.slot_position(319), Some((26.0, 53.0)));
         assert_eq!(state.slot_position(320), None);
     }
 
