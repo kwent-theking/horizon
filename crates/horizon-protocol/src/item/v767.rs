@@ -430,6 +430,60 @@ fn iron_spell_container(r: &mut Reader<'_>) -> Result<horizon_world::nbt::Tag> {
     ))
 }
 
+/// AE2's portable cell components have no equivalent in a native item patch.
+/// The open ME menu supplies storage and upgrade contents independently.
+fn skip_ae2_cell_component(
+    name: &str,
+    r: &mut Reader<'_>,
+    depth: u32,
+    key_name: impl Fn(i32) -> Option<String>,
+) -> Result<bool> {
+    match name {
+        "ae2:stored_energy" | "ae2:energy_capacity" => {
+            r.f64()?;
+        }
+        "ae2:storage_cell_fuzzy_mode" => {
+            r.varint()?;
+        }
+        "ae2:upgrades" => {
+            for _ in 0..r.count(256)? {
+                skip_slot(r, depth)?;
+            }
+        }
+        "ae2:storage_cell_inv" | "ae2:storage_cell_config_inv" => {
+            for _ in 0..r.count(r.remaining())? {
+                if !r.bool()? {
+                    continue;
+                }
+                let key_type = r.varint()?;
+                let name = key_name(key_type);
+                match name.as_deref().or(match key_type {
+                    0 => Some("ae2:i"),
+                    1 => Some("ae2:f"),
+                    _ => None,
+                }) {
+                    Some("ae2:i") => skip_slot(r, depth)?,
+                    Some("ae2:f") => {
+                        if r.varint()? <= 0 {
+                            return Err(Error::new("empty AE2 fluid storage key"));
+                        }
+                        r.varint()?; // Fluid id.
+                        skip_patch(r, depth)?;
+                    }
+                    _ => {
+                        return Err(Error::new(format!(
+                            "unknown AE2 storage key type {key_type}"
+                        )));
+                    }
+                }
+                r.varlong()?;
+            }
+        }
+        _ => return Ok(false),
+    }
+    Ok(true)
+}
+
 /// Reads one 1.21.1 value of component type `kind` and writes it in 26.3's
 /// codec. Returns the 26.3 component it became, or `None` when 26.3 has no
 /// counterpart (the value is read and left out).
@@ -444,6 +498,15 @@ fn value_767(
         // oracle exported one, and left out.
         if let Some(read) = codec_tree::skip_server(COMPONENT_REGISTRY, kind, r, depth) {
             read?;
+            crate::translation::left_out_767(COMPONENT_REGISTRY, kind);
+            return Ok(None);
+        }
+        if let Some(name) = crate::translation::server_name(COMPONENT_REGISTRY, kind)
+            && matches!(name.get(..4), Some("ae2:"))
+            && skip_ae2_cell_component(&name, r, depth, |id| {
+                crate::translation::server_name("ae2:keytypes", id)
+            })?
+        {
             crate::translation::left_out_767(COMPONENT_REGISTRY, kind);
             return Ok(None);
         }
@@ -1282,6 +1345,49 @@ mod tests {
         assert_eq!(w.data, [44, 3, 0, 0]);
         assert!(template(&mut Reader::new(&[0]), &mut Writer::new()).is_err());
         assert_eq!(convert(&[0]), [0]);
+    }
+
+    #[test]
+    fn ae2_portable_cell_components_leave_the_next_slot_aligned() {
+        let mut cell = Writer::new();
+        cell.varint(3);
+        cell.bool(true);
+        cell.varint(9); // Item key type remapped by the server.
+        cell.varint(1); // Stack count.
+        cell.varint(2); // Item id.
+        cell.varint(0); // Added components.
+        cell.varint(0); // Removed components.
+        cell.varlong(64);
+        cell.bool(true);
+        cell.varint(1); // Fluid key type.
+        cell.varint(1); // Fluid-stack amount.
+        cell.varint(2); // Fluid id.
+        cell.varint(0);
+        cell.varint(0);
+        cell.varlong(2000);
+        cell.bool(false);
+        cell.f64(20_000.0);
+        cell.u8(42);
+        let mut reader = Reader::new(&cell.data);
+        assert!(
+            skip_ae2_cell_component("ae2:storage_cell_inv", &mut reader, 1, |id| {
+                (id == 9).then(|| "ae2:i".into())
+            })
+            .unwrap()
+        );
+        assert!(skip_ae2_cell_component("ae2:stored_energy", &mut reader, 1, |_| None).unwrap());
+        assert_eq!(reader.u8().unwrap(), 42);
+        assert_eq!(reader.remaining(), 0);
+        let truncated = &cell.data[..5];
+        assert!(
+            skip_ae2_cell_component(
+                "ae2:storage_cell_inv",
+                &mut Reader::new(truncated),
+                1,
+                |_| { Some("ae2:i".into()) }
+            )
+            .is_err()
+        );
     }
 
     #[test]

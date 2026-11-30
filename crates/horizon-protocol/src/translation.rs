@@ -65,6 +65,7 @@ const NAMED_REGISTRIES: [&str; 7] = [
     "minecraft:particle_type",
     "minecraft:sound_event",
     "neoforge:entity_data_serializers",
+    "ae2:keytypes",
 ];
 
 /// (registry, id) -> the server's name.

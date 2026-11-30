@@ -1,4 +1,4 @@
-//! The wired ME storage terminal in AE2 19.2.18 (Minecraft 1.21.1).
+//! ME storage screens in AE2 19.2.18 (Minecraft 1.21.1).
 use std::collections::{BTreeMap, HashMap};
 
 use horizon_client::hud::{HudAtlas, HudBatch, rgba};
@@ -9,6 +9,8 @@ use horizon_protocol::{Error, Result};
 pub(super) const ID: &str = "ae2:item_terminal";
 pub(super) const CHEST_ID: &str = "ae2:basic_cell_chest";
 pub(super) const WIRELESS_ID: &str = "ae2:wirelessterm";
+pub(super) const PORTABLE_ITEM_ID: &str = "ae2:portable_item_cell";
+pub(super) const PORTABLE_FLUID_ID: &str = "ae2:portable_fluid_cell";
 const TOOLBOX_SLOTS: usize = 9;
 pub(super) const SIZE: (f32, f32) = (195.0, 152.0);
 const COLUMNS: usize = 9;
@@ -31,6 +33,8 @@ pub(super) enum Variant {
     Wired,
     Chest,
     Wireless,
+    PortableItem,
+    PortableFluid,
 }
 
 impl Variant {
@@ -39,6 +43,8 @@ impl Variant {
             ID => Some(Self::Wired),
             CHEST_ID => Some(Self::Chest),
             WIRELESS_ID => Some(Self::Wireless),
+            PORTABLE_ITEM_ID => Some(Self::PortableItem),
+            PORTABLE_FLUID_ID => Some(Self::PortableFluid),
             _ => None,
         }
     }
@@ -48,7 +54,12 @@ impl Variant {
     }
 
     fn upgrades(self) -> usize {
-        if self == Self::Wireless { 2 } else { 0 }
+        match self {
+            Self::Wireless => 2,
+            Self::PortableItem => 4,
+            Self::PortableFluid => 3,
+            _ => 0,
+        }
     }
 
     pub(super) fn base_slots(self) -> usize {
@@ -56,7 +67,11 @@ impl Variant {
     }
 
     fn type_filter(self) -> bool {
-        self != Self::Chest
+        matches!(self, Self::Wired | Self::Wireless)
+    }
+
+    fn auto_crafting(self) -> bool {
+        !matches!(self, Self::PortableItem | Self::PortableFluid)
     }
 }
 
@@ -238,12 +253,14 @@ impl State {
     }
 
     fn toolbar_rect(&self, index: usize) -> Option<[f32; 4]> {
-        let index = match (self.variant.type_filter(), index) {
-            (false, 2) => return None,
-            (false, 3..) => index - 1,
-            _ => index,
-        };
-        Some(toolbar_rect(index))
+        let view = self.variant.auto_crafting();
+        let types = self.variant.type_filter();
+        if (index == 1 && !view) || (index == 2 && !types) {
+            return None;
+        }
+        Some(toolbar_rect(
+            index - usize::from(index > 1 && !view) - usize::from(index > 2 && !types),
+        ))
     }
 
     pub(super) fn diagnostics(&self) -> Diagnostics<'_> {
@@ -425,8 +442,9 @@ impl State {
         self.visible.clear();
         for (&serial, entry) in &self.entries {
             if (self.variant.type_filter() && self.key_types.get(&entry.key_type) == Some(&false))
-                || (self.view == 1 && entry.stored <= 0)
-                || (self.view == 2 && !entry.craftable)
+                || (self.variant.auto_crafting()
+                    && ((self.view == 1 && entry.stored <= 0)
+                        || (self.view == 2 && !entry.craftable)))
             {
                 continue;
             }
@@ -612,7 +630,7 @@ impl State {
             self.type_filters_open = false;
             return Click::Consumed;
         }
-        if in_rect(pos, CRAFTING_STATUS) && button == 0 {
+        if self.variant.auto_crafting() && in_rect(pos, CRAFTING_STATUS) && button == 0 {
             let mut writer = Writer::new();
             writer.bool(true);
             writer.string("ae2:craftingstatus");
@@ -673,6 +691,13 @@ impl State {
         let Some(serial) = self.virtual_slot(pos) else {
             return Click::Ignored;
         };
+        if self.variant == Variant::PortableFluid && button == 1 {
+            // The server owns fluid capabilities, including modded tanks.
+            if carried {
+                return self.empty_carried_fluid(shift, container_id);
+            }
+            return Click::Consumed;
+        }
         let Some(action) = self.grid_action(serial, button, shift, space, carried, creative) else {
             return Click::Consumed;
         };
@@ -689,6 +714,9 @@ impl State {
         creative: bool,
     ) -> Option<Action> {
         let Some(entry) = self.entries.get(&serial) else {
+            if self.variant == Variant::PortableFluid {
+                return None;
+            }
             return match (button, shift, carried) {
                 (0, false, true) => Some(Action::Pickup),
                 (1, false, true) => Some(Action::Split),
@@ -707,7 +735,9 @@ impl State {
         }
         match (button, shift) {
             (0, false)
-                if !carried && (self.view == 2 || (entry.stored == 0 && entry.craftable)) =>
+                if self.variant.auto_crafting()
+                    && !carried
+                    && (self.view == 2 || (entry.stored == 0 && entry.craftable)) =>
             {
                 Some(Action::AutoCraft)
             }
@@ -715,7 +745,7 @@ impl State {
             (1, false) => Some(Action::Split),
             (0, true) => Some(Action::ShiftClick),
             (1, true) => Some(Action::PickupSingle),
-            (2, _) if entry.craftable => Some(Action::AutoCraft),
+            (2, _) if self.variant.auto_crafting() && entry.craftable => Some(Action::AutoCraft),
             (2, _) if creative => Some(Action::Duplicate),
             _ => None,
         }
@@ -944,24 +974,26 @@ impl State {
             raised(batch, atlas, thumb);
         }
 
-        let [x, y, w, h] = CRAFTING_STATUS;
-        raised(batch, atlas, [ox + x, oy + y, w, h]);
-        icon(
-            batch,
-            atlas,
-            [ox + x + 2.0, oy + y + 2.0],
-            [48.0, 144.0],
-            "C",
-        );
-        if let Some(jobs) = self.crafting_jobs.filter(|&jobs| jobs > 0) {
-            batch.text(
+        if self.variant.auto_crafting() {
+            let [x, y, w, h] = CRAFTING_STATUS;
+            raised(batch, atlas, [ox + x, oy + y, w, h]);
+            icon(
+                batch,
                 atlas,
-                &jobs.to_string(),
-                ox + x + 11.0,
-                oy + y + 11.0,
-                u32::MAX,
-                true,
+                [ox + x + 2.0, oy + y + 2.0],
+                [48.0, 144.0],
+                "C",
             );
+            if let Some(jobs) = self.crafting_jobs.filter(|&jobs| jobs > 0) {
+                batch.text(
+                    atlas,
+                    &jobs.to_string(),
+                    ox + x + 11.0,
+                    oy + y + 11.0,
+                    u32::MAX,
+                    true,
+                );
+            }
         }
 
         let icons = [
@@ -1088,7 +1120,7 @@ impl State {
                 lines.push("Craftable".into());
             }
             tooltip(batch, atlas, cursor, &lines);
-        } else if in_rect(relative, CRAFTING_STATUS) {
+        } else if self.variant.auto_crafting() && in_rect(relative, CRAFTING_STATUS) {
             tooltip(batch, atlas, cursor, &["Crafting Status".into()]);
         } else {
             let labels = [
@@ -1360,5 +1392,85 @@ mod tests {
         state.refresh();
         assert_eq!(state.visible_entries().count(), 1);
         assert!(state.toolbar_rect(2).is_none());
+    }
+
+    #[test]
+    fn portable_item_cell_shows_stored_items_and_uses_inventory_actions() {
+        let mut state = State::new(Variant::PortableItem, &[], None);
+        state.connected = true;
+        state.view = 2;
+        state.key_types.insert(0, false);
+        state.apply_entry(Update {
+            serial: 31,
+            key: Some((
+                0,
+                Key {
+                    name: "Stone".into(),
+                    resource: "minecraft:stone".into(),
+                    item: Some(Stack::new(1, 1)),
+                },
+            )),
+            stored: 64,
+            requestable: 0,
+            craftable: false,
+        });
+        state.refresh();
+        assert_eq!(state.visible_entries().next().unwrap().1.stored, 64);
+        assert!(state.toolbar_rect(1).is_none());
+        assert!(state.toolbar_rect(2).is_none());
+        assert_eq!(state.toolbar_rect(3), Some(toolbar_rect(1)));
+        assert!(matches!(
+            state.click((172.0, 0.0), 0, false, false, false, false, 7),
+            Click::Ignored
+        ));
+        assert_interaction(state.click(GRID, 1, false, false, false, false, 7), 31, 1);
+        assert_interaction(
+            state.click((GRID.0 + CELL, GRID.1), 0, false, false, true, false, 7),
+            -1,
+            0,
+        );
+    }
+
+    #[test]
+    fn portable_fluid_cell_fills_and_empties_containers_using_server_actions() {
+        let mut state = State::new(Variant::PortableFluid, &[], None);
+        state.connected = true;
+        state.apply_entry(Update {
+            serial: 45,
+            key: Some((
+                1,
+                Key {
+                    name: "Water".into(),
+                    resource: "minecraft:water".into(),
+                    item: None,
+                },
+            )),
+            stored: 2000,
+            requestable: 0,
+            craftable: false,
+        });
+        state.refresh();
+        assert_eq!(state.visible_entries().next().unwrap().1.stored, 2000);
+        assert_interaction(state.click(GRID, 0, false, false, true, false, 7), 45, 8);
+        assert_interaction(state.click(GRID, 0, true, false, false, false, 7), 45, 11);
+        assert_interaction(state.click(GRID, 0, true, false, true, false, 7), 45, 10);
+        assert_interaction(state.click(GRID, 1, false, false, true, false, 7), -1, 12);
+        let empty = (GRID.0 + CELL, GRID.1);
+        assert_interaction(state.click(empty, 1, true, false, true, false, 7), -1, 13);
+        assert!(matches!(
+            state.click(empty, 0, false, false, true, false, 7),
+            Click::Consumed
+        ));
+    }
+
+    fn assert_interaction(click: Click, serial: i64, action: i32) {
+        let Click::Send(INTERACTION, bytes) = click else {
+            panic!("expected an AE2 storage interaction");
+        };
+        let mut reader = Reader::new(&bytes);
+        assert_eq!(reader.i32().unwrap(), 7);
+        assert_eq!(reader.varlong().unwrap(), serial);
+        assert_eq!(reader.varint().unwrap(), action);
+        assert_eq!(reader.remaining(), 0);
     }
 }

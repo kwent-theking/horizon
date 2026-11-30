@@ -654,6 +654,27 @@ mod tests {
     }
 
     #[test]
+    fn ae2_portable_cells_keep_distinct_upgrade_counts_and_lock_their_host() {
+        let mut locator = Writer::new();
+        locator.string("appeng.menu.locator.InventoryItemLocator");
+        locator.i32(40);
+        for (id, upgrades) in [(ae2::PORTABLE_ITEM_ID, 4), (ae2::PORTABLE_FLUID_ID, 3)] {
+            let mut menu = Menu::open(id, None, &locator.data, None).unwrap();
+            assert_eq!(Menu::own_slots(id), Some(upgrades));
+            assert!(menu.slot_locked(504));
+            assert!(!menu.slot_locked(0));
+            assert_eq!(menu.incoming_slot(id, upgrades - 1), Some(299 + upgrades));
+            assert_eq!(menu.incoming_slot(id, upgrades), Some(0));
+            assert_eq!(
+                menu.sync_contents_count(9 + upgrades + 36),
+                Some(9 + upgrades)
+            );
+            assert_eq!(menu.incoming_slot(id, 9 + upgrades), Some(0));
+            assert_eq!(menu.outgoing_slot(id, 35), Some(9 + upgrades + 35));
+        }
+    }
+
+    #[test]
     fn decodes_advanced_menu_without_truncating_data() {
         let mut writer = Writer::new();
         writer.varint(7);
