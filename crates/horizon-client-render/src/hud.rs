@@ -866,6 +866,10 @@ impl HudAtlas {
                     "farmersdelight/textures/item/empty_container_slot_bowl.png",
                     "ae2/textures/guis/terminal.png",
                     "ae2/textures/guis/states.png",
+                    "ae2/textures/guis/drive.png",
+                    "ae2/textures/guis/condenser.png",
+                    "ae2/textures/guis/spatialio.png",
+                    "ae2/textures/guis/priority.png",
                     "ae2/textures/gui/sprites/big_scroller.png",
                     "ae2/textures/gui/sprites/big_scroller_disabled.png",
                     // These stock models refer to the legacy plural directory.

@@ -14,6 +14,7 @@ use serde_json::{Value, json};
 use winit::keyboard::KeyCode;
 
 mod ae2;
+mod ae2_machines;
 mod apotheosis;
 mod arcane_anvil;
 mod farmers_delight;
@@ -21,6 +22,7 @@ mod supplementaries;
 
 pub(super) enum Menu {
     Storage(ae2::State),
+    Ae2Machine(ae2_machines::State),
     Cooking(farmers_delight::State, Option<[i32; 3]>),
     Reforging(apotheosis::State),
     ArcaneAnvil,
@@ -37,6 +39,9 @@ impl Menu {
         if let Some(variant) = ae2::Variant::from_id(id) {
             return Some(Self::Storage(ae2::State::new(variant, extra, toolbox)));
         }
+        if let Some(kind) = ae2_machines::Kind::from_id(id) {
+            return ae2_machines::State::open(kind, extra).map(Self::Ae2Machine);
+        }
         if let Some(state) = supplementaries::State::open(id, extra) {
             return Some(Self::Supplementaries(state));
         }
@@ -52,6 +57,9 @@ impl Menu {
         if let Some(variant) = ae2::Variant::from_id(id) {
             return Some(variant.base_slots());
         }
+        if let Some(kind) = ae2_machines::Kind::from_id(id) {
+            return Some(kind.own_slots());
+        }
         Some(match id {
             farmers_delight::ID => farmers_delight::OWN_SLOTS,
             apotheosis::ID => apotheosis::OWN_SLOTS,
@@ -61,6 +69,12 @@ impl Menu {
     }
 
     pub(super) fn server_slot(id: &str, slot: usize) -> Option<usize> {
+        if let Some(kind) = ae2_machines::Kind::from_id(id) {
+            return kind
+                .has_inventory()
+                .then(|| Self::map_slot(kind.own_slots(), slot, true))
+                .flatten();
+        }
         Self::map_slot(
             Self::own_slots(id)?,
             slot,
@@ -84,6 +98,7 @@ impl Menu {
     pub(super) fn slot_count(&self) -> usize {
         match self {
             Self::Storage(state) => state.slot_count(),
+            Self::Ae2Machine(state) => state.kind().own_slots(),
             Self::Cooking(..) => farmers_delight::OWN_SLOTS,
             Self::Reforging(_) => apotheosis::OWN_SLOTS,
             Self::ArcaneAnvil => arcane_anvil::OWN_SLOTS,
@@ -133,7 +148,10 @@ impl Menu {
 
     pub(super) fn set_data(&mut self, index: i32, value: i32) {
         match self {
-            Self::Storage(_) | Self::ArcaneAnvil | Self::Supplementaries(_) => {}
+            Self::Storage(_)
+            | Self::Ae2Machine(_)
+            | Self::ArcaneAnvil
+            | Self::Supplementaries(_) => {}
             Self::Cooking(state, _) => state.set_data(index, value),
             Self::Reforging(state) => state.set_data(index, value),
         }
@@ -142,6 +160,7 @@ impl Menu {
     fn size(&self) -> (f32, f32) {
         match self {
             Self::Storage(state) => state.size(),
+            Self::Ae2Machine(state) => state.size(),
             Self::Cooking(..) => farmers_delight::SIZE,
             Self::Reforging(_) => apotheosis::SIZE,
             Self::ArcaneAnvil => arcane_anvil::SIZE,
@@ -152,6 +171,7 @@ impl Menu {
     fn slot_position(&self, slot: usize) -> Option<(f32, f32)> {
         match self {
             Self::Storage(state) => state.slot_position(slot),
+            Self::Ae2Machine(state) => state.slot_position(slot),
             Self::Cooking(..) => farmers_delight::slot_position(slot),
             Self::Reforging(_) => apotheosis::slot_position(slot),
             Self::ArcaneAnvil => arcane_anvil::slot_position(slot),
@@ -265,6 +285,10 @@ impl Game<'_> {
         self.mod_menu()?.slot_position(slot)
     }
 
+    pub(super) fn mod_menu_hides_inventory(&self) -> bool {
+        matches!(self.mod_menu(), Some(Menu::Ae2Machine(state)) if !state.kind().has_inventory())
+    }
+
     pub(super) fn mod_menu_resize(&mut self, height: f32) {
         if let Some(Menu::Storage(state)) = self.mod_menu_mut() {
             state.resize(height);
@@ -291,6 +315,7 @@ impl Game<'_> {
                 status["storage_visible"] = json!(entries);
                 status["storage_diagnostics"] = json!(state.diagnostics());
             }
+            Menu::Ae2Machine(state) => status["ae2_machine"] = state.status(),
             Menu::Cooking(state, target) => {
                 status["cook_times"] = json!(state.cook_times());
                 status["heated"] = json!(self.cooking_pot_heated(*target));
@@ -302,6 +327,9 @@ impl Game<'_> {
     }
 
     pub(super) fn mod_menu_nodes(&self, (ox, oy): (f32, f32)) -> Vec<Node> {
+        if let Some(Menu::Ae2Machine(state)) = self.mod_menu() {
+            return state.nodes((ox, oy), self.has_shift_down() || self.has_control_down());
+        }
         let Some(Menu::Storage(state)) = self.mod_menu() else {
             return Vec::new();
         };
@@ -390,6 +418,15 @@ impl Game<'_> {
                     }
                 }
             }
+            Menu::Ae2Machine(state) => state.draw(
+                batch,
+                atlas,
+                origin,
+                &title,
+                &inventory,
+                self.has_shift_down() || self.has_control_down(),
+                |key, fallback| self.translate(key, fallback),
+            ),
             Menu::Cooking(state, target) => {
                 state.draw(
                     batch,
@@ -447,12 +484,18 @@ impl Game<'_> {
     }
 
     pub(super) fn mod_menu_payload(&mut self, channel: &str, bytes: &[u8]) {
+        let id = self.remote_menu_id();
+        if let Some(Menu::Ae2Machine(state)) = self.mod_menu_mut() {
+            if let Err(err) = state.apply_payload(id, channel, bytes) {
+                log::debug!("AE2 machine payload {channel}: {err}");
+            }
+            return;
+        }
         let mut menu = self
             .remote
             .as_mut()
             .and_then(|remote| remote.mod_menu.take());
         if let Some(Menu::Storage(state)) = &mut menu {
-            let id = self.remote_menu_id();
             let result = state.apply_payload(id, channel, bytes, |kind, reader| {
                 self.decode_storage_key(kind, reader)
             });
@@ -526,14 +569,24 @@ impl Game<'_> {
 
     pub(super) fn mod_menu_focus(&self) -> bool {
         self.screen == Screen::Inventory
-            && matches!(self.mod_menu(), Some(Menu::Storage(state)) if state.search_focused())
+            && match self.mod_menu() {
+                Some(Menu::Storage(state)) => state.search_focused(),
+                Some(Menu::Ae2Machine(state)) => state.focused(),
+                _ => false,
+            }
     }
 
     pub(super) fn mod_menu_text(&mut self, text: &str) {
-        if let Some(Menu::Storage(state)) = self.mod_menu_mut() {
-            if text.chars().all(|character| !character.is_control()) {
+        let id = self.remote_menu_id();
+        match self.mod_menu_mut() {
+            Some(Menu::Storage(state)) if text.chars().all(|character| !character.is_control()) => {
                 state.push_search(text);
             }
+            Some(Menu::Ae2Machine(state)) => {
+                let action = state.input(text, id);
+                self.send_storage_action(action);
+            }
+            _ => {}
         }
     }
 
@@ -542,6 +595,11 @@ impl Game<'_> {
             return false;
         }
         let control = self.has_control_down();
+        let id = self.remote_menu_id();
+        if let Some(Menu::Ae2Machine(state)) = self.mod_menu_mut() {
+            let action = state.key(key, control, id);
+            return self.send_storage_action(action);
+        }
         let Some(Menu::Storage(state)) = self.mod_menu_mut() else {
             return false;
         };
@@ -588,6 +646,11 @@ impl Game<'_> {
         let carried = self.carried.is_some();
         let creative = self.creative;
         let id = self.remote_menu_id();
+        let alternate = shift || self.has_control_down();
+        if let Some(Menu::Ae2Machine(state)) = self.mod_menu_mut() {
+            let action = state.click(pos, button, alternate, id);
+            return self.send_storage_action(action);
+        }
         let Some(Menu::Storage(state)) = self.mod_menu_mut() else {
             return false;
         };
@@ -640,6 +703,32 @@ mod tests {
         }
         assert_eq!(Menu::server_slot(ae2::ID, 5), Some(0));
         assert_eq!(Menu::server_slot(ae2::ID, 14), Some(9));
+    }
+
+    #[test]
+    fn ae2_fixed_machines_use_wire_hotbar_first_and_priority_has_no_inventory() {
+        for (id, own) in [
+            ("ae2:drive", 10),
+            ("ae2:condenser", 3),
+            ("ae2:spatialioport", 2),
+        ] {
+            let menu = Menu::open(id, None, &[], None).unwrap();
+            assert_eq!(menu.slot_count(), own);
+            assert_eq!(menu.incoming_slot(id, own - 1), Some(299 + own));
+            assert_eq!(menu.incoming_slot(id, own), Some(0));
+            assert_eq!(menu.incoming_slot(id, own + 9), Some(9));
+            assert_eq!(menu.outgoing_slot(id, 35), Some(own + 35));
+        }
+        let mut extra = Writer::new();
+        extra.string("appeng.menu.locator.BlockEntityLocator");
+        extra.i64(0);
+        extra.bool(false);
+        extra.varint(20);
+        let menu = Menu::open("ae2:priority", None, &extra.data, None).unwrap();
+        assert_eq!(menu.slot_count(), 0);
+        assert_eq!(menu.incoming_slot("ae2:priority", 0), None);
+        assert_eq!(menu.outgoing_slot("ae2:priority", 0), None);
+        assert!(Menu::open("ae2:priority", None, &[], None).is_none());
     }
 
     #[test]
