@@ -262,15 +262,15 @@ impl Processing {
                 "progress_percent": self.progress(100),
                 "separate_sides": self.separate_sides,
                 "auto_export": self.auto_export,
-                "input_capacity": [1, 4, 64][self.input_capacity],
+                "input_capacity": ([1, 4, 64][self.input_capacity]),
             }),
             Kind::MolecularAssembler => json!({
                 "progress_percent": self.progress(100),
             }),
             Kind::IoPort => json!({
-                "fullness_mode": ["EMPTY", "HALF", "FULL"][self.fullness],
-                "operation_mode": ["FILL", "EMPTY"][self.operation],
-                "redstone_mode": ["IGNORE", "LOW_SIGNAL", "HIGH_SIGNAL", "SIGNAL_PULSE"][self.redstone],
+                "fullness_mode": (["EMPTY", "HALF", "FULL"][self.fullness]),
+                "operation_mode": (["FILL", "EMPTY"][self.operation]),
+                "redstone_mode": (["IGNORE", "LOW_SIGNAL", "HIGH_SIGNAL", "SIGNAL_PULSE"][self.redstone]),
             }),
         };
         status["toolbox"] = json!(self.toolbox);
