@@ -21,6 +21,7 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y libasound2-dev libudev-dev pkg-config
       - name: Simulate NeoForge menu opening, slot layout and interactions
-        run: cargo test --locked --profile fast -p horizon-client --bin horizon-client game::mod_menus:: -- --nocapture
+        run: |
+          cargo test --locked --profile fast -p horizon-client --bin horizon-client game::mod_menus:: -- --nocapture
       - name: Verify item translation and Iron's spell data
         run: cargo test --locked --profile fast -p horizon-protocol --lib
