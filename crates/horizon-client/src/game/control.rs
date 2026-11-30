@@ -1115,6 +1115,7 @@ impl Game<'_> {
         // The particles made so far, by type.
         status["particles"] = json!(self.particles.made());
         status["bearing_rotors"] = self.bearing_render_status();
+        status["gyro_bearings"] = self.gyro_bearing_status();
         status["mod_menu"] = self.mod_menu_status();
         // The world border this side knows of.
         status["border"] = json!({ "center": self.border.center(), "size": self.border.size() });
