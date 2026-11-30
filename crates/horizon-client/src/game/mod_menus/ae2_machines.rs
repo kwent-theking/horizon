@@ -310,6 +310,10 @@ pub(in crate::game) struct State {
 }
 
 impl State {
+    pub(super) fn contains_extension(&self, point: (f32, f32)) -> bool {
+        self.kind == Kind::WirelessAccessPoint && contains(WIRELESS_PANEL, point)
+    }
+
     pub(super) fn open(kind: Kind, extra: &[u8]) -> Option<Self> {
         let contents = match kind {
             Kind::Drive | Kind::MeChest | Kind::SkyChest => Contents::Storage,
@@ -1067,6 +1071,8 @@ mod tests {
     #[test]
     fn wireless_access_point_applies_64_bit_sync_and_keeps_link_slots_server_owned() {
         let mut state = State::open(Kind::WirelessAccessPoint, &[]).unwrap();
+        assert!(state.contains_extension((190.0, 45.0)));
+        assert!(!state.contains_extension((205.0, 45.0)));
         assert_eq!(state.slot_position(300), Some((80.0, 47.0)));
         assert_eq!(state.slot_position(301), Some((179.0, 6.0)));
         assert_eq!(state.slot_position(302), Some((179.0, 64.0)));

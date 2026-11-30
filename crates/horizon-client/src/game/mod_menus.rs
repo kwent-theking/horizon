@@ -289,6 +289,10 @@ impl Game<'_> {
         matches!(self.mod_menu(), Some(Menu::Ae2Machine(state)) if !state.kind().has_inventory())
     }
 
+    pub(super) fn mod_menu_contains_extension(&self, point: (f32, f32)) -> bool {
+        matches!(self.mod_menu(), Some(Menu::Ae2Machine(state)) if state.contains_extension(point))
+    }
+
     pub(super) fn mod_menu_resize(&mut self, height: f32) {
         if let Some(Menu::Storage(state)) = self.mod_menu_mut() {
             state.resize(height);

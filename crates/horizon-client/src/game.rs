@@ -8210,10 +8210,13 @@ impl Game<'_> {
     /// `hasClickedOutside` of the open screen at the cursor.
     fn clicked_outside(&self, batch: &HudBatch) -> bool {
         use horizon_client::container_screen::{Book, clicked_outside};
-        if self.mod_menu_size().is_some()
-            && self.slot_at(batch, self.cursor.0, self.cursor.1).is_some()
-        {
-            return false;
+        if self.mod_menu_size().is_some() {
+            let (x, y) = self.inventory_origin(batch);
+            if self.mod_menu_contains_extension((self.cursor.0 - x, self.cursor.1 - y))
+                || self.slot_at(batch, self.cursor.0, self.cursor.1).is_some()
+            {
+                return false;
+            }
         }
         let image = self.container_image(batch);
         let book = self
