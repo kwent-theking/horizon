@@ -720,6 +720,10 @@ impl State {
 fn sync_field(reader: &mut Reader<'_>) -> Result<Option<i16>> {
     let field = reader.i16()?;
     if field == -1 {
+        // AE2 writes a VarInt(-1) after its fixed-width field indices.
+        if reader.bytes(3)? != [0xff, 0xff, 0x0f] {
+            return Err(Error::new("invalid AE2 GUI field terminator"));
+        }
         no_trailing(reader)?;
         Ok(None)
     } else {
@@ -910,7 +914,7 @@ mod tests {
         update.i64(125_000);
         update.i16(2);
         update.i16(2);
-        update.i16(-1);
+        update.varint(-1);
         let data = framed(18, update);
         assert!(!state.apply_payload(17, GUI_SYNC, &data).unwrap());
         assert!(state.apply_payload(18, GUI_SYNC, &data).unwrap());
@@ -924,7 +928,7 @@ mod tests {
         malformed.i64(1);
         malformed.i16(2);
         malformed.i16(7);
-        malformed.i16(-1);
+        malformed.varint(-1);
         assert!(
             state
                 .apply_payload(18, GUI_SYNC, &framed(18, malformed))
@@ -956,7 +960,7 @@ mod tests {
         update.i32(16);
         update.i16(32);
         update.i32(8);
-        update.i16(-1);
+        update.varint(-1);
         assert!(
             state
                 .apply_payload(21, GUI_SYNC, &framed(21, update))
