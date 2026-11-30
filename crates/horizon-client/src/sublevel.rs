@@ -172,6 +172,10 @@ impl SubLevel {
         self.current_pose
     }
 
+    pub fn latest_server_pose(&self) -> SubLevelPose {
+        self.history.back().map_or(self.current_pose, |&(_, pose)| pose)
+    }
+
     pub fn previous_pose(&self) -> SubLevelPose {
         self.previous_pose
     }
@@ -225,6 +229,15 @@ impl SubLevel {
     pub fn block_entity(&self, pos: [i32; 3]) -> Option<&(i32, Tag)> {
         let column = self.local_column(pos[0] >> 4, pos[2] >> 4);
         self.columns.get(&column)?.block_entities.get(&pos)
+    }
+
+    pub fn block_entities(&self) -> impl Iterator<Item = ([i32; 3], i32, &Tag)> {
+        self.columns.values().flat_map(|column| {
+            column
+                .block_entities
+                .iter()
+                .map(|(&pos, (kind, tag))| (pos, *kind, tag))
+        })
     }
 
     pub fn light(&self, x: i32, y: i32, z: i32) -> u8 {

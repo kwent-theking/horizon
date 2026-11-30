@@ -162,6 +162,11 @@ impl ModelLibrary {
             missing,
         })
     }
+    /// Whether this namespaced model is registered, before missing-model fallback.
+    pub fn contains(&self, name: &str) -> bool {
+        self.models.contains_key(name)
+    }
+
     /// Follow the complete parent chain. A missing resource uses the built-in
     /// model; a cyclic chain is rejected, as native discovery excludes it.
     /// The returned model can outlive this library without copying its elements.

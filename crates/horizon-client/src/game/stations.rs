@@ -1829,6 +1829,31 @@ impl Game<'_> {
             lines.push((horizon_client::text::Text::legacy(&s), c));
         };
         let gray = rgba(170, 170, 170, 255);
+        if let Some(data) = stack.data() {
+            if let Some(horizon_world::nbt::Tag::String(rarity)) = data.other("apotheosis:rarity") {
+                let rarity = rarity.to_string_lossy();
+                let name = self.translate(&format!("rarity.{rarity}"), rarity.as_ref());
+                push(&mut lines, name, gray);
+            }
+            if let Some(horizon_world::nbt::Tag::Compound(affixes)) =
+                data.other("apotheosis:affixes")
+            {
+                for (id, value) in affixes.iter().take(12) {
+                    let horizon_world::nbt::Tag::Float(bits) = value else {
+                        continue;
+                    };
+                    let id = id.to_string_lossy();
+                    let name = self.translate(&format!("affix.{id}"), id.as_ref());
+                    let roll = f32::from_bits(*bits);
+                    let text = if advanced && roll.is_finite() {
+                        format!("{name} [{roll:.3}]")
+                    } else {
+                        name
+                    };
+                    push(&mut lines, text, gray);
+                }
+            }
+        }
         let item_info = self.res.items().get(&stack.item);
         // SmithingTemplateItem.appendHoverText: `Item.appendHoverText` comes
         // before the components.

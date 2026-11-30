@@ -1,0 +1,1244 @@
+name: Horizon live stand (CI)
+# A real NeoForge 21.1.265 server (Create, Create Big Cannons, Ritchie's Projectile Lib, loginbypass)
+# and a real Horizon client on one runner: software Vulkan (lavapipe) under Xvfb, sound into a
+# PulseAudio null sink recorded to WAV. Screenshots, status, logs and the WAV are encrypted to a
+# throwaway certificate (the fork is public); only a summary of booleans and counts is printed.
+on:
+  push:
+    branches: [ci/proto-d]
+permissions:
+  contents: read
+jobs:
+  automation:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Test the stand automation
+        run: |
+          python3 -I -S -B - <<'PY'
+          import base64
+          import json
+          import os
+          from pathlib import Path
+          import zlib
+
+          sources = json.loads(zlib.decompress(base64.b64decode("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")))
+          directory = Path(os.environ["RUNNER_TEMP"], "horizon-stand-automation")
+          directory.mkdir()
+          for name, source in sources.items():
+              (directory / name).write_text(source, encoding="utf-8")
+          PY
+          python3 -I -S -B "$RUNNER_TEMP/horizon-stand-automation/test_stand_ci_driver.py" -v
+  stand:
+    if: ${{ true }}
+    needs: automation
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        include: [{"artifact": "stand-encrypted", "aeronautics": "1", "riders": "1", "bearing": "2", "steering": "1"}]
+    env:
+      STAND_AERONAUTICS: ${{ matrix.aeronautics }}
+      STAND_RIDERS: ${{ matrix.riders }}
+      STAND_BEARING: ${{ matrix.bearing }}
+      STAND_STEERING: ${{ matrix.steering }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - run: |
+          sudo apt-get update
+          sudo apt-get install -y libasound2-dev libudev-dev pkg-config mesa-vulkan-drivers libvulkan1 \
+            xvfb pulseaudio pulseaudio-utils libasound2-plugins \
+            libxkbcommon-x11-0 libxkbcommon0 libx11-xcb1 libxcursor1 libxi6 libxrandr2
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: |
+            25
+            21
+      - uses: Swatinem/rust-cache@v2
+        with:
+          cache-on-failure: true
+      - name: Build Horizon
+        env:
+          CARGO_TERM_COLOR: never
+        run: |
+          cargo build --profile fast -p horizon-client --bin horizon-client --bin horizon-ctl
+          cargo build --profile fast -p horizon-prepare --bin horizon-prepare
+          cargo build --profile fast -p horizon-port-pack --bin horizon-port-pack
+      - name: Game files, as the official launcher installs them (sha1-checked)
+        run: |
+          python3 - <<'PY'
+          import concurrent.futures, hashlib, json, os, urllib.request
+          MC = os.path.expanduser("~/.minecraft")
+
+          def get(url, sha1=None, path=None):
+              for attempt in range(4):
+                  try:
+                      data = urllib.request.urlopen(url, timeout=120).read()
+                      break
+                  except OSError:
+                      if attempt == 3:
+                          raise
+              if sha1 and hashlib.sha1(data).hexdigest() != sha1:
+                  raise SystemExit(f"sha1 mismatch: {url}")
+              if path:
+                  os.makedirs(os.path.dirname(path), exist_ok=True)
+                  with open(path, "wb") as f:
+                      f.write(data)
+              return data
+
+          def allowed(rules):
+              if not rules:
+                  return True
+              ok = False
+              for rule in rules:
+                  osr = rule.get("os")
+                  if osr is None or osr.get("name") in (None, "linux"):
+                      if "features" not in rule:
+                          ok = rule["action"] == "allow"
+              return ok
+
+          # The version JSON Horizon's research lock pins (Mojang republishes the live one).
+          pinned = json.load(open("research-lock.json", encoding="utf-8"))["minecraft"]["manifest_sha1"]
+          raw = get(f"https://piston-meta.mojang.com/v1/packages/{pinned}/26.3.json", pinned,
+                    f"{MC}/versions/26.3/26.3.json")
+          version = json.loads(raw)
+          d = version["downloads"]
+          get(d["client"]["url"], d["client"]["sha1"], f"{MC}/versions/26.3/26.3.jar")
+          server = os.path.join(os.environ["RUNNER_TEMP"], "server-26.3.jar")
+          get(d["server"]["url"], d["server"]["sha1"], server)
+          jobs = []
+          for lib in version["libraries"]:
+              art = lib.get("downloads", {}).get("artifact")
+              if art and allowed(lib.get("rules")):
+                  jobs.append((art["url"], art["sha1"], f"{MC}/libraries/{art['path']}"))
+          ai = version["assetIndex"]
+          index = json.loads(get(ai["url"], ai["sha1"], f"{MC}/assets/indexes/{ai['id']}.json"))
+          for obj in index["objects"].values():
+              h = obj["hash"]
+              jobs.append((f"https://resources.download.minecraft.net/{h[:2]}/{h}", h, f"{MC}/assets/objects/{h[:2]}/{h}"))
+          with concurrent.futures.ThreadPoolExecutor(32) as pool:
+              list(pool.map(lambda j: get(*j), jobs))
+          with open(os.environ["GITHUB_ENV"], "a") as env:
+              env.write(f"HORIZON_SERVER_JAR={server}\n")
+          print(f"26.3: client, server, {len(jobs)} libraries and asset objects")
+          PY
+      - name: Prepare Minecraft 26.3 resources
+        run: |
+          export JAVA_HOME="$JAVA_HOME_25_X64"
+          start=$(date +%s)
+          if ! target/fast/horizon-prepare --prepare --root "$GITHUB_WORKSPACE" > "$RUNNER_TEMP/prepare.log" 2>&1; then
+            tail -40 "$RUNNER_TEMP/prepare.log"; exit 1
+          fi
+          echo "prepared in $(( $(date +%s) - start )) s"
+          # The sounds come from the launcher's asset objects, in a step of their own.
+          if ! target/fast/horizon-prepare sounds --root "$GITHUB_WORKSPACE" >> "$RUNNER_TEMP/prepare.log" 2>&1; then
+            tail -20 "$RUNNER_TEMP/prepare.log"; exit 1
+          fi
+          ls .local/horizon-client .local/horizon-client/26.3/assets | head -20
+      - name: Fetch the stand's mods (official releases, sha512-checked)
+        env:
+          LOGINBYPASS_JAR_B64: ${{ secrets.LOGINBYPASS_JAR_B64 }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/mods"
+          fetch() {
+            curl --fail --location --retry 4 --max-time 180 "$1" --output "$RUNNER_TEMP/mods/$2"
+            printf '%s  %s\n' "$3" "$RUNNER_TEMP/mods/$2" | sha512sum --check
+          }
+          fetch 'https://cdn.modrinth.com/data/LNytGWDc/versions/UjX6dr61/create-1.21.1-6.0.10.jar' \
+            create-1.21.1-6.0.10.jar 11cc8fc049d2f67f6548c7abfada6b82a3adb5c7ca410a742de04bbca76e03862c518721b88d806f6e6d768a4d68531fdb903a85859b25d1484d550cc7bafd4b
+          fetch 'https://cdn.modrinth.com/data/GWp4jCJj/versions/bOiDu0LS/createbigcannons-5.11.7%2Bmc.1.21.1.jar' \
+            createbigcannons-5.11.7.jar 24f414dfbb973a0f4d9c9b2aa059edc7bed4d23b4f39eb1f7d23a1d6b437e3b5d64cca6e4b85ff7eb2815743fa711d54ad652bffe96d1eb1234544716006440d
+          fetch 'https://cdn.modrinth.com/data/B3pb093D/versions/hZ6B2Z0x/ritchiesprojectilelib-2.1.2%2Bmc.1.21.1-neoforge.jar' \
+            ritchiesprojectilelib-2.1.2.jar 6d64c84505a5a8fbb96d106603065465c5a2314ec09636900c5c1a31014c12fa68f1a41e758313cbf0d6f95d9a1f53bd67339020f7d8db0e184c23f66aee0330
+          fetch 'https://cdn.modrinth.com/data/T9PomCSv/versions/fg9dTRz9/sable-neoforge-1.21.1-2.0.6.jar' \
+            sable-neoforge-1.21.1-2.0.6.jar 76d293ce751a01cb9c095a3659b0a41e03e005480bc9d76dfdc73ec7c2eabf7923740c7b077921d42616673c496cd5143569f2085ddcebe174fd91d81e2a04b8
+          if [ "$STAND_AERONAUTICS" = 1 ]; then
+            fetch 'https://cdn.modrinth.com/data/oWaK0Q19/versions/44pLdPGg/create-aeronautics-bundled-1.21.1-1.3.2.jar' \
+              aeronautics-bundle.jar dc7e8e1148fa442243889ba29412207137e1bb86206e6c92bc0a589f1374a466e93de22bdbf14f753984d86c29308fbbdc0f14a4b9618b14c0ac1666a36b46f5
+          fi
+          if [ -n "$LOGINBYPASS_JAR_B64" ]; then
+            printf '%s' "$LOGINBYPASS_JAR_B64" | base64 -d > "$RUNNER_TEMP/mods/loginbypass-1.0.9.jar"
+            printf '%s  %s\n' cedee1a81da564db5ef17accc81864ce1fd6c470319a41a3d16d9dadf803595421616f53a85f72c9c4a442ba1e4b803b9b893c91f141c73611dd9338be187507 \
+              "$RUNNER_TEMP/mods/loginbypass-1.0.9.jar" | sha512sum --check
+          else
+            echo "no loginbypass: NeoForge's negotiation will refuse the Horizon client (smoke still checks the rest)"
+          fi
+      - name: Carry client content mods (horizon-port-pack)
+        run: |
+          trap 'tail -40 "$RUNNER_TEMP/port.log"' ERR
+          mkdir -p "$RUNNER_TEMP/pack/mods" "$RUNNER_TEMP/game/horizon-mods"
+          cp "$RUNNER_TEMP"/mods/create-*.jar "$RUNNER_TEMP"/mods/createbigcannons-*.jar \
+             "$RUNNER_TEMP"/mods/ritchiesprojectilelib-*.jar "$RUNNER_TEMP/pack/mods/"
+          ids=(create createbigcannons)
+          if [ "$STAND_AERONAUTICS" = 1 ]; then
+            # NeoForge loads the bundle. The pack importer reads individual mod jars.
+            for id in aeronautics simulated offroad; do
+              unzip -p "$RUNNER_TEMP/mods/aeronautics-bundle.jar" \
+                "META-INF/jarjar/*.$id-neoforge-1.21.1-1.3.2.jar" > "$RUNNER_TEMP/pack/mods/$id.jar"
+              test -s "$RUNNER_TEMP/pack/mods/$id.jar"
+              ids+=("$id")
+            done
+          fi
+          pp=target/fast/horizon-port-pack
+          work="$RUNNER_TEMP/port"
+          $pp import "$RUNNER_TEMP/pack" "$work" > "$RUNNER_TEMP/port.log" 2>&1
+          $pp inventory "$work" >> "$RUNNER_TEMP/port.log" 2>&1
+          $pp fetch "$work" --from "$RUNNER_TEMP/pack/mods" "${ids[@]}" >> "$RUNNER_TEMP/port.log" 2>&1
+          start=$(date +%s)
+          if ! $pp carry "$work" --resources .local/horizon-client/26.3 "${ids[@]}" >> "$RUNNER_TEMP/port.log" 2>&1; then
+            tail -30 "$RUNNER_TEMP/port.log"; exit 1
+          fi
+          echo "carried in $(( $(date +%s) - start )) s"
+          # Each carried mod is a folder mod (horizon-mod.toml inside), which horizon-mods/ takes as is.
+          for id in "${ids[@]}"; do
+            cp -r "$work/mods/$id/carry" "$RUNNER_TEMP/game/horizon-mods/$id"
+            test -f "$RUNNER_TEMP/game/horizon-mods/$id/horizon-mod.toml"
+          done
+          ls -la "$RUNNER_TEMP/game/horizon-mods"
+      - name: NeoForge server and the oracle jar
+        env:
+          HORIZON_NEOFORGE: '21.1.265'
+        run: |
+          python3 - <<'PY'
+          import os, sys
+          sys.path.insert(0, "tools")
+          import neoforge_oracle as oracle
+          home = oracle.install()
+          jar = oracle.build(home)
+          with open(os.environ["GITHUB_ENV"], "a") as env:
+              env.write(f"NEOFORGE_HOME={home}\nORACLE_JAR={jar}\n")
+          print("neoforge home and oracle jar ready")
+          PY
+      - name: Display and sound
+        run: |
+          Xvfb :99 -screen 0 1600x900x24 > "$RUNNER_TEMP/xvfb.log" 2>&1 &
+          echo "DISPLAY=:99" >> "$GITHUB_ENV"
+          # The runtime dir first: PulseAudio puts its socket there, and the client looks there.
+          mkdir -m 700 -p "$RUNNER_TEMP/xdg"
+          export XDG_RUNTIME_DIR="$RUNNER_TEMP/xdg"
+          echo "XDG_RUNTIME_DIR=$XDG_RUNTIME_DIR" >> "$GITHUB_ENV"
+          pulseaudio --start --exit-idle-time=-1
+          pactl load-module module-null-sink sink_name=horizon sink_properties=device.description=horizon
+          pactl set-default-sink horizon
+          printf 'pcm.!default pulse\nctl.!default pulse\n' > ~/.asoundrc
+          pactl info | grep -E "Server Name|Default Sink"
+      - name: Live stand
+        timeout-minutes: 45
+        run: |
+          cat > "$RUNNER_TEMP/stand.py" <<'PY'
+          """The CI live stand's driver (embedded into stand-ci-template.yml by build-stand-ci.py).
+
+          Sets up the NeoForge server from $RUNNER_TEMP/mods, writes its state ids with the oracle, starts
+          it with a per-run RCON password (masked), starts Horizon offscreen under Xvfb, records the
+          PulseAudio null sink, joins, fires CBC's firing effects through RCON, and saves screenshots,
+          status JSON, logs and the WAV to $RUNNER_TEMP/out-plain (encrypted by the next step). Prints only
+          a summary of booleans and counts: the fork's logs are public.
+          """
+          import json
+          import math
+          import os
+          import re
+          import secrets
+          import shutil
+          import signal
+          import socket
+          import struct
+          import subprocess
+          import sys
+          import time
+          import wave
+          import zipfile
+
+          T = os.environ["RUNNER_TEMP"]
+          W = os.environ["GITHUB_WORKSPACE"]
+          HOME = os.environ["NEOFORGE_HOME"]
+          ORACLE = os.environ["ORACLE_JAR"]
+          OUT = os.path.join(T, "out-plain")
+          SERVER = os.path.join(T, "server")
+          GAME = os.path.join(T, "game")
+          STATES = os.path.join(T, "states", "server-states.tsv")
+          CLIENT = os.path.join(W, "target", "fast", "horizon-client")
+          CTL = os.path.join(W, "target", "fast", "horizon-ctl")
+          RES = os.path.join(W, ".local", "horizon-client", "26.3")
+          ARGS = "@libraries/net/neoforged/neoforge/21.1.265/unix_args.txt"
+          NAME = "tester"
+          PORT, RCON_PORT = 25566, 25575
+          os.makedirs(OUT, exist_ok=True)
+          os.makedirs(GAME, exist_ok=True)
+          summary = {"events": []}
+          started = time.monotonic()
+          procs = {}
+
+
+          def log(msg):
+              print(f"[{time.monotonic() - started:7.1f}s] {msg}", flush=True)
+
+
+          def mark(name):
+              """A timeline mark, to line the WAV up with what happened."""
+              summary["events"].append([name, round(time.monotonic() - summary.get("audio_t0", started), 2)])
+
+
+          def ctl(*args, timeout=15):
+              r = subprocess.run([CTL, "--timeout", str(timeout), *args], cwd=GAME, capture_output=True,
+                                 text=True, errors="replace", timeout=timeout + 30)
+              return r.returncode, r.stdout.strip(), r.stderr.strip()
+
+
+          def save(name, text):
+              with open(os.path.join(OUT, name), "w", encoding="utf-8") as f:
+                  f.write(text)
+
+
+          def status(name):
+              rc, out, _ = ctl("status", timeout=10)
+              save(name, out)
+              try:
+                  return json.loads(out)
+              except ValueError:
+                  return {}
+
+
+          def bearing_motion(rcon, pos, entity):
+              x, y, z = pos
+              rcon.cmd(f"tp {NAME} {x+3.5} {y+1.5} {z-4.5}")
+              time.sleep(0.5)
+              ctl("look-at", str(x+0.5), str(y+0.5), str(z-0.5), timeout=10)
+              samples = []
+              first = None
+              proof = {"server_rotated": False, "client_rotated": False}
+              for _ in range(12):
+                  raw = rcon.cmd(f"data get entity {entity} Angle")
+                  angle = snbt_reply_float(raw)
+                  st = status("status-bearing-motion.json")
+                  rotor = next((r for r in st.get("bearing_rotors", []) if r["controller"] == pos), None)
+                  samples.append({"angle": angle, "rotor": rotor})
+                  if angle is not None and rotor and rotor["vertices"] > 0:
+                      if first is None:
+                          first = (angle, rotor)
+                          shots("08-bearing-motion-start", [0])
+                      else:
+                          start, initial = first
+                          proof["server_rotated"] = abs((angle - start + 180) % 360 - 180) >= 5
+                          proof["client_rotated"] = (
+                              rotor["entity"] == initial["entity"] and rotor["vertices"] == initial["vertices"]
+                              and math.dist(rotor["point_from_anchor"], initial["point_from_anchor"]) >= 0.15
+                          )
+                          if all(proof.values()):
+                              shots("09-bearing-motion-end", [0])
+                              break
+                  time.sleep(0.2)
+              save("bearing-motion.json", json.dumps(samples))
+              return proof
+
+
+          def check_bearing_assembly(rcon, bx, by, bz, verify_motion=False):
+              """Capture the pinned server's vanilla NBT when a real bearing assembles."""
+              x, y, z = bx - 4, by, bz + 3
+              pos = f"{x} {y} {z}"
+              rotor = f"{x} {y} {z-1}"
+              adjacent_sail = f"{x+1} {y} {z-1}"
+              entity = "@e[type=aeronautics:propeller_bearing_contraption,limit=1]"
+              initially_clear = entity_uuid(rcon, f"data get entity {entity} UUID") is None
+              rcon.cmd(f"setblock {pos} aeronautics:propeller_bearing[facing=north]")
+              # This bearing needs at least two blocks that count as sails.
+              rcon.cmd(f"fill {rotor} {adjacent_sail} create:white_sail[facing=north]")
+              rotor_present = rcon.cmd(f"execute if block {rotor} create:white_sail "
+                                       f"if block {adjacent_sail} create:white_sail").strip() == "Test passed"
+              unpowered = rcon.cmd(f"data get block {pos}") if verify_motion else None
+              rcon.cmd(f"setblock {x} {y} {z+1} create:shaft[axis=z]")
+              rcon.cmd(f"setblock {x} {y} {z+2} create:creative_motor[facing=north]")
+              rcon.cmd(f"clear {NAME}")
+              rcon.cmd(f"tp {NAME} {x+2.5} {y} {z+0.5}")
+              time.sleep(1)
+              before = rcon.cmd(f"data get block {pos}")
+              spawned = entity_uuid(rcon, f"data get entity {entity} UUID") is not None
+              ctl("look-at-block", str(x), str(y), str(z), "east", timeout=10)
+              target = status("status-before-bearing.json").get("target")
+              aimed = isinstance(target, dict) and target.get("pos") == [x, y, z]
+              clicked = not spawned and aimed and ctl("mouse", "right", "click", timeout=10)[0] == 0
+              after = before
+              if clicked:
+                  deadline = time.monotonic() + 6
+                  while time.monotonic() < deadline:
+                      after = rcon.cmd(f"data get block {pos}")
+                      if entity_uuid(rcon, f"data get entity {entity} UUID") is not None:
+                          spawned = True
+                          break
+                      time.sleep(0.2)
+              if spawned:
+                  rcon.cmd(f"data get entity {entity}")
+              assembled = (initially_clear and rotor_present and spawned
+                           and rcon.cmd(f"execute if block {rotor} minecraft:air "
+                                        f"if block {adjacent_sail} minecraft:air").strip() == "Test passed")
+              save("bearing-block-before.txt", unpowered if unpowered is not None else before)
+              save("bearing-block-after.txt", after)
+              shots("07-bearing-assembly", [0.2])
+              summary["bearing_assembly"] = {"aimed": aimed, "clicked": clicked, "spawned": spawned,
+                                             "rotor_transferred": assembled}
+              if verify_motion and assembled:
+                  summary["bearing_motion"] = bearing_motion(rcon, [x, y, z], entity)
+              # The bearing and its source are separate from the later raft fixture.
+              rcon.cmd(f"setblock {pos} minecraft:air")
+              rcon.cmd(f"kill {entity}")
+              rcon.cmd(f"fill {x} {y} {z-1} {x+1} {y} {z+2} minecraft:air")
+
+
+          def snbt_reply_float(reply):
+              match = re.search(r"(-?\d+(?:\.\d+)?(?:[Ee][+-]?\d+)?)f\s*$", reply)
+              return float(match[1]) if match else None
+
+
+          def steering_target_angle(rcon, pos):
+              return snbt_reply_float(rcon.cmd(f"data get block {pos} TargetAngle"))
+
+
+          def check_steering_wheel(rcon, bx, by, bz):
+              """Check server input receipt and release using the server's update tag."""
+              x, y, z = bx - 4, by, bz + 4
+              pos = f"{x} {y} {z}"
+              rcon.cmd(f"setblock {pos} simulated:steering_wheel[facing=north,on_floor=true,waterlogged=false]")
+              rcon.cmd(f"clear {NAME}")
+              rcon.cmd(f"tp {NAME} {x+0.5} {y} {z-1.5}")
+              time.sleep(1)
+              ctl("look-at-block", str(x), str(y), str(z), "north", timeout=10)
+              target = status("status-before-steering.json").get("target")
+              aimed = isinstance(target, dict) and target.get("pos") == [x, y, z]
+              start = steering_target_angle(rcon, pos)
+
+              def held(name, expected):
+                  update = status(name).get("steering_wheel_server")
+                  return (isinstance(update, dict) and update.get("pos") == [x, y, z]
+                          and update.get("held") is expected)
+
+              held_after_input = False
+              released = False
+              angle_delta = None
+              if aimed and start is not None and ctl("mouse", "right", "down", timeout=10)[0] == 0:
+                  try:
+                      deadline = time.monotonic() + 6
+                      while time.monotonic() < deadline:
+                          held_after_input = held("status-holding-steering.json", True)
+                          if held_after_input:
+                              break
+                          time.sleep(0.2)
+                      if held_after_input and ctl("mouse-move", "240", "0", timeout=10)[0] == 0:
+                          deadline = time.monotonic() + 6
+                          while time.monotonic() < deadline:
+                              current = steering_target_angle(rcon, pos)
+                              if current is not None:
+                                  angle_delta = current - start
+                                  if abs(angle_delta) >= 2:
+                                      break
+                              time.sleep(0.2)
+                  finally:
+                      ctl("mouse", "right", "up", timeout=10)
+                  if held_after_input:
+                      deadline = time.monotonic() + 6
+                      while time.monotonic() < deadline:
+                          released = held("status-after-steering.json", False)
+                          if released:
+                              break
+                          time.sleep(0.2)
+              summary["steering"] = {
+                  "aimed": aimed, "held": held_after_input, "angle_delta": angle_delta,
+                  "angle_changed": angle_delta is not None and abs(angle_delta) >= 2,
+                  # Simulated 1.3.2 reverses Create's facing sign, so north turns positive.
+                  "direction_ok": angle_delta is not None and angle_delta >= 2, "released": released,
+              }
+              rcon.cmd(f"setblock {pos} minecraft:air")
+
+
+          class Rcon:
+              def __init__(self, password):
+                  self.s = socket.create_connection(("127.0.0.1", RCON_PORT), timeout=20)
+                  self.id = 0
+                  if self._send(3, password)[0] == -1:
+                      raise SystemExit("rcon auth failed")
+
+              def _send(self, kind, body):
+                  self.id += 1
+                  data = body.encode("utf-8")
+                  self.s.sendall(struct.pack("<iii", len(data) + 10, self.id, kind) + data + b"\0\0")
+                  size = struct.unpack("<i", self._read(4))[0]
+                  payload = self._read(size)
+                  rid, _ = struct.unpack("<ii", payload[:8])
+                  return rid, payload[8:-2].decode("utf-8", "replace")
+
+              def _read(self, n):
+                  buf = b""
+                  while len(buf) < n:
+                      chunk = self.s.recv(n - len(buf))
+                      if not chunk:
+                          raise ConnectionError("rcon closed")
+                      buf += chunk
+                  return buf
+
+              def cmd(self, c):
+                  out = self._send(2, c)[1]
+                  with open(os.path.join(OUT, "rcon.log"), "a", encoding="utf-8") as f:
+                      f.write(f"> {c}\n{out}\n")
+                  return out
+
+
+          def setup_server(password):
+              os.makedirs(os.path.join(SERVER, "mods"))
+              os.symlink(os.path.join(HOME, "libraries"), os.path.join(SERVER, "libraries"))
+              for jar in os.listdir(os.path.join(T, "mods")):
+                  shutil.copy(os.path.join(T, "mods", jar), os.path.join(SERVER, "mods", jar))
+              with open(os.path.join(SERVER, "eula.txt"), "w") as f:
+                  f.write("eula=true\n")
+              # CBC's impact fuze detonates with chance 0.67 by default: always, for a repeatable stand.
+              os.makedirs(os.path.join(SERVER, "defaultconfigs"))
+              with open(os.path.join(SERVER, "defaultconfigs", "createbigcannons-server.toml"), "w") as f:
+                  f.write("[munitions.fuzes]\n\timpactFuzeDetonationChance = 1.0\n")
+              # The rider and gas fixtures both need summoned animals to survive on the server.
+              with open(os.path.join(SERVER, "server.properties"), "w") as f:
+                  f.write("\n".join([
+                      "online-mode=false", f"server-port={PORT}", "enable-rcon=true", f"rcon.port={RCON_PORT}",
+                      f"rcon.password={password}", "level-type=minecraft\\:flat", "view-distance=4",
+                      "simulation-distance=4", "spawn-protection=0", "generate-structures=false",
+                      "spawn-monsters=false", "spawn-animals=true", "max-tick-time=-1", ""]))
+
+
+          def write_states():
+              jar = os.path.join(SERVER, "mods", "horizon-oracle.jar")
+              shutil.copy(ORACLE, jar)
+              os.makedirs(os.path.dirname(STATES), exist_ok=True)
+              with open(os.path.join(OUT, "oracle.log"), "wb") as f:
+                  r = subprocess.run(["java", "-Xmx2G", f"-Dhorizon.oracle.stateids={STATES}", ARGS, "nogui"],
+                                     cwd=SERVER, stdin=subprocess.DEVNULL, stdout=f, stderr=subprocess.STDOUT,
+                                     timeout=600)
+              os.remove(jar)
+              shutil.rmtree(os.path.join(SERVER, "world"), ignore_errors=True)
+              summary["states"] = os.path.exists(STATES)
+              log(f"oracle state ids: rc={r.returncode} written={summary['states']}")
+
+
+          def start_server():
+              path = os.path.join(OUT, "server.log")
+              procs["server"] = subprocess.Popen(["java", "-Xmx3G", ARGS, "nogui"], cwd=SERVER,
+                                                 stdin=subprocess.PIPE, stdout=open(path, "wb"),
+                                                 stderr=subprocess.STDOUT)
+              t0 = time.time()
+              while time.time() - t0 < 600:
+                  if procs["server"].poll() is not None:
+                      return False
+                  with open(path, encoding="utf-8", errors="replace") as f:
+                      if "Done (" in f.read():
+                          return True
+                  time.sleep(2)
+              return False
+
+
+          def start_client():
+              # Content mods are off until turned on (horizon-mods.txt beside options.txt).
+              mods = sorted(os.listdir(os.path.join(GAME, "horizon-mods"))) if os.path.isdir(
+                  os.path.join(GAME, "horizon-mods")) else []
+              with open(os.path.join(GAME, "horizon-mods.txt"), "w") as f:
+                  f.write("".join(f"mod.{m}:true\n" for m in mods))
+              summary["content_mods"] = mods
+              env = dict(os.environ, HORIZON_SERVER_STATES=STATES)
+              procs["client"] = subprocess.Popen(
+                  [CLIENT, "--resources", RES, "--control", "--offscreen", "--width", "1600", "--height", "900"],
+                  cwd=GAME, env=env, stdout=open(os.path.join(OUT, "client.log"), "wb"),
+                  stderr=open(os.path.join(OUT, "client.err.log"), "wb"))
+              t0 = time.time()
+              while time.time() - t0 < 1500:
+                  if procs["client"].poll() is not None:
+                      return False
+                  if ctl("wait-for", "screen", "title", "--timeout", "20", timeout=40)[0] == 0:
+                      return True
+                  time.sleep(3)
+              return False
+
+
+          def start_audio():
+              summary["audio_t0"] = time.monotonic()
+              procs["parec"] = subprocess.Popen(["parec", "-d", "horizon.monitor", "--file-format=wav",
+                                                 "--rate=44100", "--channels=2", os.path.join(OUT, "audio.wav")])
+
+
+          def stop_audio():
+              p = procs.get("parec")
+              if p and p.poll() is None:
+                  p.send_signal(signal.SIGINT)
+                  try:
+                      p.wait(timeout=10)
+                  except subprocess.TimeoutExpired:
+                      p.kill()
+
+
+          def audio_peaks():
+              """Loudness per 100 ms (peak of |sample|, 0..32767), and the louder windows' times."""
+              path = os.path.join(OUT, "audio.wav")
+              try:
+                  w = wave.open(path, "rb")
+              except (OSError, EOFError, wave.Error) as e:
+                  return {"error": type(e).__name__}
+              rate, channels, width = w.getframerate(), w.getnchannels(), w.getsampwidth()
+              frames = w.readframes(w.getnframes())
+              w.close()
+              if width != 2:
+                  return {"error": f"sample width {width}"}
+              step = rate // 10 * channels
+              samples = struct.unpack(f"<{len(frames) // 2}h", frames[: len(frames) // 2 * 2])
+              windows = [max(map(abs, samples[i:i + step]), default=0) for i in range(0, len(samples), step)]
+              loud = [[round(i / 10, 1), v] for i, v in enumerate(windows) if v > 300]
+              return {"seconds": round(len(windows) / 10, 1), "max": max(windows, default=0),
+                      "loud_windows": len(loud), "first_loud": loud[:40]}
+
+
+          def fire(rcon):
+              rc, state, _ = ctl("state", timeout=10)
+              st = json.loads(state) if rc == 0 and state.startswith("{") else {}
+              pos = (st.get("player") or {}).get("position") or st.get("position")
+              bx, by, bz = 0, 300, 0
+              if isinstance(pos, list) and len(pos) == 3:
+                  bx, bz = int(pos[0]), int(pos[2])
+              rcon.cmd("gamerule doMobSpawning false")
+              for c in [f"gamemode creative {NAME}", "time set 6000", "weather clear",
+                        f"fill {bx-6} {by-1} {bz-6} {bx+6} {by-1} {bz+20} minecraft:smooth_stone",
+                        f"fill {bx-6} {by} {bz-6} {bx+6} {by+8} {bz+20} minecraft:air",
+                        f"tp {NAME} {bx+4.5} {by} {bz-2.5} 25 10"]:
+                  rcon.cmd(c)
+              if os.environ.get("STAND_AERONAUTICS") == "1":
+                  # Exercise the server registries and the three imported client content packs.
+                  probe = f"{bx-4} {by} {bz+2}"
+                  installed = {}
+                  for block in ("aeronautics:wooden_propeller", "simulated:steering_wheel", "offroad:wheel_mount"):
+                      rcon.cmd(f"setblock {probe} {block}")
+                      present = rcon.cmd(f"execute if block {probe} {block}").strip() == "Test passed"
+                      installed[block] = present and block.split(":")[0] in summary["content_mods"]
+                  rcon.cmd(f"setblock {probe} minecraft:air")
+                  summary["aeronautics_blocks"] = installed
+                  bearing = os.environ.get("STAND_BEARING")
+                  if bearing in ("1", "2"):
+                      check_bearing_assembly(rcon, bx, by, bz, verify_motion=bearing == "2")
+                  if os.environ.get("STAND_STEERING") == "1":
+                      check_steering_wheel(rcon, bx, by, bz)
+                  rcon.cmd(f"tp {NAME} {bx+4.5} {by} {bz-2.5} 25 10")
+              if any(os.environ.get(test) in ("1", "2") for test in ("STAND_RIDERS", "STAND_BEARING", "STAND_STEERING")):
+                  sable_ship(rcon, bx, by, bz)
+                  return
+              time.sleep(4)
+              ctl("look", "25", "10", timeout=10)
+              time.sleep(1)
+              ctl("screenshot", os.path.join(OUT, "10-before.png"), timeout=30)
+              plume = (f"particle createbigcannons:big_cannon_plume{{size:2.0f,power:2.0f,lifetime:10}} "
+                       f"{bx+0.5} {by+1.5} {bz+3.5} 0 0 1 1 0 force")
+              blast = (f"particle createbigcannons:cannon_blast_wave{{blast_radius:20d,"
+                       f"sound_event:\"createbigcannons:fire_big_cannon\",sound_source:\"block\","
+                       f"volume:5.0f,pitch:1.0f,air_absorption:2.0f,power:2.0f}} "
+                       f"{bx+0.5} {by+1.5} {bz+2.0} 0 0 0 1 0 force")
+              mark("fire")
+              rcon.cmd(plume)
+              rcon.cmd(blast)
+              rcon.cmd(f"summon createbigcannons:shot {bx+0.5} {by+1.5} {bz+4.0} {{Motion:[0.0d,0.03d,1.5d]}}")
+              for i, delay in enumerate([0.15, 0.4, 1.0, 2.5]):
+                  time.sleep(delay)
+                  ctl("screenshot", os.path.join(OUT, f"{11+i}-after-fire.png"), timeout=30)
+              st = status("status-after-fire.json")
+              summary["heard_after_fire"] = st.get("heard")
+              summary["particles_after_fire"] = st.get("particles")
+              explosions(rcon, bx, by, bz)
+              hits(rcon, bx, by, bz)
+              if os.environ.get("STAND_PHASES") == "sable":
+                  sable_ship(rcon, bx, by, bz)
+                  return
+              sable_ship(rcon, bx, by, bz)
+              cracks(rcon, bx, by, bz)
+              clouds(rcon, bx, by, bz)
+              cbc_tracers(rcon, bx, by, bz)
+
+
+          def shots(prefix, delays, status_name=None):
+              for i, delay in enumerate(delays):
+                  time.sleep(delay)
+                  ctl("screenshot", os.path.join(OUT, f"{prefix}-{i}.png"), timeout=30)
+              if status_name:
+                  st = status(status_name)
+                  summary.setdefault("phases", {})[prefix] = {"heard": st.get("heard"), "playing": (st.get("sounds") or {}).get("events")}
+
+
+          def explosions(rcon, bx, by, bz):
+              """CBC packets 20/23/24 and the shell blast wave: a tracer shot, an HE shell with an impact fuze,
+              a mortar stone and a drop mortar shell falling onto the platform."""
+              rcon.cmd(f"tp {NAME} {bx+4.5} {by} {bz-2.5} 25 10")
+              time.sleep(1.5)
+              ctl("look", "25", "10", timeout=10)
+              fuze = '{id:"createbigcannons:impact_fuze",count:1}'
+              mark("he_shell")
+              rcon.cmd(f"summon createbigcannons:he_shell {bx+0.5} {by+8.0} {bz+10.5} {{Motion:[0.0d,-1.5d,0.0d],Fuze:{fuze}}}")
+              shots("21-he-shell", [0.3, 0.3, 0.4, 1.0], "status-he-shell.json")
+              mark("mortar_stone")
+              before = status("status-mortar-stone-before.json")
+              reply = rcon.cmd(f"summon createbigcannons:mortar_stone {bx-2.5} {by+8.0} {bz+8.5} "
+                               '{Tags:["cbc_mortar"],Motion:[0.0d,-1.0d,0.0d]}')
+              shots("22-mortar-stone", [0.5, 1.0], "status-mortar-stone.json")
+              summary.setdefault("cbc_5", {})["mortar_stone"] = cbc_explosion_proof(
+                  rcon, "mortar_stone", "cbc_mortar", reply, before, "22-mortar-proof",
+                  ["mortar_stone_explode"])
+              # A shell with no fuze lands as a dud: where the server has it, against what the client draws.
+              mark("dud")
+              rcon.cmd(f"summon createbigcannons:he_shell {bx+3.5} {by+8.0} {bz+9.5} {{Motion:[0.0d,-1.5d,0.0d]}}")
+              shots("23-dud", [3.0])
+              summary["dud_server_pos"] = rcon.cmd(
+                  f"data get entity @e[type=createbigcannons:he_shell,limit=1,sort=nearest,x={bx+3.5},y={by},z={bz+9.5}] Pos")[-120:]
+              rc, ents, _ = ctl("entities", timeout=10)
+              save("entities-dud.json", ents)
+              summary["dud_client_entities"] = [line for line in ents.splitlines() if "he_shell" in line][:4]
+
+
+          def hits(rcon, bx, by, bz):
+              """An obsidian wall: machine gun bullets with tracers and a solid shot (block hit effects,
+              packet 23; cracks, packet 24, when the server damages a block), then a drop mortar shell
+              hung in view."""
+              wall_z = bz + 12
+              rcon.cmd(f"fill {bx-2} {by} {wall_z} {bx+4} {by+4} {wall_z} minecraft:obsidian")
+              rcon.cmd(f"tp {NAME} {bx+1.5} {by} {bz+2.5} 0 0")
+              time.sleep(1.5)
+              ctl("look", "0", "0", timeout=10)
+              before = status("status-shot-hit-before.json")
+              mark("shot_hit")
+              rcon.cmd(f"summon createbigcannons:shot {bx+1.5} {by+1.5} {bz+5.0} {{NoGravity:1b,Motion:[0.0d,0.0d,2.5d]}}")
+              shots("31-shot-hit", [0.25, 0.5, 4.0], "status-shot-hit.json")
+              impact = status("status-shot-hit-proof.json").get("cbc", {}).get("impact")
+              previous = before.get("cbc", {}).get("impact")
+              summary["cbc_7_impact"] = bool(
+                  impact and (not previous or impact[1] > previous[1])
+                  and math.dist(impact[0], [bx+1.5, by+1.5, wall_z]) < 1)
+              rcon.cmd(f"summon createbigcannons:drop_mortar_shell {bx+1.5} {by+1.8} {bz+6.5} "
+                       f"{{NoGravity:1b,Motion:[0.0d,0.0d,0.0d]}}")
+              shots("32-drop-mortar", [1.0])
+
+
+          def cbc_delta(before, after, section, name):
+              return after.get(section, {}).get(name, 0) - before.get(section, {}).get(name, 0)
+
+
+          def cbc_explosion_proof(rcon, kind, tag, summon, before, prefix, sounds, witness=None):
+              after = status(f"status-{prefix}.json")
+              cbc_before, cbc_after = before.get("cbc", {}), after.get("cbc", {})
+              selector = f"@e[tag={tag},limit=1]"
+              server = {"summon": summon[-160:], "projectile": rcon.cmd(f"data get entity {selector} Pos")[-160:]}
+              if witness:
+                  server["witness"] = rcon.cmd(f"data get entity {witness} Pos")[-160:]
+              save(f"server-{prefix}.json", json.dumps(server))
+              packets = cbc_delta(cbc_before, cbc_after, "explosions", kind)
+              heard = {sound: cbc_delta(before, after, "heard", f"createbigcannons:{sound}") for sound in sounds}
+              particle_names = {
+                  "shrapnel": ("shrapnel_cloud", "shrapnel_smoke"),
+                  "flak": ("flak_cloud", "flak_smoke"),
+                  "fluid": ("fluid_cloud", "shrapnel_smoke"),
+                  "mortar_stone": ("debris_smoke",),
+                  "smoke": ("smoke_shell_smoke",),
+              }[kind]
+              particles = {name: cbc_delta(before, after, "particles", f"createbigcannons:{name}")
+                           for name in particle_names}
+              server_ok = "Summoned new " in server["summon"] and server["projectile"].strip() == "No entity was found"
+              if witness:
+                  server_ok = server_ok and bool(re.search(r"\[[^\[\]]+\]\s*$", server["witness"]))
+              return {"packets": packets, "heard": heard, "particles": particles, "server": server_ok,
+                      "passed": server_ok and packets == 1 and all(n > 0 for n in particles.values()) and all(n == 1 for n in heard.values())}
+
+
+          def cbc_tracer_mesh(flight, previous):
+              if not flight or (previous and flight["id"] == previous["id"]) or not flight.get("last"):
+                  return False
+              first, last = flight["first"], flight["last"]
+              if last["position"][2] - first["position"][2] < 0.25:
+                  return False
+              # Both visible meshes must be anchored to the moving entity on the horizontal flight path.
+              return all(sample["vertices"] >= 4 and all(lo <= 0.01 and hi >= -0.01
+                                                          for lo, hi in zip(sample["min_offset"], sample["max_offset"]))
+                         for sample in (first, last))
+
+
+          def cbc_tracers(rcon, bx, by, bz):
+              proof = summary["cbc_6"] = {}
+              # Look east across the southbound flight path. The stand has terrain far below this view.
+              rcon.cmd(f"fill {bx-12} {by-1} {bz+2} {bx-7} {by-1} {bz+13} minecraft:smooth_stone")
+              rcon.cmd(f"tp {NAME} {bx-7.5} {by} {bz+7.5} -90 0")
+              time.sleep(1.5)
+              ctl("look", "-90", "0", timeout=10)
+              for kind, tracer in (
+                  ("ap_autocannon", "Tracer:1b,Age:100"),
+                  ("machine_gun_bullet", "Tracer:1b,Age:100"),
+                  ("shot", 'Tracer:{id:"createbigcannons:tracer_tip",count:1}'),
+              ):
+                  rcon.cmd("kill @e[tag=cbc_tracer]")
+                  mark(f"tracer_{kind}")
+                  before = status(f"status-cbc-tracer-{kind}-before.json").get("cbc", {}).get("tracers", {}).get(kind)
+                  reply = rcon.cmd(f"summon createbigcannons:{kind} {bx+1.5} {by+1.62} {bz+3.5} "
+                                   f'{{Tags:["cbc_tracer"],NoGravity:1b,Motion:[0.0d,0.0d,0.22d],{tracer}}}')
+                  server = rcon.cmd("data get entity @e[tag=cbc_tracer,limit=1] Pos")
+                  save(f"server-cbc-tracer-{kind}.txt", reply[-160:] + "\n" + server[-160:])
+                  shots(f"cbc-tracer-{kind}", [0.35, 0.35, 0.35])
+                  after = status(f"status-cbc-tracer-{kind}.json").get("cbc", {}).get("tracers", {}).get(kind)
+                  proof[kind] = ("Summoned new " in reply and bool(re.search(r"\[[^\[\]]+\]\s*$", server))
+                                 and cbc_tracer_mesh(after, before))
+              rcon.cmd("kill @e[tag=cbc_tracer]")
+
+
+          def cbc_crack_stage(cbc, position):
+              stages = [row["stage"] for row in cbc.get("cracks", []) if row["pos"] == position]
+              return stages[0] if stages else None
+
+
+          def cracks(rcon, bx, by, bz):
+              wall_z = bz + 7
+              target = [bx+1, by+1, wall_z]
+              block_check = f"execute if block {target[0]} {target[1]} {target[2]} minecraft:white_concrete"
+              rcon.cmd("kill @e[type=!minecraft:player]")
+              rcon.cmd(f"fill {bx-1} {by} {wall_z} {bx+3} {by+3} {wall_z} minecraft:white_concrete")
+              rcon.cmd(f"tp {NAME} {bx+1.5} {by} {bz+2.5} 0 0")
+              time.sleep(1.5)
+              ctl("look", "0", "0", timeout=10)
+              shots("40-cracks-before", [0.3])
+              before = status("status-cbc-crack-before.json").get("cbc", {})
+              proof = summary["cbc_7_cracks"] = {
+                  "baseline_visible": cbc_crack_stage(before, target) is not None, "stage": None, "passed": False}
+              # A summoned round must load the pinned JAR's durability_mass through ProjectileMass NBT.
+              kind = "ap_autocannon"
+              with zipfile.ZipFile(os.path.join(T, "mods", "createbigcannons-5.11.7.jar")) as jar:
+                  with jar.open(f"data/createbigcannons/munition_properties/projectiles/{kind}.json") as data:
+                      mass = float(json.load(data)["durability_mass"])
+              proof["projectile_mass"] = mass
+              shot_time = time.monotonic()
+              clear_at_positive_stage = None
+              for i in range(4):
+                  mark(f"crack_shot_{i}")
+                  rcon.cmd(f"summon createbigcannons:{kind} {bx+1.5} {by+1.6} {bz+4.0} "
+                           f"{{Age:60,ProjectileMass:{mass}f,NoGravity:1b,Motion:[0.0d,0.0d,2.0d]}}")
+                  time.sleep(0.15)
+                  current = status(f"status-cbc-crack-shot-{i}.json").get("cbc", {})
+                  stage = cbc_crack_stage(current, target)
+                  intact = rcon.cmd(block_check).strip() == "Test passed"
+                  if not intact:
+                      break
+                  if stage is not None and 1 <= stage <= 9:
+                      clear_at_positive_stage = current.get("crack_clear")
+                      proof["stage"] = stage
+                      proof["stage_seconds"] = round(time.monotonic() - shot_time, 2)
+                      shots("41-cracks-positive", [0])
+                      break
+
+              if proof["stage"] is None:
+                  return
+              # CBC heals 3 damage per second. The target must survive and an explicit packet must clear it.
+              for i in range(24):
+                  after = status("status-cbc-crack-healing.json").get("cbc", {})
+                  if cbc_crack_stage(after, target) is None:
+                      cleared = after.get("crack_clear")
+                      proof["clear_packet"] = bool(cleared and cleared != clear_at_positive_stage and cleared[0] == target)
+                      proof["intact_after"] = rcon.cmd(block_check).strip() == "Test passed"
+                      proof["clear_seconds"] = round(time.monotonic() - shot_time, 2)
+                      proof["passed"] = not proof["baseline_visible"] and proof["clear_packet"] and proof["intact_after"]
+                      shots("42-cracks-cleared", [0])
+                      break
+                  time.sleep(0.5)
+
+
+          def clouds(rcon, bx, by, bz):
+              """Exercise each CBC explosion and the potion-bearing gas cloud separately."""
+              rcon.cmd("kill @e[type=!minecraft:player]")
+              rcon.cmd(f"fill {bx-6} {by} {bz-6} {bx+6} {by+8} {bz+20} minecraft:air")
+              rcon.cmd(f"fill {bx-6} {by-1} {bz-6} {bx+6} {by-1} {bz+20} minecraft:smooth_stone")
+              rcon.cmd(f"tp {NAME} {bx+4.5} {by} {bz-2.5} 25 10")
+              time.sleep(1.5)
+              ctl("look", "25", "10", timeout=10)
+              fuze = '{id:"createbigcannons:impact_fuze",count:1}'
+              timed_fuze = '{id:"createbigcannons:timed_fuze",count:1,components:{"createbigcannons:fuze_timer":3}}'
+              proof = summary.setdefault("cbc_5", {})
+              smoke_sound = ["smoke_shell_detonate"]
+              bursts = {"shrapnel": "shrapnel_burst", "fluid": "fluid_blob_burst", "flak": "flak_burst"}
+              for name, entity, x, z, velocity, extra, effects, sounds in [
+                  ("50-shrapnel", "shrapnel_shell", bx+0.5, bz+10.5, -1.5, "",
+                   "shrapnel", ["shrapnel_shell_explosion"]),
+                  ("51-smoke", "smoke_shell", bx-2.5, bz+9.5, -1.5, "", "smoke", smoke_sound),
+                  ("52-fluid", "fluid_shell", bx+3.5, bz+11.5, -1.5,
+                   ',Fluid:{Fluid:"minecraft:water",FluidAmount:1000}', "fluid", ["fluid_shell_explosion", "water_fluid_release"]),
+                  ("53-flak", "flak_autocannon", bx+1.5, bz+9.5, -1.5, ",Age:60", "flak", ["flak_round_explosion"]),
+                  ("54-smoke-fast", "smoke_shell", bx-2.5, bz+9.5, -3.0, "", "smoke", smoke_sound),
+              ]:
+                  if name == "54-smoke-fast":
+                      rcon.cmd("kill @e[type=!minecraft:player]")
+                  mark(name)
+                  before = status(f"status-{name}-before.json")
+                  # Cover smoke's timed detonation as well as the separate fast impact case.
+                  projectile_fuze = timed_fuze if name in ("50-shrapnel", "51-smoke") else fuze
+                  reply = rcon.cmd(f"summon createbigcannons:{entity} {x} {by+8.0} {z} "
+                                   f'{{Tags:["cbc_drop"],Motion:[0.0d,{velocity}d,0.0d],Fuze:{projectile_fuze}{extra}}}')
+                  if effects in bursts:
+                      selector = f"@e[type=createbigcannons:{bursts[effects]},limit=1,x={x},y={by},z={z},distance=..12]"
+                      samples = []
+                      for _ in range(10):
+                          time.sleep(0.075)
+                          pos = rcon.cmd(f"data get entity {selector} Pos")[-160:]
+                          samples.append(pos)
+                          if re.search(r"\[[^\[\]]+\]\s*$", pos):
+                              break
+                      save(f"server-{name}-burst.json", json.dumps(samples))
+                  shots(name, [0.25, 0.65, 1.0], f"status-{name}.json")
+                  emitter = "@e[type=createbigcannons:smoke_emitter,limit=1]" if effects == "smoke" else None
+                  item = proof[name] = cbc_explosion_proof(rcon, effects, "cbc_drop", reply, before, name + "-proof", sounds, emitter)
+                  if effects == "smoke":
+                      after = status(f"status-{name}-emitter.json")
+                      item["smoke_emission"] = after.get("cbc", {}).get("smoke_particles_requested", 0) > before.get(
+                          "cbc", {}).get("smoke_particles_requested", 0)
+                      item["passed"] = item["passed"] and item["smoke_emission"]
+                  rcon.cmd("kill @e[tag=cbc_drop]")
+
+              rcon.cmd("kill @e[type=createbigcannons:smoke_emitter]")
+              mark("55-emitter-gas")
+              before = status("status-55-gas-before.json")
+              victim = "@e[type=minecraft:pig,tag=cbc_gas_witness,limit=1]"
+              rcon.cmd(f"summon minecraft:pig {bx+3.5} {by+0.5} {bz+10.5} "
+                       '{NoAI:1b,NoGravity:1b,Silent:1b,Tags:["cbc_gas_witness"]}')
+              effect = f"data get entity {victim} active_effects"
+              before_effect = rcon.cmd(effect)
+              reply = rcon.cmd(f"summon createbigcannons:gas_cloud {bx+3.5} {by+1.0} {bz+10.5} "
+                               '{Duration:200,Size:[4.0d,4.0d,4.0d],WaitTime:0,ReapplicationDelay:20,'
+                               'potion_contents:{potion:"minecraft:slowness"}}')
+              cloud = rcon.cmd("data get entity @e[type=createbigcannons:gas_cloud,limit=1] potion_contents")
+              shots("55-emitter-gas", [0.35, 1.0], "status-55-emitter-gas.json")
+              after_effect = rcon.cmd(effect)
+              after = status("status-55-gas-proof.json")
+              save("server-55-gas.json", json.dumps({"summon": reply[-160:], "cloud": cloud[-160:],
+                                                    "before": before_effect[-160:], "after": after_effect[-300:]}))
+              gas = proof["gas"] = {
+                  "victim_affected": ("Summoned new " in reply and "minecraft:slowness" in cloud
+                                      and "minecraft:slowness" not in before_effect and "minecraft:slowness" in after_effect),
+                  "client_particles": cbc_delta(before, after, "particles", "createbigcannons:gas_cloud"),
+                  "smoke_detonations": cbc_delta(before, after, "heard", "createbigcannons:smoke_shell_detonate"),
+              }
+              gas["passed"] = gas["victim_affected"] and gas["client_particles"] > 0 and gas["smoke_detonations"] == 0
+
+
+          def check_ship_break(rcon, target):
+              proof = {"plot_pos": None, "marker_before": False, "click_ok": False, "air_after": False}
+              pos = target.get("pos") if isinstance(target, dict) else None
+              if not isinstance(pos, list) or len(pos) != 3 or not all(type(v) is int for v in pos):
+                  return proof
+              x, y, z = pos
+              # Default Sable 2.0.6 plot grid on this stand. A hit on ordinary terrain cannot pass.
+              if not (20480000 <= x < 20742144 and 20480000 <= z < 20742144):
+                  return proof
+              proof["plot_pos"] = pos
+
+              def matches(block):
+                  # Keep the deck and its gold centre as witnesses if the plot disappears or changes.
+                  cmd = (f"execute if block {x} {y-1} {z} minecraft:oak_planks "
+                         f"if block {x+1} {y} {z+1} minecraft:gold_block "
+                         f"if block {x} {y} {z} minecraft:{block}")
+                  return rcon.cmd(cmd).strip() == "Test passed"
+
+              proof["marker_before"] = matches("red_stained_glass")
+              if not proof["marker_before"]:
+                  return proof
+              rc, out, err = ctl("mouse", "left", "click", timeout=15)
+              summary["ship_break"] = (rc, out[:120], err[:120])
+              try:
+                  reply = json.loads(out)
+              except ValueError:
+                  reply = None
+              proof["click_ok"] = rc == 0 and isinstance(reply, dict) and reply.get("ok") is True
+              if proof["click_ok"]:
+                  deadline = time.monotonic() + 5
+                  while not matches("air"):
+                      if time.monotonic() >= deadline:
+                          return proof
+                      time.sleep(0.2)
+                  proof["air_after"] = True
+              return proof
+
+
+          def sample_ship_mobs(rcon, label):
+              positions = {}
+              for kind in ("pig", "chicken"):
+                  selector = f"@e[type=minecraft:{kind},tag=ship_qa,limit=1]"
+                  reply = rcon.cmd(f"data get entity {selector} Pos")
+                  match = re.search(r"\[([^\[\]]+)\]\s*$", reply)
+                  if match:
+                      try:
+                          xyz = [float(s.strip().rstrip("dD")) for s in match[1].split(",")]
+                      except ValueError:
+                          continue
+                      if len(xyz) == 3 and all(math.isfinite(v) for v in xyz):
+                          positions[kind] = xyz
+              result = {"server": positions, "client": {}, "matches": False}
+              deadline = time.monotonic() + 5
+              while len(positions) == 2:
+                  rc, out, _ = ctl("entities", "24", timeout=10)
+                  if rc == 0:
+                      try:
+                          observed = json.loads(out)["entities"]
+                      except (ValueError, KeyError, TypeError):
+                          observed = []
+                      if not isinstance(observed, list):
+                          observed = []
+                      client = {}
+                      for kind in positions:
+                          rows = [v for v in observed if isinstance(v, dict) and v.get("type") == f"minecraft:{kind}"]
+                          if len(rows) == 1:
+                              xyz = rows[0].get("pos")
+                              if isinstance(xyz, list) and len(xyz) == 3 and all(
+                                      type(v) in (int, float) and math.isfinite(v) for v in xyz):
+                                  client[kind] = xyz
+                      result["client"] = client
+                      if len(client) == 2 and all(math.dist(client[k], p) <= 0.3 for k, p in positions.items()):
+                          result["matches"] = True
+                          break
+                  if time.monotonic() >= deadline:
+                      break
+                  time.sleep(0.2)
+              save(f"riders-{label}.json", json.dumps(result))
+              return result
+
+
+          def entity_uuid(rcon, command):
+              match = re.search(r"\[I;\s*(-?\d+(?:,\s*-?\d+){3})\]\s*$", rcon.cmd(command))
+              return tuple(map(int, match[1].split(","))) if match else None
+
+
+          def sable_riders(rcon, x0, by, z0):
+              pig = "@e[type=minecraft:pig,tag=ship_qa,limit=1]"
+              chicken = "@e[type=minecraft:chicken,tag=ship_qa,limit=1]"
+              rcon.cmd(f"summon minecraft:pig {x0+1.5} {by+2.2} {z0+1.5} "
+                       '{Silent:1b,PersistenceRequired:1b,Tags:["ship_qa"]}')
+              # Keep the carrier's normal movement tick so Sable can inherit the ship's motion.
+              rcon.cmd(f"attribute {pig} minecraft:generic.movement_speed base set 0")
+              rcon.cmd(f"summon minecraft:chicken {x0+1.5} {by+2.2} {z0+2.5} "
+                       '{NoAI:1b,Silent:1b,Tags:["ship_qa"]}')
+              time.sleep(2)
+              pig_id = entity_uuid(rcon, f"data get entity {pig} UUID")
+              chicken_id = entity_uuid(rcon, f"data get entity {chicken} UUID")
+              mounted_cmd = f"execute as {chicken} on vehicle run data get entity @s UUID"
+              mount_reply = rcon.cmd(f"ride {chicken} mount {pig}")
+              mounted = (pig_id is not None and chicken_id is not None and pig_id != chicken_id
+                         and " started riding " in mount_reply and entity_uuid(rcon, mounted_cmd) == pig_id)
+              time.sleep(1)
+              start = sample_ship_mobs(rcon, "before")
+              save("riders-ship-before.txt", rcon.cmd("sable info @n"))
+              x1, z1, x2, z2 = x0-1, z0-1, x0+3, z0+3
+              # Lower the support floor so normal physics moves the settled raft four blocks.
+              rcon.cmd(f"fill {x1} {by-5} {z1} {x2} {by-5} {z2} minecraft:smooth_stone")
+              reply = rcon.cmd(f"fill {x1} {by-1} {z1} {x2} {by-1} {z2} minecraft:air")
+              released = reply.strip().startswith("Successfully filled ")
+              time.sleep(4)
+              save("riders-ship-moved.txt", rcon.cmd("sable info @n"))
+              end = sample_ship_mobs(rcon, "moved")
+              displacements = {
+                  side: {kind: [round(after - before, 3)
+                                for before, after in zip(start[side][kind], end[side][kind])]
+                         for kind in start[side].keys() & end[side].keys()}
+                  for side in ("server", "client")
+              }
+              moved = (start["matches"] and end["matches"] and mounted and released
+                       and entity_uuid(rcon, mounted_cmd) == pig_id
+                       and abs(start["server"]["pig"][1] - (by+2)) <= 0.3
+                       and abs(end["server"]["pig"][1] - (by-2)) <= 0.3
+                       and all(math.dist(delta, (0, -4, 0)) <= 0.3
+                               for positions in displacements.values() for delta in positions.values()))
+              ctl("look-at", str(x0+1.5), str(by-1.25), str(z0+1.5), timeout=10)
+              shots("65-riders-moved", [0.2])
+              dismount_reply = rcon.cmd(f"ride {chicken} dismount")
+              no_passengers = entity_uuid(rcon, f"execute unless data entity {pig} Passengers[0] "
+                                          f"run data get entity {pig} UUID")
+              unmounted = (mounted and " stopped riding " in dismount_reply and no_passengers == pig_id
+                           and entity_uuid(rcon, f"data get entity {chicken} UUID") == chicken_id
+                           and sample_ship_mobs(rcon, "dismount-before-tp")["matches"])
+              landing = [x0+1.5, by, z0-1.5]
+              rcon.cmd(f"tp {chicken} {landing[0]} {landing[1]} {landing[2]}")
+              time.sleep(1)
+              off = sample_ship_mobs(rcon, "dismounted")
+              detached = (unmounted and off["matches"] and math.dist(off["server"]["chicken"], landing) <= 0.3
+                          and math.dist(off["server"]["pig"], off["server"]["chicken"]) > 2)
+              summary["ship_riders"] = {"mounted": mounted, "support_removed": released,
+                                        "moved": moved, "dismounted_before_tp": unmounted, "detached": detached,
+                                        "displacement": displacements}
+              rcon.cmd(f"kill {chicken}")
+              rcon.cmd(f"kill {pig}")
+
+
+          def sable_ship(rcon, bx, by, bz):
+              """ae-2: a Sable sub-level assembled from vanilla blocks by command (docs/sable-aeronautics-port.md
+              phase 0), hanging 4 blocks above the platform, then left to fall under Sable's physics."""
+              rcon.cmd("kill @e[type=!minecraft:player]")
+              rcon.cmd(f"fill {bx-6} {by} {bz-6} {bx+6} {by+10} {bz+20} minecraft:air")
+              # Earlier phases leave craters: a whole floor, or the raft and the player fall through.
+              rcon.cmd(f"fill {bx-6} {by-1} {bz-6} {bx+6} {by-1} {bz+20} minecraft:smooth_stone")
+              x0, y0, z0 = bx - 1, by + 4, bz + 8
+              rcon.cmd(f"fill {x0} {y0} {z0} {x0+2} {y0} {z0+2} minecraft:oak_planks")
+              rcon.cmd(f"fill {x0} {y0+1} {z0} {x0+2} {y0+1} {z0+2} minecraft:glass")
+              rcon.cmd(f"setblock {x0} {y0+1} {z0} minecraft:red_stained_glass")
+              rcon.cmd(f"setblock {x0+1} {y0+1} {z0+1} minecraft:gold_block")
+              rcon.cmd(f"tp {NAME} {bx+0.5} {by} {bz+1.5} 0 -10")
+              time.sleep(2)
+              ctl("look", "0", "-10", timeout=10)
+              shots("60-ship-built", [0.5])
+              mark("sable_assemble")
+              summary["sable_assemble"] = rcon.cmd(f"sable assemble area {x0} {y0} {z0} {x0+2} {y0+1} {z0+2}")[-200:]
+              shots("61-ship", [0.5, 1.0, 2.0, 4.0], "status-ship.json")
+              # Phase 5: stand on the landed ship (its glass top is ~2 blocks above the platform).
+              rcon.cmd(f"tp {NAME} {x0+1.5} {by+3.2} {z0+1.5} 0 30")
+              time.sleep(3)
+              rc, state, _ = ctl("state", timeout=10)
+              try:
+                  pos = (json.loads(state).get("player") or {}).get("position")
+              except ValueError:
+                  pos = None
+              summary["on_ship_position"] = pos
+              shots("62-on-ship", [0.5])
+              # Phase 6: break a ship block from beside the landed raft (its corner glass, world pose).
+              rcon.cmd(f"tp {NAME} {x0+1.5} {by} {z0-2.5} 0 0")
+              time.sleep(2)
+              ctl("look-at", str(x0 + 0.5), str(by + 1.5), str(z0 + 0.5), timeout=10)
+              time.sleep(0.5)
+              shots("63-before-break", [0.2])
+              # A ship block is not a world block (ctl break takes world positions): break it through the
+              # crosshair, as a player would, so the client's ship picking chooses the target.
+              target = status("status-before-ship-break.json").get("target")
+              summary["ship_break_proof"] = check_ship_break(rcon, target)
+              shots("64-after-break", [1.0])
+              if os.environ.get("STAND_RIDERS") == "1":
+                  sable_riders(rcon, x0, by, z0)
+              with open(os.path.join(OUT, "client.err.log"), encoding="utf-8", errors="replace") as f:
+                  summary["client_sable_lines"] = [l.strip()[:160] for l in f if "sable" in l.lower()][-12:]
+
+
+          def main():
+              password = secrets.token_urlsafe(18)
+              print(f"::add-mask::{password}", flush=True)
+              setup_server(password)
+              write_states()
+              summary["server"] = start_server()
+              log(f"server ready={summary['server']}")
+              if not summary["server"]:
+                  return 1
+              rcon = Rcon(password)
+              summary["title"] = start_client()
+              log(f"client at title={summary['title']}")
+              if not summary["title"]:
+                  return 1
+              start_audio()
+              mark("title")
+              ctl("screenshot", os.path.join(OUT, "00-title.png"), timeout=30)
+              status("status-title.json")
+              rc, out, err = ctl("connect", f"127.0.0.1:{PORT}", NAME, timeout=60)
+              mark("connect")
+              rc, out, err = ctl("wait-for", "loaded", "--timeout", "240", timeout=300)
+              summary["joined"] = rc == 0
+              mark("joined" if rc == 0 else "join_failed")
+              log(f"joined={summary['joined']}")
+              ctl("screenshot", os.path.join(OUT, "01-after-connect.png"), timeout=30)
+              with open(os.path.join(OUT, "client.err.log"), encoding="utf-8", errors="replace") as f:
+                  reasons = [line.split("disconnected:", 1)[1].strip()[:160] for line in f if "disconnected:" in line]
+              if reasons:
+                  summary["disconnect"] = reasons[-1]
+              rc, msgs, _ = ctl("messages", timeout=10)
+              save("messages.json", msgs)
+              if summary["joined"]:
+                  fire(rcon)
+                  time.sleep(3)
+                  mark("after")
+              st = status("status-end.json")
+              summary["heard"] = st.get("heard")
+              ctl("disconnect", timeout=15)
+              ctl("quit", timeout=20)
+              time.sleep(3)
+              passed = summary["joined"] and summary["ship_break_proof"]["air_after"]
+              if os.environ.get("STAND_RIDERS") == "1":
+                  riders = summary.get("ship_riders", {})
+                  passed = passed and riders.get("moved") and riders.get("detached")
+              if os.environ.get("STAND_AERONAUTICS") == "1":
+                  blocks = summary.get("aeronautics_blocks", {})
+                  passed = passed and bool(blocks) and all(blocks.values())
+              bearing = os.environ.get("STAND_BEARING")
+              if bearing in ("1", "2"):
+                  passed = passed and summary.get("bearing_assembly", {}).get("rotor_transferred")
+              if bearing == "2":
+                  motion = summary.get("bearing_motion", {})
+                  passed = passed and motion.get("server_rotated") and motion.get("client_rotated")
+              if os.environ.get("STAND_STEERING") == "1":
+                  steering = summary.get("steering", {})
+                  passed = passed and steering.get("held") and steering.get("direction_ok") and steering.get("released")
+              if "cbc_6" in summary:
+                  passed = (passed and all(result["passed"] for result in summary["cbc_5"].values())
+                            and all(summary["cbc_6"].values()) and summary["cbc_7_impact"]
+                            and summary["cbc_7_cracks"]["passed"])
+              return 0 if passed else 1
+
+
+          if __name__ == "__main__":
+              code = 1
+              try:
+                  code = main()
+              finally:
+                  stop_audio()
+                  for name in ("client", "server"):
+                      p = procs.get(name)
+                      if p and p.poll() is None:
+                          if name == "server":
+                              try:
+                                  p.stdin.write(b"stop\n")
+                                  p.stdin.flush()
+                                  p.wait(timeout=90)
+                              except Exception:
+                                  p.kill()
+                          else:
+                              p.kill()
+                  summary["audio"] = audio_peaks()
+                  summary.pop("audio_t0", None)
+                  save("summary.json", json.dumps(summary, indent=1))
+                  print(json.dumps(summary, indent=1), flush=True)
+              sys.exit(code)
+          PY
+          python3 "$RUNNER_TEMP/stand.py"
+      - name: Encrypt the results
+        if: always()
+        run: |
+          cat > "$RUNNER_TEMP/recipient.cert.pem" <<'PEM'
+          -----BEGIN CERTIFICATE-----
+          MIIEFzCCAn+gAwIBAgIUWkAYY06KJXkGzbncuY1Khsb1BrgwDQYJKoZIhvcNAQEL
+          BQAwGzEZMBcGA1UEAwwQaG9yaXpvbi1zdGFuZC1jaTAeFw0yNjExMjYyMzQ4MjZa
+          Fw0yNzAxMjUyMzQ4MjZaMBsxGTAXBgNVBAMMEGhvcml6b24tc3RhbmQtY2kwggGi
+          MA0GCSqGSIb3DQEBAQUAA4IBjwAwggGKAoIBgQC22uLyM+PVeHXkQXlQlnnMQKSj
+          5sPAJD6PSOjcx0ETPYwLl+hDUKYQ6vl3PQInKi4usZFs0SKXQq67i4uC2TZ+VP2u
+          NsFUe5B2894HA5EcGVts/XvFNblMniQuWgsf+dohjcdzDU6EiVfk4NONlH1dG73V
+          swmkRXrwNMvq/LaQdQT26bj0hWuBNGEmA8UdhVmZnz4vu9jA/T5+n5gmfpEfby2U
+          2zeGpBXL3XSsAxNJMN7oQZvflLyLJGhx/Lna5aVEoP2rrSg4eMZ4AJkRiBMTqsYo
+          E3DgHIKDGCHgeGojdC2qnTswQtpjvLItOm0u3dYmsrq4hmvmixktKIPzvl4eQGTy
+          MWgrzNY/PrdP0VKiHZ2sH2kraaymf9h5qVjGeDGbES7TH7bU2k4ulhQUQrJIaJup
+          VgA0lsmNDuJKeNzkYnkpYgvYGBurI1SbYCnelrrptowrfPcKq0dpJVh4J2dI82Ge
+          Vb0DK9BxtjJgz7axbh9Tom7dCWLhL3cnOsQEQGMCAwEAAaNTMFEwHQYDVR0OBBYE
+          FLYlLEl/aBSmAf1mUzotY2bKwYMpMB8GA1UdIwQYMBaAFLYlLEl/aBSmAf1mUzot
+          Y2bKwYMpMA8GA1UdEwEB/wQFMAMBAf8wDQYJKoZIhvcNAQELBQADggGBAHZYlUI3
+          Z1KFuy+cVl/C+gh8jsJcsmuc+pqh2RAyRMqKAnzQcH5AInMFnP15yegMvp/YOFZz
+          MDDWxARBm/z3PE1CJJwuop5pXfckbxLAAfEtXYDzQnGM8fhEDuxlFxEIqKlo4xwR
+          fFsPqWYT5PsbCx0gL6YVAI6pXQdTwqG+tIXGImY3l1jXJsaT+S2CUrm9liO+1HKd
+          n42SJjUgZJHgOZ5UJno7pGOZdG3FbMEckPE9O6XQgPYu0uiVcNIAxeo5kwyIlreQ
+          tuLY4BbGSZ5kxGCKx28JapjK/C0+ZcTAkgmuRdT/+H7jeuI3//UdhYuMcVMGkcRF
+          Ws/TixwCb3200lwDbesC4kIdydpakZGfHC3rhHdRMaQXMYAXIEPPqf1p0r7lDpv5
+          cISlAgXvbTufb4tjQFYVV1fzKuL2X+ny0H3I0FMrUkstxtiGlxwqJmR2dRGWSexk
+          hoJ9zwBTc3ofi7p8Nzsdz18L+OF9Cq8L0bU780Y6DC6v2mTDjokc1UykOg==
+          -----END CERTIFICATE-----
+          PEM
+          mkdir -p "$RUNNER_TEMP/out" "$RUNNER_TEMP/out-plain"
+          cp "$RUNNER_TEMP/prepare.log" "$RUNNER_TEMP/port.log" "$RUNNER_TEMP/out-plain/" 2>/dev/null || true
+          tar -czf "$RUNNER_TEMP/stand.tgz" -C "$RUNNER_TEMP" out-plain
+          sha256sum "$RUNNER_TEMP/stand.tgz"
+          openssl cms -encrypt -aes-256-gcm -binary -in "$RUNNER_TEMP/stand.tgz" \
+            -outform DER -out "$RUNNER_TEMP/out/stand.tgz.der" "$RUNNER_TEMP/recipient.cert.pem"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: ${{ matrix.artifact }}
+          path: ${{ runner.temp }}/out/
+          if-no-files-found: error
+          retention-days: 2

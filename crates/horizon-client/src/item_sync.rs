@@ -25,6 +25,23 @@ pub fn from_network(s: &Stack, builtin: &Builtin, synced: &Dynamic) -> ItemStack
     if let Some(data) = data {
         *out.data_mut() = *data;
     }
+    for (id, name) in [
+        (component::APOTHEOSIS_AFFIXES, "apotheosis:affixes"),
+        (component::APOTHEOSIS_RARITY, "apotheosis:rarity"),
+        (component::APOTHEOSIS_AFFIX_NAME, "apotheosis:affix_name"),
+        (
+            component::IRON_AFFINITY_DATA,
+            "irons_spellbooks:affinity_data",
+        ),
+        (
+            component::IRON_SPELL_CONTAINER,
+            "irons_spellbooks:spell_container",
+        ),
+    ] {
+        if let Some(Component::Nbt(value)) = s.component(id) {
+            out.data_mut().set_other(name, Some(value.clone()));
+        }
+    }
     out.tidy();
     // What it decoded to, to send the server's own patch back if that holds.
     if let Some(patch) = &s.wire.0 {

@@ -114,6 +114,7 @@ mod minecarts;
 mod mob_blocks;
 mod mob_gear;
 mod mob_sounds;
+mod mod_menus;
 mod mods;
 mod mount_menu;
 mod mounts;
@@ -2405,6 +2406,16 @@ impl Game<'_> {
             return vec![std::array::from_fn(|i| f64::from(pos[i % 3]) + b[i])];
         }
         let f = self.res.facts().get(state);
+        if f.name.as_ref() == "ae2:cable_bus"
+            && f.outline.is_empty()
+            && let Some(tag) = spill::saved_entity(&self.world, pos)
+            && let Some(horizon_world::nbt::Tag::Byte(mask)) = tag.get("horizon_part_mask")
+        {
+            return mod_menus::cable_bus_outline(*mask as u8)
+                .into_iter()
+                .map(|bounds| std::array::from_fn(|i| f64::from(pos[i % 3]) + bounds[i]))
+                .collect();
+        }
         let o = if f.outline_offset {
             self.pack
                 .context
@@ -6571,6 +6582,7 @@ impl Game<'_> {
         // max(Hud.leftHeight, Hud.rightHeight) after the bars: the item name and
         // the action bar sit above it.
         let mut bar_height = 39;
+        let mut message_y = h - 59.0;
         if show_hud {
             self.draw_spyglass(&mut batch);
             // Hud.extractCrosshair / extractItemHotbar / extractPlayerHealth /
@@ -6735,6 +6747,50 @@ impl Game<'_> {
                     self.audio.capture = capture;
                 }
             }
+            if let Some(sample) = self
+                .remote
+                .as_ref()
+                .and_then(|remote| remote.survival_temperature())
+                .filter(|_| self.settings.file.bool("horizonTemperatureVisible"))
+            {
+                let atlas = &self.gui.atlas;
+                let options = &self.settings.file;
+                let text = sample.hud_text(options.int("horizonTemperatureUnits") == 1);
+                use horizon_client_render::temperature_hud as temperature;
+                let reading = temperature::Reading::new(atlas, options, &text);
+                let position = options.int("horizonTemperaturePosition");
+                let tw = reading.width;
+                let pad = reading.padding;
+                let (x, y) = match position {
+                    1 => (7.0 + pad, 7.0 + pad),
+                    2 => {
+                        let effects_height: f32 = if self.potions.effects.list.is_empty() {
+                            0.0
+                        } else {
+                            50.0
+                        };
+                        let slots = self.toast_slots_used();
+                        let toast_height = (u32::BITS - slots.leading_zeros()) as f32 * 32.0;
+                        (
+                            w - tw - 7.0 - pad,
+                            7.0 + effects_height.max(toast_height) + pad,
+                        )
+                    }
+                    temperature::CUSTOM_POSITION => {
+                        reading.custom_origin([w, h], temperature::position(options))
+                    }
+                    _ => (
+                        (w - tw) / 2.0,
+                        h - bar_height as f32 + 7.0 - reading.height - pad,
+                    ),
+                };
+                reading.draw(&mut batch, atlas, &text, (x, y));
+                if position == 0 {
+                    // Keep the item name and transient messages above the reading.
+                    bar_height += (reading.height + 2.0 * pad + 5.0).ceil() as i32;
+                    message_y = message_y.min(h - bar_height as f32 - 24.0);
+                }
+            }
             if contextual == ContextualBar::Locator {
                 let draws = self.locator_bar_draws(wi, hi);
                 hud_layout::paint(&mut batch, &self.gui.atlas, &draws);
@@ -6757,7 +6813,7 @@ impl Game<'_> {
             && at.elapsed() < Duration::from_secs(3)
         {
             let tw = HudBatch::text_width(atlas, text);
-            batch.text(atlas, text, (w - tw) / 2.0, h - 59.0, u32::MAX, true);
+            batch.text(atlas, text, (w - tw) / 2.0, message_y, u32::MAX, true);
         }
         self.draw_chat(&mut batch);
         self.draw_tab_list(&mut batch);
@@ -6829,6 +6885,9 @@ impl Game<'_> {
         if self.screen == Screen::Creative {
             return Self::creative_origin(batch);
         }
+        if let Some((width, height)) = self.mod_menu_size() {
+            return batch.centered_origin(width, height);
+        }
         let (x, y) = batch.centered_origin(176.0, self.screen_height());
         (x + self.recipe_book_shift(batch.width), y)
     }
@@ -6847,6 +6906,9 @@ impl Game<'_> {
         }
         if let Some(v) = self.station_slots().or_else(|| self.mount_slots()) {
             return v;
+        }
+        if self.mod_menu_hides_inventory() {
+            return Vec::new();
         }
         let mut v: Vec<usize> = (0..36).collect();
         match self.container_kind() {
@@ -6899,7 +6961,8 @@ impl Game<'_> {
             return position;
         }
         if let Some(p) = self
-            .station_slot_position(i)
+            .mod_menu_slot_position(i)
+            .or_else(|| self.station_slot_position(i))
             .or_else(|| self.machine_slot_position(i))
             .or_else(|| self.crafter_slot_position(i))
             .or_else(|| self.mount_slot_position(i))
@@ -7042,17 +7105,21 @@ impl Game<'_> {
         if self.draw_station(batch) {
             return;
         }
+        self.mod_menu_resize(batch.height);
         let (ox, oy) = self.inventory_origin(batch);
-        {
+        let mod_menu = self.mod_menu_size().is_some();
+        batch.fill(
+            &self.gui.atlas,
+            0.0,
+            0.0,
+            batch.width,
+            batch.height,
+            rgba(16, 16, 16, 160),
+        );
+        if mod_menu {
+            self.draw_mod_menu(batch);
+        } else {
             let atlas = &self.gui.atlas;
-            batch.fill(
-                atlas,
-                0.0,
-                0.0,
-                batch.width,
-                batch.height,
-                rgba(16, 16, 16, 160),
-            );
             let part = |batch: &mut HudBatch,
                         name: &str,
                         sx: f32,
@@ -7185,8 +7252,10 @@ impl Game<'_> {
             self.draw_inventory_player(batch, ox, oy);
         }
         self.draw_inventory_slots(batch, ox, oy);
-        self.draw_sort_buttons(batch, ox, oy);
-        self.draw_recipe_book(batch);
+        if !mod_menu {
+            self.draw_sort_buttons(batch, ox, oy);
+            self.draw_recipe_book(batch);
+        }
         if let Some(slot) = self.slot_at(batch, self.cursor.0, self.cursor.1) {
             let (sx, sy) = self.slot_position(slot);
             batch.fill(
@@ -7198,6 +7267,7 @@ impl Game<'_> {
                 rgba(255, 255, 255, 128),
             );
         }
+        self.draw_mod_menu_overlay(batch, (ox, oy));
         self.draw_carried(batch);
         self.draw_slot_tooltip(batch);
         if self.container.is_none() && self.craft_size == 2 && !self.mount_active() {
@@ -7382,6 +7452,9 @@ impl Game<'_> {
         ) -> Option<bool>,
     ) -> bool {
         use horizon_client::menu::{Env, Kind, Menu};
+        if self.mod_menu_size().is_some() {
+            return false;
+        }
         #[derive(Clone, Copy)]
         struct Map {
             container: usize,
@@ -7945,6 +8018,10 @@ impl Game<'_> {
     fn inventory_press(&mut self, right: bool) {
         use horizon_client::container_screen::Target;
         use horizon_client::menu::Input;
+        if self.mod_menu_press(u8::from(right)) {
+            self.inv_clicks.skip_release();
+            return;
+        }
         if self.mod_browser_press(right) {
             return;
         }
@@ -8133,6 +8210,11 @@ impl Game<'_> {
     /// `hasClickedOutside` of the open screen at the cursor.
     fn clicked_outside(&self, batch: &HudBatch) -> bool {
         use horizon_client::container_screen::{Book, clicked_outside};
+        if self.mod_menu_size().is_some()
+            && self.slot_at(batch, self.cursor.0, self.cursor.1).is_some()
+        {
+            return false;
+        }
         let image = self.container_image(batch);
         let book = self
             .recipe_book_area(batch)
@@ -8152,6 +8234,8 @@ impl Game<'_> {
         let (ox, oy) = self.inventory_origin(batch);
         let (shift, width, height) = if self.screen == Screen::Creative {
             (0.0, Creative::WIDTH as i32, Creative::HEIGHT as i32)
+        } else if let Some((width, height)) = self.mod_menu_size() {
+            (0.0, width as i32, height as i32)
         } else {
             let (shift, width) = match self.station.as_ref().map(|s| s.kind) {
                 Some(stations::Kind::Merchant) => (-50.0, 276),
@@ -8886,6 +8970,8 @@ impl Game<'_> {
         }
         self.mark_entity(out.len(), "");
         self.moving_piston_geometry(camera, alpha, &mut out);
+        self.gyro_bearing_geometry(camera, alpha, &mut out);
+        self.plot_aeronautics_geometry(camera, alpha, &mut out);
         self.create_contraption_geometry(camera, alpha, &mut out);
         self.kinetic_geometry(camera, alpha, &mut out);
         self.create_fluid_geometry(camera, alpha, &mut out);
@@ -13092,6 +13178,9 @@ impl Game<'_> {
     }
     /// A key press while a world is open (keyboard or control socket).
     fn key_pressed(&mut self, key: KeyCode) -> Result<()> {
+        if self.mod_menu_key(key) {
+            return Ok(());
+        }
         if self.sleeping.is_some()
             && self.screen == Screen::Playing
             && !matches!(
@@ -13814,6 +13903,7 @@ impl ApplicationHandler for Game<'_> {
                         }
                         if self.screen == Screen::Inventory {
                             self.station_drag();
+                            self.mod_menu_drag();
                         }
                         if matches!(self.screen, Screen::Inventory | Screen::Creative) {
                             self.inventory_drag_move();
@@ -13905,6 +13995,7 @@ impl ApplicationHandler for Game<'_> {
                     if self.screen == Screen::Inventory
                         && d != 0.0
                         && !bundle
+                        && !self.mod_menu_scroll(d)
                         && !self.tweak_scroll(d, self.inventory_target().0)
                     {
                         self.station_scroll(d);
@@ -14023,6 +14114,13 @@ impl ApplicationHandler for Game<'_> {
                 }
                 WindowEvent::MouseInput { state, button, .. } => {
                     let pressed = state == ElementState::Pressed;
+                    if self.screen == Screen::Inventory
+                        && button == MouseButton::Middle
+                        && pressed
+                        && self.mod_menu_press(2)
+                    {
+                        return Ok(());
+                    }
                     if matches!(self.screen, Screen::Inventory | Screen::Creative)
                         && let Some(key) = self
                             .settings
@@ -14090,6 +14188,7 @@ impl ApplicationHandler for Game<'_> {
                             }
                         }
                         Screen::Inventory => {
+                            self.mod_menu_release();
                             self.inventory_mouse_release(button == MouseButton::Right);
                             self.station_release();
                         }
@@ -14232,6 +14331,18 @@ impl ApplicationHandler for Game<'_> {
                         }
                     } else {
                         self.creative_search_edit(event.text.as_deref());
+                    }
+                }
+                WindowEvent::KeyboardInput { event, .. }
+                    if self.mod_menu_focus()
+                        && event.state == ElementState::Pressed
+                        && !matches!(event.physical_key, PhysicalKey::Code(KeyCode::Escape)) =>
+                {
+                    if let PhysicalKey::Code(key) = event.physical_key {
+                        self.mod_menu_key(key);
+                    }
+                    if let Some(text) = event.text.as_deref() {
+                        self.mod_menu_text(text);
                     }
                 }
                 WindowEvent::KeyboardInput { event, .. }

@@ -825,7 +825,7 @@ impl HudAtlas {
             dumped_tree,
             max_mod_side,
         ))?;
-        horizon_world::resource_cache::Cache::for_tree(root, "hud-atlas-v3", &identity)
+        horizon_world::resource_cache::Cache::for_tree(root, "hud-atlas-v4", &identity)
     }
 
     fn downscale_rect(pixels: &[u8], w: u32, h: u32, nw: u32, nh: u32) -> Vec<u8> {
@@ -859,6 +859,32 @@ impl HudAtlas {
         // The entity textures of mods with GeckoLib models (assets/<ns>/geo),
         // as `ns:entity/...` sprites: the mob renderer draws them from here.
         let assets = root.join("assets");
+        if full {
+            files.extend(
+                [
+                    "farmersdelight/textures/gui/cooking_pot.png",
+                    "farmersdelight/textures/item/empty_container_slot_bowl.png",
+                    "ae2/textures/guis/terminal.png",
+                    "ae2/textures/guis/states.png",
+                    "ae2/textures/guis/drive.png",
+                    "ae2/textures/guis/condenser.png",
+                    "ae2/textures/guis/spatialio.png",
+                    "ae2/textures/guis/priority.png",
+                    "ae2/textures/gui/sprites/big_scroller.png",
+                    "ae2/textures/gui/sprites/big_scroller_disabled.png",
+                    // These stock models refer to the legacy plural directory.
+                    "apotheosis/textures/items/mysterious_scrap_metal.png",
+                    "apotheosis/textures/items/timeworn_fabric.png",
+                    "apotheosis/textures/items/luminous_crystal_shard.png",
+                    "apotheosis/textures/items/arcane_sands.png",
+                    "apotheosis/textures/items/godforged_pearl.png",
+                    "apotheosis/textures/items/sigils/rebirth.png",
+                ]
+                .into_iter()
+                .map(|name| assets.join(name))
+                .filter(|path| content_view::is_file(path)),
+            );
+        }
         if full && let Ok(namespaces) = content_view::read_dir(&assets) {
             files.extend(mod_fluid_texture_files(&namespaces));
             for ns in namespaces {
@@ -950,7 +976,10 @@ impl HudAtlas {
                         .iter()
                         .any(|&dir| path.starts_with(dir))
             });
-            let frames = name.starts_with("block/") || name.starts_with("item/") || mod_fluid;
+            let frames = name.starts_with("block/")
+                || name.starts_with("item/")
+                || name.starts_with("apotheosis:items/")
+                || mod_fluid;
             let (mut w, mut h, pixels, mcmeta, has_animation) = if frames {
                 crop_animated_frame(path, w, h, pixels)
             } else {

@@ -1,0 +1,1016 @@
+//! Fixed-slot AE2 19.2.18 machine screens and the shared priority submenu.
+
+use super::ae2::Click;
+use horizon_client::hud::{HudAtlas, HudBatch};
+use horizon_client::text::{Text, format_translation};
+use horizon_client::widgets::{Kind as WidgetKind, Node};
+use horizon_protocol::{
+    Error, Result,
+    buf::{Reader, Writer},
+};
+use serde_json::{Value, json};
+use winit::keyboard::KeyCode;
+
+const GUI_SYNC: &str = "ae2:";
+const SWITCH_GUI: &str = "ae2:switch_guis";
+const PRIORITY_ID: &str = "ae2:priority";
+const TAB: [f32; 4] = [152.0, -5.0, 20.0, 20.0];
+const MODE: [f32; 4] = [129.0, 53.0, 16.0, 16.0];
+const UNIT: [f32; 4] = [-18.0, 6.0, 16.0, 16.0];
+const PRIORITY_FIELD: [f32; 4] = [60.0, 55.0, 61.0, 12.0];
+const STEPS: [i32; 4] = [1, 10, 100, 1000];
+const STACK_STEPS: [i32; 4] = [1, 16, 32, 64];
+const INK: u32 = 0xff404040;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Kind {
+    Drive,
+    Condenser,
+    SpatialIo,
+    Priority,
+}
+
+impl Kind {
+    pub(super) fn from_id(id: &str) -> Option<Self> {
+        Some(match id {
+            "ae2:drive" => Self::Drive,
+            "ae2:condenser" => Self::Condenser,
+            "ae2:spatialioport" => Self::SpatialIo,
+            PRIORITY_ID => Self::Priority,
+            _ => return None,
+        })
+    }
+
+    pub(super) fn own_slots(self) -> usize {
+        match self {
+            Self::Drive => 10,
+            Self::Condenser => 3,
+            Self::SpatialIo => 2,
+            Self::Priority => 0,
+        }
+    }
+
+    pub(super) fn has_inventory(self) -> bool {
+        self != Self::Priority
+    }
+
+    fn assets(self) -> (&'static str, &'static str, &'static str, f32) {
+        match self {
+            Self::Drive => ("ae2:guis/drive", "gui.ae2.Drive", "ME Drive", 201.0),
+            Self::Condenser => (
+                "ae2:guis/condenser",
+                "gui.ae2.Condenser",
+                "Matter Condenser",
+                199.0,
+            ),
+            Self::SpatialIo => (
+                "ae2:guis/spatialio",
+                "gui.ae2.SpatialIOPort",
+                "Spatial I/O Port",
+                199.0,
+            ),
+            Self::Priority => ("ae2:guis/priority", "gui.ae2.Priority", "Priority", 125.0),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+enum Output {
+    #[default]
+    Trash,
+    MatterBalls,
+    Singularity,
+}
+
+impl Output {
+    fn from_wire(ordinal: i16) -> Result<Self> {
+        match ordinal {
+            0 => Ok(Self::Trash),
+            1 => Ok(Self::MatterBalls),
+            2 => Ok(Self::Singularity),
+            _ => Err(Error::new("invalid AE2 condenser mode")),
+        }
+    }
+
+    fn name(self) -> &'static str {
+        match self {
+            Self::Trash => "TRASH",
+            Self::MatterBalls => "MATTER_BALLS",
+            Self::Singularity => "SINGULARITY",
+        }
+    }
+
+    fn label(self) -> (&'static str, &'static str) {
+        match self {
+            Self::Trash => ("gui.tooltips.ae2.Trash", "Destroy Items"),
+            Self::MatterBalls => ("item.ae2.matter_ball", "Matter Balls"),
+            Self::Singularity => ("item.ae2.singularity", "Singularity"),
+        }
+    }
+
+    fn icon(self) -> ([f32; 2], &'static str) {
+        match self {
+            Self::Trash => ([0.0, 112.0], "X"),
+            Self::MatterBalls => ([16.0, 112.0], "M"),
+            Self::Singularity => ([32.0, 112.0], "S"),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+struct Condenser {
+    required: i64,
+    stored: i64,
+    output: Output,
+}
+
+#[derive(Clone, Copy, Default)]
+struct Spatial {
+    stored: i64,
+    maximum: i64,
+    required: i64,
+    efficiency: i64,
+    size: [i32; 3],
+    forge_units: bool,
+}
+
+struct Priority {
+    value: i32,
+    text: String,
+    cursor: usize,
+    replace: bool,
+    focused: bool,
+}
+
+impl Priority {
+    fn from_open_data(extra: &[u8]) -> Result<Self> {
+        let mut reader = Reader::new(extra);
+        match reader.string(256)?.as_str() {
+            "appeng.menu.locator.BlockEntityLocator" => {
+                reader.i64()?;
+            }
+            "appeng.menu.locator.PartLocator" => {
+                reader.i64()?;
+                if reader.bool()? && reader.u8()? > 5 {
+                    return Err(Error::new("invalid AE2 priority host side"));
+                }
+            }
+            _ => return Err(Error::new("unknown AE2 priority host locator")),
+        }
+        reader.bool()?; // Returned from a submenu.
+        let value = reader.varint()?;
+        no_trailing(&reader)?;
+        let text = value.to_string();
+        Ok(Self {
+            value,
+            cursor: text.len(),
+            text,
+            replace: false,
+            focused: true,
+        })
+    }
+
+    fn update(&mut self, window: i32) -> Click {
+        let Ok(value) = self.text.parse::<i32>() else {
+            return Click::Consumed;
+        };
+        if value == self.value {
+            return Click::Consumed;
+        }
+        self.value = value;
+        let mut packet = Writer::new();
+        packet.varint(window);
+        packet.string("setPriority");
+        packet.bool(true);
+        packet.string(&value.to_string());
+        Click::Send("ae2:gui_action", packet.data)
+    }
+
+    fn input(&mut self, input: &str, window: i32) -> Click {
+        if input.is_empty()
+            || !input
+                .bytes()
+                .all(|byte| byte.is_ascii_digit() || byte == b'-')
+        {
+            return Click::Consumed;
+        }
+        let mut text = if self.replace {
+            String::new()
+        } else {
+            self.text.clone()
+        };
+        let cursor = if self.replace { 0 } else { self.cursor };
+        if text.len() + input.len() > 11 {
+            return Click::Consumed;
+        }
+        text.insert_str(cursor, input);
+        if !editable_priority(&text) {
+            return Click::Consumed;
+        }
+        self.text = text;
+        self.cursor = cursor + input.len();
+        self.replace = false;
+        self.update(window)
+    }
+
+    fn key(&mut self, key: KeyCode, control: bool, window: i32) -> Click {
+        match key {
+            KeyCode::Enter | KeyCode::NumpadEnter => {
+                return if self.text.parse::<i32>().is_ok() {
+                    switch(None)
+                } else {
+                    Click::Consumed
+                };
+            }
+            KeyCode::Escape => {
+                self.focused = false;
+                return Click::Ignored;
+            }
+            KeyCode::KeyA if control => self.replace = true,
+            KeyCode::Home | KeyCode::ArrowLeft | KeyCode::End | KeyCode::ArrowRight => {
+                self.cursor = match key {
+                    KeyCode::Home => 0,
+                    KeyCode::ArrowLeft => self.cursor.saturating_sub(1),
+                    KeyCode::End => self.text.len(),
+                    _ => (self.cursor + 1).min(self.text.len()),
+                };
+                self.replace = false;
+            }
+            KeyCode::Backspace | KeyCode::Delete => {
+                if self.replace {
+                    self.cursor = 0;
+                    self.text.clear();
+                    self.replace = false;
+                } else if key == KeyCode::Backspace && self.cursor != 0 {
+                    self.cursor -= 1;
+                    self.text.remove(self.cursor);
+                } else if key == KeyCode::Delete && self.cursor < self.text.len() {
+                    self.text.remove(self.cursor);
+                }
+                return self.update(window);
+            }
+            _ => {}
+        }
+        Click::Consumed
+    }
+
+    fn step(&mut self, delta: i32, window: i32) -> Click {
+        let value = self
+            .text
+            .parse::<i32>()
+            .unwrap_or(self.value)
+            .saturating_add(delta);
+        self.text = value.to_string();
+        self.cursor = self.text.len();
+        self.replace = false;
+        self.update(window)
+    }
+}
+
+fn editable_priority(text: &str) -> bool {
+    text.is_empty() || text == "-" || text.parse::<i32>().is_ok()
+}
+
+enum Contents {
+    Drive,
+    Condenser(Condenser),
+    Spatial(Spatial),
+    Priority(Priority),
+}
+
+pub(in crate::game) struct State {
+    kind: Kind,
+    contents: Contents,
+}
+
+impl State {
+    pub(super) fn open(kind: Kind, extra: &[u8]) -> Option<Self> {
+        let contents = match kind {
+            Kind::Drive => Contents::Drive,
+            Kind::Condenser => Contents::Condenser(Condenser::default()),
+            Kind::SpatialIo => Contents::Spatial(Spatial::default()),
+            Kind::Priority => Contents::Priority(Priority::from_open_data(extra).ok()?),
+        };
+        Some(Self { kind, contents })
+    }
+
+    pub(super) fn kind(&self) -> Kind {
+        self.kind
+    }
+
+    pub(super) fn size(&self) -> (f32, f32) {
+        (176.0, self.kind.assets().3)
+    }
+
+    pub(super) fn slot_position(&self, slot: usize) -> Option<(f32, f32)> {
+        if !self.kind.has_inventory() {
+            return None;
+        }
+        let height = self.size().1;
+        match slot {
+            0..=8 => Some((8.0 + slot as f32 * 18.0, height - 26.0)),
+            9..=35 => {
+                let index = slot - 9;
+                Some((
+                    8.0 + (index % 9) as f32 * 18.0,
+                    height - 84.0 + (index / 9) as f32 * 18.0,
+                ))
+            }
+            300.. => {
+                let index = slot - 300;
+                match self.kind {
+                    Kind::Drive if index < self.kind.own_slots() => Some((
+                        71.0 + (index % 2) as f32 * 18.0,
+                        14.0 + (index / 2) as f32 * 18.0,
+                    )),
+                    Kind::Condenser => [(51.0, 52.0), (105.0, 52.0), (101.0, 26.0)]
+                        .get(index)
+                        .copied(),
+                    Kind::SpatialIo => [(52.0, 48.0), (113.0, 48.0)].get(index).copied(),
+                    _ => None,
+                }
+            }
+            _ => None,
+        }
+    }
+
+    pub(super) fn apply_payload(
+        &mut self,
+        window: i32,
+        channel: &str,
+        bytes: &[u8],
+    ) -> Result<bool> {
+        if channel != GUI_SYNC || matches!(self.kind, Kind::Drive | Kind::Priority) {
+            return Ok(false);
+        }
+        let mut reader = Reader::new(bytes);
+        if reader.varint()? != window {
+            return Ok(false);
+        }
+        let length = reader.count(bytes.len())?;
+        let mut fields = Reader::new(reader.bytes(length)?);
+        no_trailing(&reader)?;
+
+        match &mut self.contents {
+            Contents::Condenser(data) => {
+                let mut next = *data;
+                while let Some(field) = sync_field(&mut fields)? {
+                    match field {
+                        0 => next.required = fields.i64()?,
+                        1 => next.stored = fields.i64()?,
+                        2 => next.output = Output::from_wire(fields.i16()?)?,
+                        _ => {
+                            return Err(Error::new(format!("unknown AE2 condenser field {field}")));
+                        }
+                    }
+                }
+                *data = next;
+            }
+            Contents::Spatial(data) => {
+                let mut next = *data;
+                while let Some(field) = sync_field(&mut fields)? {
+                    match field {
+                        0 => next.stored = fields.i64()?,
+                        1 => next.maximum = fields.i64()?,
+                        2 => next.required = fields.i64()?,
+                        3 => next.efficiency = fields.i64()?,
+                        31..=33 => next.size[(field - 31) as usize] = fields.i32()?,
+                        _ => {
+                            return Err(Error::new(format!(
+                                "unknown AE2 spatial port field {field}"
+                            )));
+                        }
+                    }
+                }
+                *data = next;
+            }
+            _ => return Ok(false),
+        }
+        Ok(true)
+    }
+
+    pub(super) fn status(&self) -> Value {
+        match &self.contents {
+            Contents::Drive => json!({ "cell_slots": self.kind.own_slots() }),
+            Contents::Condenser(data) => json!({
+                "required_energy": data.required,
+                "stored_power": data.stored,
+                "output": data.output.name()
+            }),
+            Contents::Spatial(data) => json!({
+                "stored_power_x100": data.stored,
+                "max_power_x100": data.maximum,
+                "required_power_x100": data.required,
+                "efficiency_x100": data.efficiency,
+                "region": data.size
+            }),
+            Contents::Priority(data) => json!({ "priority": data.value }),
+        }
+    }
+
+    pub(super) fn focused(&self) -> bool {
+        matches!(&self.contents, Contents::Priority(priority) if priority.focused)
+    }
+
+    pub(super) fn input(&mut self, text: &str, window: i32) -> Click {
+        match &mut self.contents {
+            Contents::Priority(priority) if priority.focused => priority.input(text, window),
+            _ => Click::Ignored,
+        }
+    }
+
+    pub(super) fn key(&mut self, key: KeyCode, control: bool, window: i32) -> Click {
+        match &mut self.contents {
+            Contents::Priority(priority) if priority.focused => priority.key(key, control, window),
+            _ => Click::Ignored,
+        }
+    }
+
+    pub(super) fn click(
+        &mut self,
+        point: (f32, f32),
+        button: u8,
+        alternate: bool,
+        window: i32,
+    ) -> Click {
+        match &mut self.contents {
+            Contents::Drive if button == 0 && contains(TAB, point) => switch(Some(PRIORITY_ID)),
+            Contents::Condenser(_) if button <= 1 && contains(MODE, point) => {
+                let mut packet = Writer::new();
+                packet.string("condenser_output");
+                packet.bool(button == 1);
+                Click::Send("ae2:config_button", packet.data)
+            }
+            Contents::Spatial(data) if button <= 1 && contains(UNIT, point) => {
+                data.forge_units = !data.forge_units;
+                Click::Consumed
+            }
+            Contents::Priority(priority) if button == 0 => {
+                if contains(TAB, point) {
+                    return switch(None);
+                }
+                if contains(PRIORITY_FIELD, point) {
+                    priority.focused = true;
+                    priority.replace = true;
+                    return Click::Consumed;
+                }
+                if let Some((_, delta)) =
+                    step_buttons(alternate).find(|(rect, _)| contains(*rect, point))
+                {
+                    return priority.step(delta, window);
+                }
+                Click::Ignored
+            }
+            _ => Click::Ignored,
+        }
+    }
+
+    pub(super) fn nodes(&self, (ox, oy): (f32, f32), alternate: bool) -> Vec<Node> {
+        let node = |id: &str, label: String, kind, [x, y, w, h]: [f32; 4]| Node {
+            id: id.into(),
+            kind,
+            label: Some(label),
+            rect: [ox + x, oy + y, w, h],
+            enabled: true,
+        };
+        match self.kind {
+            Kind::Drive => vec![node(
+                "ae2-open-priority",
+                "Priority".into(),
+                WidgetKind::Button,
+                TAB,
+            )],
+            Kind::Condenser => vec![node(
+                "ae2-condenser-mode",
+                "Output mode".into(),
+                WidgetKind::Button,
+                MODE,
+            )],
+            Kind::SpatialIo => vec![node(
+                "ae2-spatial-units",
+                "Energy units".into(),
+                WidgetKind::Button,
+                UNIT,
+            )],
+            Kind::Priority => {
+                let mut nodes = vec![
+                    node("ae2-priority-back", "Back".into(), WidgetKind::Button, TAB),
+                    node(
+                        "ae2-priority-value",
+                        "Priority".into(),
+                        WidgetKind::Field,
+                        PRIORITY_FIELD,
+                    ),
+                ];
+                nodes.extend(step_buttons(alternate).map(|(rect, delta)| {
+                    node(
+                        &format!("ae2-priority-step-{delta}"),
+                        format!("{delta:+}"),
+                        WidgetKind::Button,
+                        rect,
+                    )
+                }));
+                nodes
+            }
+        }
+    }
+
+    pub(super) fn draw(
+        &self,
+        batch: &mut HudBatch,
+        atlas: &HudAtlas,
+        origin: (f32, f32),
+        title: &str,
+        inventory: &str,
+        alternate: bool,
+        translate: impl Fn(&str, &str) -> String,
+    ) {
+        let (ox, oy) = origin;
+        let (sprite, title_key, fallback, height) = self.kind.assets();
+        let size = self.size();
+        if !draw_texture(batch, atlas, sprite, origin, [0.0, 0.0, size.0, size.1]) {
+            batch.fill(atlas, ox, oy, size.0, size.1, 0xff515151);
+            batch.fill(
+                atlas,
+                ox + 1.0,
+                oy + 1.0,
+                size.0 - 2.0,
+                size.1 - 2.0,
+                0xffc6c6c6,
+            );
+            if self.kind.has_inventory() {
+                for slot in (0..36).chain(300..300 + self.kind.own_slots()) {
+                    if let Some((x, y)) = self.slot_position(slot) {
+                        batch.fill(atlas, ox + x - 1.0, oy + y - 1.0, 18.0, 18.0, 0xffeeeeee);
+                        batch.fill(atlas, ox + x - 1.0, oy + y - 1.0, 17.0, 17.0, 0xff555555);
+                        batch.fill(atlas, ox + x, oy + y, 16.0, 16.0, 0xff8b8b8b);
+                    }
+                }
+            }
+        }
+        let name =
+            if self.kind == Kind::Priority || title.is_empty() || title.starts_with("block.ae2.") {
+                translate(title_key, fallback)
+            } else {
+                title.to_string()
+            };
+        line(batch, atlas, origin, 8.0, 6.0, &name);
+        if self.kind.has_inventory() {
+            line(batch, atlas, origin, 8.0, height - 95.0, inventory);
+        }
+
+        match &self.contents {
+            Contents::Drive => button_icon(batch, atlas, origin, TAB, ([144.0, 64.0], "P")),
+            Contents::Condenser(data) => {
+                let fraction = if data.required > 0 {
+                    (data.stored as f64 / data.required as f64).clamp(0.0, 1.0) as f32
+                } else {
+                    0.0
+                };
+                let fill = (18.0 * fraction).floor();
+                batch.fill(atlas, ox + 120.0, oy + 25.0, 6.0, 18.0, 0xff585858);
+                if fill > 0.0
+                    && !draw_texture(
+                        batch,
+                        atlas,
+                        sprite,
+                        (ox + 120.0, oy + 43.0 - fill),
+                        [176.0, 18.0 - fill, 6.0, fill],
+                    )
+                {
+                    batch.fill(atlas, ox + 120.0, oy + 43.0 - fill, 6.0, fill, 0xff6dadf3);
+                }
+                let (key, fallback) = data.output.label();
+                line(batch, atlas, origin, 13.0, 81.0, &translate(key, fallback));
+                button_icon(batch, atlas, origin, MODE, data.output.icon());
+            }
+            Contents::Spatial(data) => {
+                let power = |amount| format_power(amount, data.forge_units);
+                for (key, fallback, value, y) in [
+                    (
+                        "gui.ae2.StoredPower",
+                        "Stored Power: %s",
+                        power(data.stored),
+                        21.0,
+                    ),
+                    (
+                        "gui.ae2.MaxPower",
+                        "Max Power: %s",
+                        power(data.maximum),
+                        31.0,
+                    ),
+                    (
+                        "gui.ae2.RequiredPower",
+                        "Required Power: %s",
+                        power(data.required),
+                        73.0,
+                    ),
+                    (
+                        "gui.ae2.Efficiency",
+                        "Efficiency: %s%%",
+                        format!("{:.2}", data.efficiency as f64 / 100.0),
+                        83.0,
+                    ),
+                ] {
+                    let value =
+                        format_translation(&translate(key, fallback), &[Text::literal(value)])
+                            .plain();
+                    line(batch, atlas, origin, 13.0, y, &value);
+                }
+                let size = if data.size.iter().all(|&size| size > 0) {
+                    let dimensions = data.size.map(|size| Text::literal(size.to_string()));
+                    format_translation(
+                        &translate("gui.ae2.SCSSize", "SCS Size: %sx%sx%s"),
+                        &dimensions,
+                    )
+                    .plain()
+                } else {
+                    translate("gui.ae2.SCSInvalid", "SCS Size: Invalid")
+                };
+                line(batch, atlas, origin, 13.0, 93.0, &size);
+                button_icon(
+                    batch,
+                    atlas,
+                    origin,
+                    UNIT,
+                    if data.forge_units {
+                        ([64.0, 160.0], "FE")
+                    } else {
+                        ([0.0, 160.0], "AE")
+                    },
+                );
+            }
+            Contents::Priority(priority) => {
+                button_icon(batch, atlas, origin, TAB, ([96.0, 16.0], "<"));
+                for (rect, delta) in step_buttons(alternate) {
+                    button_label(batch, atlas, origin, rect, &format!("{delta:+}"));
+                }
+                let [x, y, w, h] = PRIORITY_FIELD;
+                batch.fill(
+                    atlas,
+                    ox + x,
+                    oy + y,
+                    w,
+                    h,
+                    if priority.focused {
+                        0xffeeeeee
+                    } else {
+                        0xff777777
+                    },
+                );
+                batch.fill(
+                    atlas,
+                    ox + x + 1.0,
+                    oy + y + 1.0,
+                    w - 2.0,
+                    h - 2.0,
+                    0xff242424,
+                );
+                let text = &priority.text;
+                let visible = batch.vertices.len();
+                if priority.replace {
+                    let width = HudBatch::text_width(atlas, text);
+                    batch.fill(
+                        atlas,
+                        ox + x + 3.0,
+                        oy + y + 2.0,
+                        width,
+                        h - 4.0,
+                        0xff385989,
+                    );
+                }
+                batch.text(atlas, text, ox + x + 3.0, oy + y + 2.0, 0xffeeeeee, false);
+                if priority.focused && !priority.replace {
+                    let cursor = HudBatch::text_width(atlas, &text[..priority.cursor]);
+                    batch.fill(
+                        atlas,
+                        ox + x + 3.0 + cursor,
+                        oy + y + 2.0,
+                        1.0,
+                        h - 4.0,
+                        0xffeeeeee,
+                    );
+                }
+                batch.clip_since(
+                    visible,
+                    ox + x + 1.0,
+                    oy + y + 1.0,
+                    ox + x + w - 1.0,
+                    oy + y + h - 1.0,
+                );
+                for (key, fallback, y) in [
+                    (
+                        "gui.ae2.PriorityInsertionHint",
+                        "Insertion: Higher priority first",
+                        98.0,
+                    ),
+                    (
+                        "gui.ae2.PriorityExtractionHint",
+                        "Extraction: Lower priority first",
+                        110.0,
+                    ),
+                ] {
+                    line(batch, atlas, origin, 8.0, y, &translate(key, fallback));
+                }
+            }
+        }
+    }
+}
+
+fn sync_field(reader: &mut Reader<'_>) -> Result<Option<i16>> {
+    let field = reader.i16()?;
+    if field == -1 {
+        // AE2 writes a VarInt(-1) after its fixed-width field indices.
+        if reader.bytes(3)? != [0xff, 0xff, 0x0f] {
+            return Err(Error::new("invalid AE2 GUI field terminator"));
+        }
+        no_trailing(reader)?;
+        Ok(None)
+    } else {
+        Ok(Some(field))
+    }
+}
+
+fn no_trailing(reader: &Reader<'_>) -> Result<()> {
+    if reader.remaining() == 0 {
+        Ok(())
+    } else {
+        Err(Error::new("trailing bytes in AE2 machine payload"))
+    }
+}
+
+fn format_power(raw: i64, forge_units: bool) -> String {
+    let mut amount = raw as f64 / if forge_units { 50.0 } else { 100.0 };
+    let mut prefix = "";
+    for next in ["k", "M", "G", "T", "P", "E"] {
+        if amount.abs() <= 1000.0 {
+            break;
+        }
+        amount /= 1000.0;
+        prefix = next;
+    }
+    let number = format!("{amount:.2}");
+    format!(
+        "{} {prefix}{}",
+        number.trim_end_matches('0').trim_end_matches('.'),
+        if forge_units { "FE" } else { "AE" }
+    )
+}
+
+fn switch(target: Option<&str>) -> Click {
+    let mut packet = Writer::new();
+    packet.bool(target.is_some());
+    if let Some(target) = target {
+        packet.string(target);
+    }
+    Click::Send(SWITCH_GUI, packet.data)
+}
+
+fn step_buttons(alternate: bool) -> impl Iterator<Item = ([f32; 4], i32)> {
+    let steps = if alternate { STACK_STEPS } else { STEPS };
+    [30.0, 72.0]
+        .into_iter()
+        .zip([1, -1])
+        .flat_map(move |(y, sign)| {
+            [20.0, 48.0, 82.0, 120.0]
+                .into_iter()
+                .zip([22.0, 28.0, 32.0, 38.0])
+                .zip(steps)
+                .map(move |((x, w), step)| ([x, y, w, 20.0], sign * step))
+        })
+}
+
+fn contains([x, y, w, h]: [f32; 4], (px, py): (f32, f32)) -> bool {
+    x <= px && px < x + w && y <= py && py < y + h
+}
+
+fn line(batch: &mut HudBatch, atlas: &HudAtlas, (ox, oy): (f32, f32), x: f32, y: f32, text: &str) {
+    let first = batch.vertices.len();
+    batch.text(atlas, text, ox + x, oy + y, INK, false);
+    batch.clip_since(first, ox + x, oy + y, ox + 169.0, oy + y + 10.0);
+}
+
+fn button_label(
+    batch: &mut HudBatch,
+    atlas: &HudAtlas,
+    (ox, oy): (f32, f32),
+    [x, y, w, h]: [f32; 4],
+    label: &str,
+) {
+    button_frame(batch, atlas, (ox, oy), [x, y, w, h]);
+    let (x, y) = (ox + x, oy + y);
+    let width = HudBatch::text_width(atlas, label);
+    batch.text(
+        atlas,
+        label,
+        x + (w - width) / 2.0,
+        y + (h - 8.0) / 2.0,
+        INK,
+        false,
+    );
+}
+
+fn button_icon(
+    batch: &mut HudBatch,
+    atlas: &HudAtlas,
+    (ox, oy): (f32, f32),
+    rect @ [x, y, w, h]: [f32; 4],
+    ([sx, sy], fallback): ([f32; 2], &str),
+) {
+    if !atlas.sprites.contains_key("ae2:guis/states") {
+        button_label(batch, atlas, (ox, oy), rect, fallback);
+        return;
+    }
+    button_frame(batch, atlas, (ox, oy), rect);
+    draw_texture(
+        batch,
+        atlas,
+        "ae2:guis/states",
+        (ox + x + (w - 16.0) / 2.0, oy + y + (h - 16.0) / 2.0),
+        [sx, sy, 16.0, 16.0],
+    );
+}
+
+fn button_frame(
+    batch: &mut HudBatch,
+    atlas: &HudAtlas,
+    (ox, oy): (f32, f32),
+    [x, y, w, h]: [f32; 4],
+) {
+    let (x, y) = (ox + x, oy + y);
+    batch.fill(atlas, x, y, w, h, 0xff555555);
+    batch.fill(atlas, x + 1.0, y + 1.0, w - 2.0, h - 2.0, 0xffdddddd);
+}
+
+fn draw_texture(
+    batch: &mut HudBatch,
+    atlas: &HudAtlas,
+    sprite: &str,
+    (x, y): (f32, f32),
+    [sx, sy, w, h]: [f32; 4],
+) -> bool {
+    let Some(mut rect) = atlas.sprites.get(sprite).copied() else {
+        return false;
+    };
+    let du = (rect.u1 - rect.u0) / rect.w as f32;
+    let dv = (rect.v1 - rect.v0) / rect.h as f32;
+    rect.u0 += sx * du;
+    rect.v0 += sy * dv;
+    rect.u1 = rect.u0 + w * du;
+    rect.v1 = rect.v0 + h * dv;
+    batch.rect_uv(x, y, w, h, rect, u32::MAX);
+    true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn framed(window: i32, fields: Writer) -> Vec<u8> {
+        let mut packet = Writer::new();
+        packet.varint(window);
+        packet.varint(fields.data.len() as i32);
+        packet.bytes(&fields.data);
+        packet.data
+    }
+
+    fn priority_extra(value: i32, side: Option<u8>) -> Vec<u8> {
+        let mut packet = Writer::new();
+        if let Some(side) = side {
+            packet.string("appeng.menu.locator.PartLocator");
+            packet.i64(0);
+            packet.bool(true);
+            packet.u8(side);
+        } else {
+            packet.string("appeng.menu.locator.BlockEntityLocator");
+            packet.i64(0);
+        }
+        packet.bool(false);
+        packet.varint(value);
+        packet.data
+    }
+
+    #[test]
+    fn machine_panels_place_slots_in_java_wire_order() {
+        let drive = State::open(Kind::Drive, &[]).unwrap();
+        let condenser = State::open(Kind::Condenser, &[]).unwrap();
+        let spatial = State::open(Kind::SpatialIo, &[]).unwrap();
+        assert_eq!(drive.slot_position(309), Some((89.0, 86.0)));
+        assert_eq!(drive.slot_position(0), Some((8.0, 175.0)));
+        assert_eq!(drive.slot_position(35), Some((152.0, 153.0)));
+        assert_eq!(condenser.slot_position(301), Some((105.0, 52.0)));
+        assert_eq!(condenser.slot_position(302), Some((101.0, 26.0)));
+        assert_eq!(spatial.slot_position(301), Some((113.0, 48.0)));
+        assert_eq!(spatial.slot_position(302), None);
+    }
+
+    #[test]
+    fn condenser_applies_full_width_gui_fields_and_rejects_partial_updates() {
+        let mut state = State::open(Kind::Condenser, &[]).unwrap();
+        let mut update = Writer::new();
+        update.i16(0);
+        update.i64(250_000);
+        update.i16(1);
+        update.i64(125_000);
+        update.i16(2);
+        update.i16(2);
+        update.varint(-1);
+        let data = framed(18, update);
+        assert!(!state.apply_payload(17, GUI_SYNC, &data).unwrap());
+        assert!(state.apply_payload(18, GUI_SYNC, &data).unwrap());
+        let before = state.status();
+        assert_eq!(
+            before,
+            json!({"required_energy": 250_000, "stored_power": 125_000, "output": "SINGULARITY"})
+        );
+        let mut malformed = Writer::new();
+        malformed.i16(1);
+        malformed.i64(1);
+        malformed.i16(2);
+        malformed.i16(7);
+        malformed.varint(-1);
+        assert!(
+            state
+                .apply_payload(18, GUI_SYNC, &framed(18, malformed))
+                .is_err()
+        );
+        assert_eq!(state.status(), before);
+
+        let Click::Send("ae2:config_button", bytes) = state.click((130.0, 54.0), 1, false, 18)
+        else {
+            panic!("right-click must request the previous server mode");
+        };
+        let mut reader = Reader::new(&bytes);
+        assert_eq!(reader.string(64).unwrap(), "condenser_output");
+        assert!(reader.bool().unwrap());
+        assert_eq!(reader.remaining(), 0);
+    }
+
+    #[test]
+    fn spatial_port_applies_centipower_and_dimension_deltas() {
+        let mut state = State::open(Kind::SpatialIo, &[]).unwrap();
+        let mut update = Writer::new();
+        update.i16(3);
+        update.i64(6400);
+        update.i16(0);
+        update.i64(50_000_000_000);
+        update.i16(33);
+        update.i32(32);
+        update.i16(31);
+        update.i32(16);
+        update.i16(32);
+        update.i32(8);
+        update.varint(-1);
+        assert!(
+            state
+                .apply_payload(21, GUI_SYNC, &framed(21, update))
+                .unwrap()
+        );
+        assert_eq!(
+            state.status()["stored_power_x100"],
+            json!(50_000_000_000_i64)
+        );
+        assert_eq!(state.status()["efficiency_x100"], json!(6400));
+        assert_eq!(state.status()["region"], json!([16, 8, 32]));
+        assert_eq!(format_power(12000, true), "240 FE");
+    }
+
+    #[test]
+    fn drive_switches_screen_and_priority_edits_signed_values_over_ae2_actions() {
+        let mut drive = State::open(Kind::Drive, &[]).unwrap();
+        let Click::Send(SWITCH_GUI, bytes) = drive.click((160.0, 5.0), 0, false, 22) else {
+            panic!("drive needs its priority tab");
+        };
+        let mut reader = Reader::new(&bytes);
+        assert!(reader.bool().unwrap());
+        assert_eq!(reader.string(32).unwrap(), PRIORITY_ID);
+        assert_eq!(reader.remaining(), 0);
+
+        assert!(State::open(Kind::Priority, &priority_extra(-9, Some(7))).is_none());
+        assert!(State::open(Kind::Priority, &priority_extra(-9, None)).is_some());
+        let mut priority = State::open(Kind::Priority, &priority_extra(-9, Some(3))).unwrap();
+        assert_eq!(priority.status()["priority"], json!(-9));
+        assert!(priority.focused());
+        assert!(matches!(
+            priority.key(KeyCode::KeyA, true, 23),
+            Click::Consumed
+        ));
+        let Click::Send("ae2:gui_action", bytes) = priority.input("-2147483648", 23) else {
+            panic!("signed priority needs a GUI action");
+        };
+        let mut reader = Reader::new(&bytes);
+        assert_eq!(reader.varint().unwrap(), 23);
+        assert_eq!(reader.string(32).unwrap(), "setPriority");
+        assert!(reader.bool().unwrap());
+        assert_eq!(reader.string(32).unwrap(), "-2147483648");
+        assert_eq!(reader.remaining(), 0);
+        assert!(matches!(
+            priority.click((21.0, 74.0), 0, false, 23),
+            Click::Consumed
+        ));
+        assert_eq!(priority.status()["priority"], json!(i32::MIN));
+        assert!(
+            matches!(priority.key(KeyCode::Enter, false, 23), Click::Send(SWITCH_GUI, p) if p == [0])
+        );
+    }
+}

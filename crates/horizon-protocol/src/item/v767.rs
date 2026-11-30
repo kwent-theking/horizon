@@ -335,6 +335,14 @@ pub(crate) fn exact_components(r: &mut Reader, w: &mut Writer) -> Result<()> {
 /// component).
 fn typed(r: &mut Reader, w: &mut Writer, depth: u32) -> Result<i32> {
     let kind = r.varint()?;
+    if name_767(kind).is_none()
+        && let Some(name) = crate::translation::server_name(COMPONENT_REGISTRY, kind)
+        && let Some((id, data)) = ported_mod_component(&name, r)?
+    {
+        w.varint(id);
+        w.nbt(&data);
+        return Ok(1);
+    }
     let mut value = Writer::new();
     let Some(name) = value_767(kind, r, &mut value, depth)? else {
         return Ok(0);
@@ -344,6 +352,136 @@ fn typed(r: &mut Reader, w: &mut Writer, depth: u32) -> Result<i32> {
     w.varint(id);
     w.bytes(&value.data);
     Ok(1)
+}
+
+fn ported_mod_component(
+    name: &str,
+    r: &mut Reader<'_>,
+) -> Result<Option<(i32, horizon_world::nbt::Tag)>> {
+    use super::component::{
+        APOTHEOSIS_AFFIX_NAME, APOTHEOSIS_AFFIXES, APOTHEOSIS_RARITY, IRON_AFFINITY_DATA,
+        IRON_SPELL_CONTAINER,
+    };
+    use horizon_world::nbt::Tag;
+    Ok(Some(match name {
+        "apotheosis:affixes" => {
+            let count = r.count(256)?;
+            let rolls = (0..count)
+                .map(|_| {
+                    let id = r.string(32767)?;
+                    Ok((id.as_str().into(), Tag::Float(r.f32()?.to_bits())))
+                })
+                .collect::<Result<_>>()?;
+            (APOTHEOSIS_AFFIXES, Tag::Compound(rolls))
+        }
+        "apotheosis:rarity" => {
+            let rarity = r.string(32767)?;
+            (APOTHEOSIS_RARITY, Tag::String(rarity.as_str().into()))
+        }
+        "apotheosis:affix_name" => (APOTHEOSIS_AFFIX_NAME, r.nbt()?),
+        "irons_spellbooks:affinity_data" => (IRON_AFFINITY_DATA, r.nbt()?),
+        "irons_spellbooks:spell_container" => (IRON_SPELL_CONTAINER, iron_spell_container(r)?),
+        _ => return Ok(None),
+    }))
+}
+
+fn iron_spell_container(r: &mut Reader<'_>) -> Result<horizon_world::nbt::Tag> {
+    use horizon_world::nbt::Tag;
+
+    let max_spells = r.i32()?;
+    let spell_wheel = Tag::Byte(i8::from(r.bool()?));
+    let must_equip = Tag::Byte(i8::from(r.bool()?));
+    let improved = Tag::Byte(i8::from(r.bool()?));
+    let count = r.i32()?;
+    if count < 0 || count > max_spells || count as usize > r.remaining() / 10 {
+        return Err(Error::new("invalid spell count in Iron's spell container"));
+    }
+    let spells = (0..count)
+        .map(|_| {
+            let id = r.string(32767)?;
+            let level = r.i32()?;
+            let locked = r.bool()?;
+            let index = r.i32()?;
+            if !(0..max_spells).contains(&index) {
+                return Err(Error::new("spell slot outside Iron's spell container"));
+            }
+            Ok(Tag::Compound(
+                [
+                    ("id".into(), Tag::String(id.as_str().into())),
+                    ("level".into(), Tag::Int(level)),
+                    ("locked".into(), Tag::Byte(i8::from(locked))),
+                    ("index".into(), Tag::Int(index)),
+                ]
+                .into_iter()
+                .collect(),
+            ))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    Ok(Tag::Compound(
+        [
+            ("maxSpells".into(), Tag::Int(max_spells)),
+            ("spellWheel".into(), spell_wheel),
+            ("mustEquip".into(), must_equip),
+            ("improved".into(), improved),
+            ("data".into(), Tag::List(spells)),
+        ]
+        .into_iter()
+        .collect(),
+    ))
+}
+
+/// AE2's portable cell components have no equivalent in a native item patch.
+/// The open ME menu supplies storage and upgrade contents independently.
+fn skip_ae2_cell_component(
+    name: &str,
+    r: &mut Reader<'_>,
+    depth: u32,
+    key_name: impl Fn(i32) -> Option<String>,
+) -> Result<bool> {
+    match name {
+        "ae2:stored_energy" | "ae2:energy_capacity" => {
+            r.f64()?;
+        }
+        "ae2:storage_cell_fuzzy_mode" => {
+            r.varint()?;
+        }
+        "ae2:upgrades" => {
+            for _ in 0..r.count(256)? {
+                skip_slot(r, depth)?;
+            }
+        }
+        "ae2:storage_cell_inv" | "ae2:storage_cell_config_inv" => {
+            for _ in 0..r.count(r.remaining())? {
+                if !r.bool()? {
+                    continue;
+                }
+                let key_type = r.varint()?;
+                let name = key_name(key_type);
+                match name.as_deref().or(match key_type {
+                    0 => Some("ae2:i"),
+                    1 => Some("ae2:f"),
+                    _ => None,
+                }) {
+                    Some("ae2:i") => skip_slot(r, depth)?,
+                    Some("ae2:f") => {
+                        if r.varint()? <= 0 {
+                            return Err(Error::new("empty AE2 fluid storage key"));
+                        }
+                        r.varint()?; // Fluid id.
+                        skip_patch(r, depth)?;
+                    }
+                    _ => {
+                        return Err(Error::new(format!(
+                            "unknown AE2 storage key type {key_type}"
+                        )));
+                    }
+                }
+                r.varlong()?;
+            }
+        }
+        _ => return Ok(false),
+    }
+    Ok(true)
 }
 
 /// Reads one 1.21.1 value of component type `kind` and writes it in 26.3's
@@ -360,6 +498,15 @@ fn value_767(
         // oracle exported one, and left out.
         if let Some(read) = codec_tree::skip_server(COMPONENT_REGISTRY, kind, r, depth) {
             read?;
+            crate::translation::left_out_767(COMPONENT_REGISTRY, kind);
+            return Ok(None);
+        }
+        if let Some(name) = crate::translation::server_name(COMPONENT_REGISTRY, kind)
+            && matches!(name.get(..4), Some("ae2:"))
+            && skip_ae2_cell_component(&name, r, depth, |id| {
+                crate::translation::server_name("ae2:keytypes", id)
+            })?
+        {
             crate::translation::left_out_767(COMPONENT_REGISTRY, kind);
             return Ok(None);
         }
@@ -735,6 +882,38 @@ mod tests {
         buf::Codec,
         item::{Component, Slot, Stack, component},
     };
+
+    #[test]
+    fn iron_spell_container_preserves_the_spell_and_slot() {
+        use horizon_world::nbt::Tag;
+
+        let mut packet = Writer::new();
+        packet.i32(3);
+        packet.bool(true);
+        packet.bool(false);
+        packet.bool(false);
+        packet.i32(1);
+        packet.string("irons_spellbooks:magic_missile");
+        packet.i32(1);
+        packet.bool(true);
+        packet.i32(2);
+        let mut reader = Reader::new(&packet.data);
+        let decoded = iron_spell_container(&mut reader).unwrap();
+        assert_eq!(reader.remaining(), 0);
+        assert_eq!(decoded.get("maxSpells"), Some(&Tag::Int(3)));
+        let Some(Tag::List(spells)) = decoded.get("data") else {
+            panic!("spell records missing");
+        };
+        assert_eq!(spells[0].get("index"), Some(&Tag::Int(2)));
+        assert_eq!(spells[0].get("locked"), Some(&Tag::Byte(1)));
+        assert_eq!(
+            spells[0].get("id"),
+            Some(&Tag::String("irons_spellbooks:magic_missile".into()))
+        );
+
+        *packet.data.last_mut().unwrap() = 3;
+        assert!(iron_spell_container(&mut Reader::new(&packet.data)).is_err());
+    }
 
     /// A network NBT string tag (TAG_String, no root name).
     fn nbt_string(s: &str) -> Vec<u8> {
@@ -1166,6 +1345,49 @@ mod tests {
         assert_eq!(w.data, [44, 3, 0, 0]);
         assert!(template(&mut Reader::new(&[0]), &mut Writer::new()).is_err());
         assert_eq!(convert(&[0]), [0]);
+    }
+
+    #[test]
+    fn ae2_portable_cell_components_leave_the_next_slot_aligned() {
+        let mut cell = Writer::new();
+        cell.varint(3);
+        cell.bool(true);
+        cell.varint(9); // Item key type remapped by the server.
+        cell.varint(1); // Stack count.
+        cell.varint(2); // Item id.
+        cell.varint(0); // Added components.
+        cell.varint(0); // Removed components.
+        cell.varlong(64);
+        cell.bool(true);
+        cell.varint(1); // Fluid key type.
+        cell.varint(1); // Fluid-stack amount.
+        cell.varint(2); // Fluid id.
+        cell.varint(0);
+        cell.varint(0);
+        cell.varlong(2000);
+        cell.bool(false);
+        cell.f64(20_000.0);
+        cell.u8(42);
+        let mut reader = Reader::new(&cell.data);
+        assert!(
+            skip_ae2_cell_component("ae2:storage_cell_inv", &mut reader, 1, |id| {
+                (id == 9).then(|| "ae2:i".into())
+            })
+            .unwrap()
+        );
+        assert!(skip_ae2_cell_component("ae2:stored_energy", &mut reader, 1, |_| None).unwrap());
+        assert_eq!(reader.u8().unwrap(), 42);
+        assert_eq!(reader.remaining(), 0);
+        let truncated = &cell.data[..5];
+        assert!(
+            skip_ae2_cell_component(
+                "ae2:storage_cell_inv",
+                &mut Reader::new(truncated),
+                1,
+                |_| { Some("ae2:i".into()) }
+            )
+            .is_err()
+        );
     }
 
     #[test]

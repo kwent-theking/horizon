@@ -21,6 +21,8 @@ mod deployer;
 mod extra_addons;
 mod flap_display;
 pub(super) mod fluids;
+pub(super) mod gyro_bearing;
+pub(super) mod plot_aeronautics;
 mod indicators;
 mod instruments;
 mod levers;
@@ -1360,10 +1362,11 @@ impl Game<'_> {
                 }
             }
 
-            let Some(spec) = spec_for_block(fact_name) else {
+            let spec = spec_for_block(fact_name);
+            if spec.is_none() && aero_part.is_none() {
                 continue;
-            };
-            let speed = if spec.block_name == specs::ENCASED_FAN.block_name {
+            }
+            let speed = if spec.is_some_and(|spec| spec.block_name == specs::ENCASED_FAN.block_name) {
                 fan_speed(speed)
             } else {
                 speed
@@ -1379,6 +1382,16 @@ impl Game<'_> {
                 .registry
                 .state(state)
                 .map(|s| &s.properties);
+            if matches!(aero_part, Some(aeronautics::Part::GyroBearing)) {
+                let facing = block_state_props.and_then(|props| props.get("facing"))
+                    .map_or("up", String::as_str);
+                let angle = aeronautics::angle_at(
+                    self.world.aeronautics_part_poses.get(&(x, y, z)).copied(), time,
+                );
+                self.emit_create_parts(at, light_val,
+                    gyro_bearing::plate_parts(facing, glam::Quat::IDENTITY, angle), out);
+                continue;
+            }
             if let Some(part) = aero_part {
                 let parts = part.parts(
                     |name| {
@@ -1394,6 +1407,7 @@ impl Game<'_> {
                 self.emit_create_parts(at, light_val, parts, out);
                 continue;
             }
+            let Some(spec) = spec else { continue };
             let axis_prop = block_state_props
                 .and_then(|p| p.get("axis"))
                 .map(|s| s.as_str());
@@ -2171,27 +2185,49 @@ impl Game<'_> {
         parts: impl IntoIterator<Item = machines::MachinePart>,
         out: &mut Vec<Vertex>,
     ) {
-        let world = glam::Mat4::from_translation(at);
+        let _ = self.emit_create_parts_in(glam::Mat4::from_translation(at), light, parts, out);
+    }
+
+    fn emit_create_parts_in(
+        &self,
+        world: glam::Mat4,
+        light: u32,
+        parts: impl IntoIterator<Item = machines::MachinePart>,
+        out: &mut Vec<Vertex>,
+    ) -> Option<&'static str> {
+        let library = self.pack.item_renderer.library();
+        let mut drawn = None;
         for part in parts {
-            let Some(template) = get_or_bake_template(
-                self.pack.item_renderer.library(),
-                &self.gui.atlas.sprites,
-                self.gui.atlas.generation,
-                part.model,
-            ) else {
-                continue;
-            };
-            emit_template_quads(
-                &template,
-                &self.gui.atlas.sprites,
-                world * part.local,
-                light,
-                part.tint,
-                part.sprite_shift,
-                part.full_bright,
-                out,
-            );
+            for model in aeronautics::create_part_models(library, part.model)
+                .into_iter()
+                .flatten()
+            {
+                let Some(template) = get_or_bake_template(
+                    library,
+                    &self.gui.atlas.sprites,
+                    self.gui.atlas.generation,
+                    model,
+                ) else {
+                    continue;
+                };
+                let first = out.len();
+                emit_template_quads(
+                    &template,
+                    &self.gui.atlas.sprites,
+                    world * part.local,
+                    light,
+                    part.tint,
+                    part.sprite_shift,
+                    part.full_bright,
+                    out,
+                );
+                if out.len() > first {
+                    drawn = Some(model);
+                    break;
+                }
+            }
         }
+        drawn
     }
 }
 

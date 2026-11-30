@@ -57,7 +57,7 @@ pub fn is_active() -> bool {
 
 /// The registries whose server names the unknown-id log lines quote, and the
 /// sound events CBC's blast waves name by registry id.
-const NAMED_REGISTRIES: [&str; 7] = [
+const NAMED_REGISTRIES: &[&str] = &[
     "minecraft:item",
     "minecraft:entity_type",
     "minecraft:command_argument_type",
@@ -65,6 +65,7 @@ const NAMED_REGISTRIES: [&str; 7] = [
     "minecraft:particle_type",
     "minecraft:sound_event",
     "neoforge:entity_data_serializers",
+    "ae2:keytypes",
 ];
 
 /// (registry, id) -> the server's name.
@@ -122,7 +123,7 @@ pub(crate) fn warn_once(message: String) {
 }
 
 /// The server's name for `id` in `registry`, when its table is loaded.
-fn server_name(registry: &str, id: i32) -> Option<String> {
+pub(crate) fn server_name(registry: &str, id: i32) -> Option<String> {
     server_names()
         .read()
         .ok()

@@ -55,6 +55,12 @@ pub type Cookies = Arc<Mutex<HashMap<String, Vec<u8>>>>;
 pub const STEERING_WHEEL_CHANNEL: &str = "simulated:steering_wheel_update";
 const TUNNEL_FLAP_CHANNEL: &str = "create:tunnel_flap";
 pub const ADVANCED_ENTITY_SPAWN_CHANNEL: &str = "neoforge:advanced_add_entity";
+pub const ADVANCED_OPEN_SCREEN_CHANNEL: &str = "neoforge:advanced_open_screen";
+pub const ADVANCED_CONTAINER_DATA_CHANNEL: &str = "neoforge:advanced_container_set_data";
+pub const AE2_STORAGE_CHANNEL: &str = "ae2:me_inventory_update";
+pub const AE2_GUI_SYNC_CHANNEL: &str = "ae2:";
+pub const AE2_LINK_STATUS_CHANNEL: &str = "ae2:set_link_status";
+pub const AE2_CONFIG_CHANNEL: &str = "ae2:config_value";
 pub const CONTRAPTION_STALL_CHANNEL: &str = "create:contraption_stall";
 pub const CBC_ANIMATE_CHANNEL: &str = "createbigcannons:neoforge_packet";
 /// `CBCRootNetwork` ids handled here.
@@ -156,6 +162,7 @@ pub enum Event {
     /// NeoForge advertised Sable's clientbound play channels.
     SableNegotiated,
     SteeringWheelSupport(bool),
+    HomeostaticTemperature(crate::homeostatic::Temperature),
     Sable(Box<crate::sable::Packet>),
     SableEntity(Box<play::Clientbound>, bool),
     /// A decoded player-animation payload (Iron's Spells, Better Combat).
@@ -1127,6 +1134,17 @@ fn receive_play(
             play::Clientbound::CustomPayload(p) if p.channel == "minecraft:brand" => {
                 receive_brand(&p, send);
             }
+            play::Clientbound::CustomPayload(p)
+                if probed_protocol == Some(767)
+                    && p.channel == crate::homeostatic::TEMPERATURE_CHANNEL =>
+            {
+                if probe.is_none()
+                    && let Some(sample) = crate::homeostatic::Temperature::decode(&p.data)
+                    && send.send(Event::HomeostaticTemperature(sample)).is_err()
+                {
+                    return Ok("Disconnected".into());
+                }
+            }
             play::Clientbound::CustomPayload(p) if crate::sable::is_clientbound(&p.channel) => {
                 match crate::sable::decode(&p.channel, &p.data) {
                     Ok(Some(crate::sable::Packet::UdpActivation(_))) => {
@@ -1203,7 +1221,14 @@ fn receive_play(
             play::Clientbound::CustomPayload(p)
                 if matches!(
                     p.channel.as_str(),
-                    ADVANCED_ENTITY_SPAWN_CHANNEL | CONTRAPTION_STALL_CHANNEL
+                    ADVANCED_ENTITY_SPAWN_CHANNEL
+                        | ADVANCED_OPEN_SCREEN_CHANNEL
+                        | ADVANCED_CONTAINER_DATA_CHANNEL
+                        | AE2_STORAGE_CHANNEL
+                        | AE2_GUI_SYNC_CHANNEL
+                        | AE2_LINK_STATUS_CHANNEL
+                        | AE2_CONFIG_CHANNEL
+                        | CONTRAPTION_STALL_CHANNEL
                 ) || (p.channel == CBC_ANIMATE_CHANNEL
                     && matches!(
                         p.data.first(),
