@@ -27,7 +27,28 @@ pub(super) const BOREHEAD: &str = "offroad:borehead_bearing";
 const SHAFT: &str = "create:block/shaft";
 const SHAFT_HALF: &str = "create:block/shaft_half";
 
-#[derive(Clone, Copy)]
+pub(super) const DRONEWORKS_ROTOR: &str = "droneworks:block/drone_propeller_rotor";
+pub(super) const DRONEWORKS_ROTOR_REVERSED: &str =
+    "droneworks:block/drone_propeller_rotor_reversed";
+const STOCK_ROTOR: &str = "droneworks:block/drone_propeller/propeller";
+const STOCK_ROTOR_REVERSED: &str = "droneworks:block/drone_propeller/propeller_reversed";
+
+pub(super) fn create_part_models(
+    library: &horizon_assets::resolve::ModelLibrary,
+    model: &'static str,
+) -> [Option<&'static str>; 2] {
+    let stock = match model {
+        DRONEWORKS_ROTOR => STOCK_ROTOR,
+        DRONEWORKS_ROTOR_REVERSED => STOCK_ROTOR_REVERSED,
+        _ => return [Some(model), None],
+    };
+    [
+        library.contains(stock).then_some(stock),
+        library.contains(model).then_some(model),
+    ]
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Part {
     Wooden,
     Andesite,
@@ -350,7 +371,7 @@ fn degrees(tag: &Tag, key: &str) -> Option<f32> {
     value.is_finite().then_some(value)
 }
 
-fn angle_at(pose: Option<AeronauticsPartPose>, time: f64) -> f32 {
+pub(super) fn angle_at(pose: Option<AeronauticsPartPose>, time: f64) -> f32 {
     use AeronauticsPartPose::*;
     match pose {
         Some(

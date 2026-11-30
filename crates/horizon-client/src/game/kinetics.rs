@@ -21,6 +21,7 @@ mod deployer;
 mod extra_addons;
 mod flap_display;
 pub(super) mod fluids;
+pub(super) mod plot_aeronautics;
 mod indicators;
 mod instruments;
 mod levers;
@@ -2171,27 +2172,49 @@ impl Game<'_> {
         parts: impl IntoIterator<Item = machines::MachinePart>,
         out: &mut Vec<Vertex>,
     ) {
-        let world = glam::Mat4::from_translation(at);
+        let _ = self.emit_create_parts_in(glam::Mat4::from_translation(at), light, parts, out);
+    }
+
+    fn emit_create_parts_in(
+        &self,
+        world: glam::Mat4,
+        light: u32,
+        parts: impl IntoIterator<Item = machines::MachinePart>,
+        out: &mut Vec<Vertex>,
+    ) -> Option<&'static str> {
+        let library = self.pack.item_renderer.library();
+        let mut drawn = None;
         for part in parts {
-            let Some(template) = get_or_bake_template(
-                self.pack.item_renderer.library(),
-                &self.gui.atlas.sprites,
-                self.gui.atlas.generation,
-                part.model,
-            ) else {
-                continue;
-            };
-            emit_template_quads(
-                &template,
-                &self.gui.atlas.sprites,
-                world * part.local,
-                light,
-                part.tint,
-                part.sprite_shift,
-                part.full_bright,
-                out,
-            );
+            for model in aeronautics::create_part_models(library, part.model)
+                .into_iter()
+                .flatten()
+            {
+                let Some(template) = get_or_bake_template(
+                    library,
+                    &self.gui.atlas.sprites,
+                    self.gui.atlas.generation,
+                    model,
+                ) else {
+                    continue;
+                };
+                let first = out.len();
+                emit_template_quads(
+                    &template,
+                    &self.gui.atlas.sprites,
+                    world * part.local,
+                    light,
+                    part.tint,
+                    part.sprite_shift,
+                    part.full_bright,
+                    out,
+                );
+                if out.len() > first {
+                    drawn = Some(model);
+                    break;
+                }
+            }
         }
+        drawn
     }
 }
 

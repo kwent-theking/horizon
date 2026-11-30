@@ -39,6 +39,18 @@ jobs:
         if: matrix.suite == 'menus'
         run: |
           cargo test --locked --profile fast -p horizon-client --bin horizon-client game::mod_menus:: -- --nocapture
+      - name: Simulate Aeronautics parts and rotated ship collision
+        if: matrix.suite == 'menus'
+        run: |
+          set -o pipefail
+          cargo test --locked --profile fast -p horizon-client --bin horizon-client game::kinetics::aeronautics::
+          cargo test --locked --profile fast -p horizon-client --bin horizon-client game::kinetics::plot_aeronautics:: | tee plot-tests.log
+          grep -F 'mounted_propeller_preserves_phase_across_movement_repeated_tags_and_stop ... ok' plot-tests.log
+          grep -F 'stock_plot_propeller_responds_to_shaft_changes_before_rotation_speed_is_synced ... ok' plot-tests.log
+          grep -F 'mounted_bearing_plate_and_sails_share_the_correct_ship_phase ... ok' plot-tests.log
+          cargo test --locked --profile fast -p horizon-client --lib sublevel::collision:: | tee collision-tests.log
+          grep -F 'a_rotated_ship_wall_blocks_walking_until_the_wall_is_removed ... ok' collision-tests.log
+          cargo test --locked --profile fast -p horizon-client --lib sublevel::tests::
       - name: Verify item translation and Iron's spell data
         if: matrix.suite == 'protocol'
         run: cargo test --locked --profile fast -p horizon-protocol --lib

@@ -144,7 +144,7 @@ pub struct World {
     pub kinetic_contraptions: std::collections::HashMap<(i32, i32, i32), KineticContraptionState>,
 }
 /// Pose data reported separately from a Create Aeronautics block's kinetic RPM.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub enum AeronauticsPartPose {
     Rotor {
         angle: f32,

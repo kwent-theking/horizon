@@ -8967,6 +8967,7 @@ impl Game<'_> {
         }
         self.mark_entity(out.len(), "");
         self.moving_piston_geometry(camera, alpha, &mut out);
+        self.plot_aeronautics_geometry(camera, alpha, &mut out);
         self.create_contraption_geometry(camera, alpha, &mut out);
         self.kinetic_geometry(camera, alpha, &mut out);
         self.create_fluid_geometry(camera, alpha, &mut out);

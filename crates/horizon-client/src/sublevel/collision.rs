@@ -570,6 +570,33 @@ mod tests {
     }
 
     #[test]
+    fn a_rotated_ship_wall_blocks_walking_until_the_wall_is_removed() {
+        let mut plots = deck();
+        let level = plots.levels.get_mut(&1).unwrap();
+        level.current_pose.rotation =
+            glam::Quat::from_rotation_y(std::f32::consts::FRAC_PI_2).to_array();
+        level.previous_pose = level.current_pose;
+        let feet = DVec3::new(-0.55, 0.15, -1.5);
+        let walking = DVec3::new(0.7, 0.0, 0.0);
+        let blocked = sweep(&plots, feet, walking, &DeckRider::default());
+        assert!(
+            (blocked.movement.x - 0.25).abs() < 0.001,
+            "{:?}",
+            blocked.movement
+        );
+        assert!(blocked.movement.z.abs() < 0.001);
+        assert_eq!(blocked.support, None);
+
+        let cleared = plots
+            .resolve_decks(player(feet), walking, &DeckRider::default(), 0.0, |_, _| {
+                Ok(Vec::new())
+            })
+            .unwrap();
+        close(cleared.movement, walking);
+        assert_eq!(cleared.support, None);
+    }
+
+    #[test]
     fn empty_and_distant_plots_leave_world_movement_untouched() {
         let movement = DVec3::new(-0.8, -0.08, 0.1);
         for plots in [SubLevelManager::default(), deck()] {
