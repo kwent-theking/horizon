@@ -1161,6 +1161,7 @@ mod tests {
         }
         fields.i16(2);
         fields.i16(0); // YesNo.YES.
+        fields.varint(-1);
         assert!(
             state
                 .apply_payload(19, GUI_SYNC, &framed(19, fields))
@@ -1194,6 +1195,7 @@ mod tests {
         invalid.i32(6);
         invalid.i16(2);
         invalid.i16(2); // UNDECIDED is not in OVERLAY_MODE's allowed values.
+        invalid.varint(-1);
         assert!(
             state
                 .apply_payload(19, GUI_SYNC, &framed(19, invalid))
@@ -1214,6 +1216,7 @@ mod tests {
         fields.f64(3.125);
         fields.i16(3);
         fields.i32(67);
+        fields.varint(-1);
         let packet = framed(39, fields);
         assert!(!state.apply_payload(38, GUI_SYNC, &packet).unwrap());
         assert_eq!(state.status()["burn_percent"], 0);

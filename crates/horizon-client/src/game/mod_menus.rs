@@ -130,11 +130,10 @@ impl Menu {
     pub(super) fn incoming_slot(&self, id: &str, wire_slot: usize) -> Option<usize> {
         match self {
             Self::Storage(state) => Self::map_slot(state.slot_count(), wire_slot, true),
-            Self::Ae2Machine(state) if state.kind() == ae2_machines::Kind::VibrationChamber => {
-                state
-                    .vibration_chamber()
-                    .and_then(|data| data.wire_slot(wire_slot))
-            }
+            Self::Ae2Machine(state) => state.vibration_chamber().map_or_else(
+                || Self::server_slot(id, wire_slot),
+                |data| data.wire_slot(wire_slot),
+            ),
             Self::Supplementaries(state) => {
                 let wire_own = state.wire_slots();
                 if (state.slot_count()..wire_own).contains(&wire_slot) {
