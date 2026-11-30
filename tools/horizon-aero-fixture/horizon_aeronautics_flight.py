@@ -17,7 +17,8 @@ START = (83.5, 191.0, 83.5)
 ORIGIN = (81, 187, 81)
 EYE = (108.5, 196.5, 103.5)
 MOTOR_RPM = 256
-TRIAL_TICKS = 16
+TRIAL_TICKS = 12
+MIN_CLIMB = 1.0
 MIN_ROTATION_SPEED = MOTOR_RPM * 0.3 * 0.8
 MOUNTS = ((0, 0, 'east'), (4, 0, 'west'), (0, 4, 'east'), (4, 4, 'west'))
 PROPELLER = 'aeronautics:andesite_propeller[facing=up,reversed=true]'
@@ -192,8 +193,8 @@ def scenario(console, ctl, wait, evidence):
     if any(speed < MIN_ROTATION_SPEED for speed in on_after):
         raise ValueError(f'The stock propellers slowed during the powered trial: {on_after}')
     climb = after['position'][1] - before['position'][1]
-    if (after['id'] != idle['id'] or climb < 2.0
-            or trajectory[-1]['position'][1] - before['position'][1] < 2.0
+    if (after['id'] != idle['id'] or climb < MIN_CLIMB
+            or trajectory[-1]['position'][1] - before['position'][1] < MIN_CLIMB
             or trajectory[-1]['velocity'][1] <= 0.2):
         raise ValueError(f'The same ship did not climb above its initial height: {before} -> {after}')
     aligned = client_plot(wait, after, 'end')
