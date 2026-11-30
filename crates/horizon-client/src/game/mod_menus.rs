@@ -17,12 +17,14 @@ mod ae2;
 mod apotheosis;
 mod arcane_anvil;
 mod farmers_delight;
+mod supplementaries;
 
 pub(super) enum Menu {
     Storage(ae2::State),
     Cooking(farmers_delight::State, Option<[i32; 3]>),
     Reforging(apotheosis::State),
     ArcaneAnvil,
+    Supplementaries(supplementaries::State),
 }
 
 impl Menu {
@@ -34,6 +36,9 @@ impl Menu {
     ) -> Option<Self> {
         if let Some(variant) = ae2::Variant::from_id(id) {
             return Some(Self::Storage(ae2::State::new(variant, extra, toolbox)));
+        }
+        if let Some(state) = supplementaries::State::open(id, extra) {
+            return Some(Self::Supplementaries(state));
         }
         Some(match id {
             farmers_delight::ID => Self::Cooking(Default::default(), target),
@@ -82,6 +87,7 @@ impl Menu {
             Self::Cooking(..) => farmers_delight::OWN_SLOTS,
             Self::Reforging(_) => apotheosis::OWN_SLOTS,
             Self::ArcaneAnvil => arcane_anvil::OWN_SLOTS,
+            Self::Supplementaries(state) => state.slot_count(),
         }
     }
 
@@ -101,6 +107,7 @@ impl Menu {
     pub(super) fn incoming_slot(&self, id: &str, wire_slot: usize) -> Option<usize> {
         match self {
             Self::Storage(state) => Self::map_slot(state.slot_count(), wire_slot, true),
+            Self::Supplementaries(state) => Self::map_slot(state.slot_count(), wire_slot, false),
             _ => Self::server_slot(id, wire_slot),
         }
     }
@@ -115,7 +122,7 @@ impl Menu {
 
     pub(super) fn set_data(&mut self, index: i32, value: i32) {
         match self {
-            Self::Storage(_) | Self::ArcaneAnvil => {}
+            Self::Storage(_) | Self::ArcaneAnvil | Self::Supplementaries(_) => {}
             Self::Cooking(state, _) => state.set_data(index, value),
             Self::Reforging(state) => state.set_data(index, value),
         }
@@ -127,6 +134,7 @@ impl Menu {
             Self::Cooking(..) => farmers_delight::SIZE,
             Self::Reforging(_) => apotheosis::SIZE,
             Self::ArcaneAnvil => arcane_anvil::SIZE,
+            Self::Supplementaries(_) => supplementaries::SIZE,
         }
     }
 
@@ -136,6 +144,7 @@ impl Menu {
             Self::Cooking(..) => farmers_delight::slot_position(slot),
             Self::Reforging(_) => apotheosis::slot_position(slot),
             Self::ArcaneAnvil => arcane_anvil::slot_position(slot),
+            Self::Supplementaries(state) => state.slot_position(slot),
         }
     }
 }
@@ -276,7 +285,7 @@ impl Game<'_> {
                 status["heated"] = json!(self.cooking_pot_heated(*target));
             }
             Menu::Reforging(state) => status["reforging_costs"] = json!(state.base_costs()),
-            Menu::ArcaneAnvil => {}
+            Menu::ArcaneAnvil | Menu::Supplementaries(_) => {}
         }
         status
     }
@@ -407,6 +416,7 @@ impl Game<'_> {
                 );
             }
             Menu::ArcaneAnvil => arcane_anvil::draw(batch, atlas, origin, &title, &inventory),
+            Menu::Supplementaries(state) => state.draw(batch, atlas, origin, &title, &inventory),
         }
         if matches!(self.mod_menu(), Some(Menu::Cooking(..))) && self.slot_view(307).is_none() {
             farmers_delight::draw_empty_container_slot(batch, &self.gui.atlas, origin);
@@ -619,6 +629,25 @@ mod tests {
         }
         assert_eq!(Menu::server_slot(ae2::ID, 5), Some(0));
         assert_eq!(Menu::server_slot(ae2::ID, 14), Some(9));
+    }
+
+    #[test]
+    fn supplementaries_menus_map_player_slots_after_the_reported_capacity() {
+        for (id, capacity) in [
+            ("supplementaries:lunch_basket", 6),
+            ("supplementaries:sack", 9),
+        ] {
+            let mut extra = Writer::new();
+            extra.bool(true);
+            extra.i64(pack_block_pos([0, 64, 0]));
+            extra.i32(capacity as i32);
+            let menu = Menu::open(id, None, &extra.data, None).unwrap();
+            assert_eq!(menu.slot_count(), capacity);
+            assert_eq!(menu.incoming_slot(id, capacity - 1), Some(299 + capacity));
+            assert_eq!(menu.incoming_slot(id, capacity), Some(9));
+            assert_eq!(menu.incoming_slot(id, capacity + 27), Some(0));
+            assert_eq!(menu.outgoing_slot(id, 35), Some(capacity + 26));
+        }
     }
 
     #[test]

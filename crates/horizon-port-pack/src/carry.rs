@@ -136,6 +136,22 @@ pub fn block_template(name: &str, blockstate: &Value) -> Option<&'static str> {
     })
 }
 
+fn carried_block_template(id: &str, name: &str, blockstate: &Value) -> Option<&'static str> {
+    if matches!(
+        (id, name),
+        ("droneworks", "flap_bearing" | "tilting_propeller_bearing")
+            | ("aeronautics", "propeller_bearing" | "gyroscopic_propeller_bearing")
+    ) && values(blockstate, "facing")
+        .iter()
+        .any(|facing| matches!(facing.as_str(), "up" | "down"))
+    {
+        // Aeronautics bearing mounts need a solid declaration with all six face values.
+        // The Droneworks bearings keep their exact server-driven states.
+        return (id == "aeronautics").then_some("minecraft:observer");
+    }
+    block_template(name, blockstate)
+}
+
 /// The values a blockstate file tests a property for.
 fn values(blockstate: &Value, property: &str) -> BTreeSet<String> {
     let mut out = BTreeSet::new();
@@ -1088,7 +1104,7 @@ pub fn carry(
         }
     } else {
         for (b, state) in &blockstates {
-            match block_template(b, state) {
+            match carried_block_template(id, b, state) {
                 Some(t) => {
                     write_decl("block", b, &json!({"template": t}))?;
                     report.blocks.insert(b.clone(), t.to_owned());
@@ -1437,6 +1453,36 @@ mod tests {
             "minecraft:iron_chain"
         ]);
         assert!(!renamed_ids(&mut other));
+    }
+
+    #[test]
+    fn vertical_facing_preserves_mod_bearing_mounts() {
+        let vertical = json!({"variants": {"facing=north": {}, "facing=up": {}}});
+        let horizontal = json!({"variants": {"facing=north": {}, "facing=south": {}}});
+        assert_eq!(
+            carried_block_template("droneworks", "flap_bearing", &vertical),
+            None
+        );
+        assert_eq!(
+            carried_block_template("droneworks", "tilting_propeller_bearing", &vertical),
+            None
+        );
+        assert_eq!(
+            carried_block_template("aeronautics", "gyroscopic_propeller_bearing", &vertical),
+            Some("minecraft:observer")
+        );
+        assert_eq!(
+            carried_block_template("aeronautics", "propeller_bearing", &vertical),
+            Some("minecraft:observer")
+        );
+        assert_eq!(
+            carried_block_template("another_mod", "flap_bearing", &vertical),
+            Some("minecraft:carved_pumpkin")
+        );
+        assert_eq!(
+            carried_block_template("droneworks", "drone_controls", &horizontal),
+            Some("minecraft:carved_pumpkin")
+        );
     }
 
     #[test]

@@ -48,9 +48,11 @@ jobs:
           grep -F 'mounted_propeller_preserves_phase_across_movement_repeated_tags_and_stop ... ok' plot-tests.log
           grep -F 'stock_plot_propeller_responds_to_shaft_changes_before_rotation_speed_is_synced ... ok' plot-tests.log
           grep -F 'mounted_bearing_plate_and_sails_share_the_correct_ship_phase ... ok' plot-tests.log
+          grep -F 'smart_propeller_hinge_levels_with_the_ship_and_stops_at_45_degrees ... ok' plot-tests.log
           cargo test --locked --profile fast -p horizon-client --lib sublevel::collision:: | tee collision-tests.log
           grep -F 'a_rotated_ship_wall_blocks_walking_until_the_wall_is_removed ... ok' collision-tests.log
           cargo test --locked --profile fast -p horizon-client --lib sublevel::tests::
+          cargo test --locked --profile fast -p horizon-port-pack --lib vertical_facing_preserves_mod_bearing_mounts
       - name: Verify item translation and Iron's spell data
         if: matrix.suite == 'protocol'
         run: cargo test --locked --profile fast -p horizon-protocol --lib

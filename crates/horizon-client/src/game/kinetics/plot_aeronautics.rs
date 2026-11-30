@@ -1,7 +1,7 @@
 //! Stock Aeronautics parts rendered in a moving Sable plot.
 
 use super::{Game, aeronautics::Part, speed_from_nbt};
-use glam::DVec3;
+use glam::{DQuat, DVec3, Mat4, Quat, Vec3};
 use horizon_client::{mesher::Vertex, world::AeronauticsPartPose};
 use horizon_world::nbt::Tag;
 use std::{cell::RefCell, collections::HashMap};
@@ -142,6 +142,26 @@ impl Game<'_> {
                     time,
                     pos,
                 );
+                let hinge = (part == Part::Smart).then(|| {
+                    smart_hinge(
+                        ship.orientation(),
+                        state.properties.get("axis").is_some_and(|axis| axis == "x"),
+                        state
+                            .properties
+                            .get("ceiling")
+                            .is_some_and(|ceiling| ceiling == "true"),
+                    )
+                });
+                let parts = parts.into_iter().map(|mut piece| {
+                    if let Some(hinge) = hinge
+                        && piece
+                            .model
+                            .starts_with("aeronautics:block/smart_propeller/")
+                    {
+                        piece.local = hinge * piece.local;
+                    }
+                    piece
+                });
                 let _ = self.emit_create_parts_in(world, light, parts, out);
             }
         }
@@ -149,11 +169,22 @@ impl Game<'_> {
     }
 }
 
+fn smart_hinge(ship: DQuat, x_axis: bool, ceiling: bool) -> Mat4 {
+    let plot_forward = if x_axis { DVec3::X } else { DVec3::NEG_Z };
+    let lean = (ship * plot_forward).y.atan2((ship * DVec3::Y).y);
+    let sign = if x_axis == ceiling { -1.0 } else { 1.0 };
+    let angle = (sign * lean).clamp(-std::f64::consts::FRAC_PI_4, std::f64::consts::FRAC_PI_4);
+    let hinge_axis = if x_axis { Vec3::NEG_Z } else { Vec3::X };
+    let pivot = Vec3::splat(0.5);
+    Mat4::from_translation(pivot)
+        * Mat4::from_quat(Quat::from_axis_angle(hinge_axis, angle as f32))
+        * Mat4::from_translation(-pivot)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::game::kinetics::aeronautics::angle_at;
-    use glam::{Quat, Vec3};
     use horizon_client::sublevel::SubLevelPose;
 
     #[test]
@@ -243,5 +274,29 @@ mod tests {
         let pose = parts.bearing_pose(7, pos);
         assert!((angle_at(pose, 125.0) - 40.0).abs() < 0.001);
         assert!(parts.bearing_pose(8, pos).is_none());
+    }
+
+    #[test]
+    fn smart_propeller_hinge_levels_with_the_ship_and_stops_at_45_degrees() {
+        let pivot = Vec3::splat(0.5);
+        for (x_axis, rotation_axis) in [(true, DVec3::Z), (false, DVec3::X)] {
+            let ship = DQuat::from_axis_angle(rotation_axis, 0.3);
+            let hinge = smart_hinge(ship, x_axis, false);
+            assert!(hinge.transform_point3(pivot).distance(pivot) < 0.001);
+            assert!(
+                (ship * hinge.transform_vector3(Vec3::Y).as_dvec3()).distance(DVec3::Y) < 0.001
+            );
+            assert!(
+                (ship
+                    * smart_hinge(ship, x_axis, true)
+                        .transform_vector3(Vec3::NEG_Y)
+                        .as_dvec3())
+                .distance(DVec3::NEG_Y)
+                    > 0.1
+            );
+            let beyond = DQuat::from_axis_angle(rotation_axis, 1.1);
+            let limited = smart_hinge(beyond, x_axis, false).transform_vector3(Vec3::Y);
+            assert!((limited.y - std::f32::consts::FRAC_1_SQRT_2).abs() < 0.001);
+        }
     }
 }
