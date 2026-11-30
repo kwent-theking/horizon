@@ -1084,7 +1084,7 @@ mod tests {
         fields.i64(298);
         fields.i16(2);
         fields.i64(4_000_000_000);
-        fields.i16(-1);
+        fields.varint(-1);
         let packet = framed(18, fields);
         assert!(!state.apply_payload(19, GUI_SYNC, &packet).unwrap());
         assert!(state.apply_payload(18, GUI_SYNC, &packet).unwrap());
@@ -1096,7 +1096,7 @@ mod tests {
         let mut delta = Writer::new();
         delta.i16(1);
         delta.i64(409);
-        delta.i16(-1);
+        delta.varint(-1);
         assert!(
             state
                 .apply_payload(18, GUI_SYNC, &framed(18, delta))
