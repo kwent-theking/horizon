@@ -6946,6 +6946,7 @@ impl Game<'_> {
                 }
             }
         }
+        self.mod_menu_filter_slots(&mut v);
         v
     }
     /// InventoryMenu / CraftingMenu slot layouts.
@@ -7343,6 +7344,9 @@ impl Game<'_> {
             && self.creative_tab_open()
         {
             self.creative_display_click(slot, button, input);
+            return true;
+        }
+        if slot.is_some_and(|slot| self.mod_menu_move_region(slot)) {
             return true;
         }
         self.menu_ops(&[(slot, button, input)])

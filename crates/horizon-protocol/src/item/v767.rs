@@ -457,6 +457,27 @@ fn skip_ae2_component(
                 skip_slot(r, depth)?;
             }
         }
+        "ae2:encoded_crafting_pattern" => {
+            for _ in 0..r.count(r.remaining())? {
+                skip_slot(r, depth)?;
+            }
+            template_at(r, &mut Writer::new(), depth)?; // Result.
+            skip::ident(r)?; // Recipe id.
+            r.bool()?; // Substitute items.
+            r.bool()?; // Substitute fluids.
+        }
+        "ae2:encoded_stonecutting_pattern" | "ae2:encoded_smithing_table_pattern" => {
+            let stacks = if name == "ae2:encoded_stonecutting_pattern" {
+                2 // Input and output.
+            } else {
+                4 // Template, base, addition and result.
+            };
+            for _ in 0..stacks {
+                template_at(r, &mut Writer::new(), depth)?;
+            }
+            r.bool()?; // Substitute items.
+            skip::ident(r)?; // Recipe id.
+        }
         "ae2:storage_cell_inv" | "ae2:storage_cell_config_inv" => {
             for _ in 0..r.count(r.remaining())? {
                 if !r.bool()? {
@@ -1389,6 +1410,57 @@ mod tests {
             skip_ae2_component("ae2:entangled_singularity_id", &mut truncated, 1, |_| None)
                 .is_err()
         );
+    }
+
+    #[test]
+    fn ae2_assembler_pattern_components_leave_the_next_slot_aligned() {
+        let input = stack_767(1, 4, &[(5, nbt_string("Ingredient"))], &[]);
+        let base = stack_767(1, 6, &[], &[]);
+        let addition = stack_767(1, 7, &[], &[]);
+        let output = stack_767(2, 9, &[], &[4]);
+
+        let mut crafting = Writer::new();
+        crafting.varint(9);
+        crafting.bytes(&input);
+        crafting.bytes(&[0; 8]); // Empty optional grid slots.
+        crafting.bytes(&output);
+        crafting.string("test:crafted");
+        crafting.bool(false);
+        crafting.bool(true);
+
+        let mut stonecutting = Writer::new();
+        stonecutting.bytes(&input);
+        stonecutting.bytes(&output);
+        stonecutting.bool(true);
+        stonecutting.string("test:cut");
+
+        let mut smithing = Writer::new();
+        smithing.bytes(&input);
+        smithing.bytes(&base);
+        smithing.bytes(&addition);
+        smithing.bytes(&output);
+        smithing.bool(false);
+        smithing.string("test:forged");
+
+        for (name, mut payload) in [
+            ("ae2:encoded_crafting_pattern", crafting),
+            ("ae2:encoded_stonecutting_pattern", stonecutting),
+            ("ae2:encoded_smithing_table_pattern", smithing),
+        ] {
+            let length = payload.data.len();
+            payload.bytes(&output);
+            let mut reader = Reader::new(&payload.data);
+            assert!(skip_ae2_component(name, &mut reader, 1, |_| None).unwrap());
+            assert_eq!(reader.bytes(output.len()).unwrap(), output.as_slice());
+            assert_eq!(reader.remaining(), 0);
+
+            for end in 0..length {
+                let mut truncated = Reader::new(&payload.data[..end]);
+                assert!(skip_ae2_component(name, &mut truncated, 1, |_| None).is_err());
+            }
+            let mut reader = Reader::new(&payload.data);
+            assert!(skip_ae2_component(name, &mut reader, MAX_DEPTH, |_| None).is_err());
+        }
     }
 
     #[test]

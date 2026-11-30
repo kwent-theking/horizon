@@ -2,6 +2,7 @@
 
 use super::ae2::Click;
 use super::ae2_network_machines::{SpatialAnchor, VibrationChamber};
+use super::ae2_processing::{Kind as ProcessingKind, Processing};
 use horizon_client::hud::{HudAtlas, HudBatch};
 use horizon_client::items::ItemStack;
 use horizon_client::text::{Text, format_translation};
@@ -36,6 +37,7 @@ pub(super) enum Kind {
     QuantumLinkChamber,
     SpatialAnchor,
     VibrationChamber,
+    Processing(ProcessingKind),
     Priority,
 }
 
@@ -51,6 +53,9 @@ impl Kind {
             "ae2:qnb" => Self::QuantumLinkChamber,
             "ae2:spatialanchor" => Self::SpatialAnchor,
             "ae2:vibrationchamber" => Self::VibrationChamber,
+            "ae2:inscriber" => Self::Processing(ProcessingKind::Inscriber),
+            "ae2:molecular_assembler" => Self::Processing(ProcessingKind::MolecularAssembler),
+            "ae2:ioport" => Self::Processing(ProcessingKind::IoPort),
             PRIORITY_ID => Self::Priority,
             _ => return None,
         })
@@ -67,6 +72,7 @@ impl Kind {
             Self::QuantumLinkChamber => 1,
             Self::SpatialAnchor | Self::Priority => 0,
             Self::VibrationChamber => VibrationChamber::OWN_SLOTS,
+            Self::Processing(kind) => kind.own_slots(),
         }
     }
 
@@ -115,6 +121,7 @@ impl Kind {
                 "Vibration Chamber",
                 168.0,
             ),
+            Self::Processing(kind) => kind.assets(),
             Self::Priority => ("ae2:guis/priority", "gui.ae2.Priority", "Priority", 125.0),
         }
     }
@@ -331,6 +338,7 @@ enum Contents {
     Spatial(Spatial),
     SpatialAnchor(SpatialAnchor),
     VibrationChamber(VibrationChamber),
+    Processing(Processing),
     Priority(Priority),
 }
 
@@ -361,6 +369,7 @@ impl State {
             Kind::SpatialIo => Contents::Spatial(Spatial::default()),
             Kind::SpatialAnchor => Contents::SpatialAnchor(SpatialAnchor::default()),
             Kind::VibrationChamber => Contents::VibrationChamber(VibrationChamber::default()),
+            Kind::Processing(kind) => Contents::Processing(Processing::new(kind)),
             Kind::Priority => Contents::Priority(Priority::from_open_data(extra).ok()?),
         };
         Some(Self { kind, contents })
@@ -371,8 +380,10 @@ impl State {
     }
 
     pub(super) fn with_toolbox(mut self, slot: Option<usize>) -> Self {
-        if let Contents::VibrationChamber(data) = &mut self.contents {
-            data.initialize_toolbox(slot);
+        match &mut self.contents {
+            Contents::VibrationChamber(data) => data.initialize_toolbox(slot),
+            Contents::Processing(data) => data.initialize_toolbox(slot),
+            _ => {}
         }
         self
     }
@@ -384,21 +395,42 @@ impl State {
         }
     }
 
+    pub(super) fn processing(&self) -> Option<&Processing> {
+        match &self.contents {
+            Contents::Processing(data) => Some(data),
+            _ => None,
+        }
+    }
+
     pub(super) fn slot_count(&self) -> usize {
-        self.vibration_chamber()
-            .map_or_else(|| self.kind.own_slots(), VibrationChamber::slot_count)
+        match &self.contents {
+            Contents::VibrationChamber(data) => data.slot_count(),
+            Contents::Processing(data) => data.slot_count(),
+            _ => self.kind.own_slots(),
+        }
     }
 
     pub(super) fn sync_contents_count(&mut self, count: usize) -> Option<usize> {
         match &mut self.contents {
             Contents::VibrationChamber(data) => data.sync_contents_count(count),
+            Contents::Processing(data) => data.sync_contents_count(count),
             _ => None,
         }
     }
 
     pub(super) fn set_toolbox_slot(&mut self, slot: Option<usize>) {
-        if let Contents::VibrationChamber(data) = &mut self.contents {
-            data.set_toolbox_slot(slot);
+        match &mut self.contents {
+            Contents::VibrationChamber(data) => data.set_toolbox_slot(slot),
+            Contents::Processing(data) => data.set_toolbox_slot(slot),
+            _ => {}
+        }
+    }
+
+    pub(super) fn slot_locked(&self, internal: usize) -> bool {
+        match &self.contents {
+            Contents::VibrationChamber(data) => data.slot_locked(internal),
+            Contents::Processing(data) => data.slot_locked(internal),
+            _ => false,
         }
     }
 
@@ -445,6 +477,7 @@ impl State {
                         .copied(),
                     Kind::SpatialIo => [(52.0, 48.0), (113.0, 48.0)].get(index).copied(),
                     Kind::VibrationChamber => self.vibration_chamber()?.slot_position(index),
+                    Kind::Processing(_) => self.processing()?.slot_position(index),
                     _ => None,
                 }
             }
@@ -521,6 +554,7 @@ impl State {
             }
             Contents::SpatialAnchor(data) => data.apply_sync(&mut fields)?,
             Contents::VibrationChamber(data) => data.apply_sync(&mut fields)?,
+            Contents::Processing(data) => data.apply_sync(&mut fields)?,
             _ => return Ok(false),
         }
         Ok(true)
@@ -555,6 +589,7 @@ impl State {
             Contents::Priority(data) => json!({ "priority": data.value }),
             Contents::SpatialAnchor(data) => data.status(),
             Contents::VibrationChamber(data) => data.status(),
+            Contents::Processing(data) => data.status(),
         }
     }
 
@@ -677,7 +712,7 @@ impl State {
                 WidgetKind::Button,
                 UNIT,
             )],
-            Kind::SkyChest | Kind::QuantumLinkChamber => Vec::new(),
+            Kind::SkyChest | Kind::QuantumLinkChamber | Kind::Processing(_) => Vec::new(),
             Kind::Priority => {
                 let mut nodes = vec![
                     node("ae2-priority-back", "Back".into(), WidgetKind::Button, TAB),
@@ -721,7 +756,12 @@ impl State {
                 0xffc6c6c6
             };
             recessed_panel(batch, atlas, [ox, oy, size.0, size.1], finish);
-            for slot in (0..36).chain(300..300 + self.kind.own_slots()) {
+            let own_slots = if matches!(self.kind, Kind::Processing(_)) {
+                self.slot_count()
+            } else {
+                self.kind.own_slots()
+            };
+            for slot in (0..36).chain(300..300 + own_slots) {
                 if let Some((x, y)) = self.slot_position(slot)
                     && x < size.0
                 {
@@ -853,6 +893,7 @@ impl State {
             }
             Contents::SpatialAnchor(data) => data.draw(batch, atlas, origin, &translate),
             Contents::VibrationChamber(data) => data.draw_panels(batch, atlas, origin),
+            Contents::Processing(_) => {}
             Contents::Priority(priority) => {
                 button_icon(batch, atlas, origin, TAB, ([96.0, 16.0], "<"));
                 for (rect, delta) in step_buttons(alternate) {
@@ -938,6 +979,8 @@ impl State {
     ) {
         if let Some(chamber) = self.vibration_chamber() {
             chamber.draw_fuel(batch, atlas, origin, slots);
+        } else if let Some(processing) = self.processing() {
+            processing.draw(batch, atlas, origin, slots);
         } else if self.kind == Kind::QuantumLinkChamber
             && slots.first().is_some_and(Option::is_none)
         {
