@@ -166,8 +166,8 @@ pub(super) struct Remote {
     /// Sable sub-levels (moving chunk groups): poses, chunks, routing.
     /// RU: суб-уровни Sable (движущиеся группы чанков).
     pub(super) sublevels: horizon_client::sublevel::SubLevelManager,
-    sable_dimension: Option<String>,
     temperature: Option<horizon_client::homeostatic::Temperature>,
+    pub(super) sable_dimension: Option<String>,
     pub(super) wheel_enabled: bool,
     wheel: steering_wheel::Input,
     wheel_server: Option<([i32; 3], bool)>,
