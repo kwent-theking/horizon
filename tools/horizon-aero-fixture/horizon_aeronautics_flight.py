@@ -1,4 +1,4 @@
-"""Compare a free Sable ship with its stock Aeronautics propellers off and on."""
+"""Compare one Sable ship with its stock propellers off and on under normal gravity."""
 
 from functools import partial
 import math
@@ -16,6 +16,7 @@ from stand128 import PORT, running_server
 START = (83.5, 191.0, 83.5)
 ORIGIN = (81, 187, 81)
 EYE = (93.5, 195.5, 93.5)
+MOTOR_RPM = 128
 MOUNTS = ((0, 0, 'east'), (4, 0, 'west'), (0, 4, 'east'), (4, 4, 'west'))
 PROPELLER = 'aeronautics:andesite_propeller[facing=up,reversed=true]'
 UUID = '[0-9a-fA-F]{8}-(?:[0-9a-fA-F]{4}-){3}[0-9a-fA-F]{12}'
@@ -26,8 +27,27 @@ def sample(console, label):
     match = re.search(UUID, raw)
     if match is None:
         raise ValueError(f'Missing stock Sable ship UUID: {raw}')
-    position = vector(split_numbers(raw, 'Position: +' + ' +'.join(f'({NUMBER})' for _ in range(3)), 'ship position'))
-    return {'id': uuid.UUID(match[0]).hex, 'position': position}
+    xyz = ' +'.join(f'({NUMBER})' for _ in range(3))
+    position = vector(split_numbers(raw, 'Position: +' + xyz, 'ship position'))
+    velocity = vector(split_numbers(raw, 'Linear Velocity: +' + xyz, 'ship velocity'))
+    return {'id': uuid.UUID(match[0]).hex, 'position': position, 'velocity': velocity}
+
+
+def step_physics(console, ticks, label):
+    def game_time(suffix):
+        raw = console.reply('time query gametime', label=f'{label}_{suffix}')
+        now, = split_numbers(raw, r'The time is (\d+)', 'server game time')
+        return int(now)
+
+    start = game_time('START')
+    console.reply(f'tick step {ticks}', label=label)
+    for attempt in range(8):
+        elapsed = game_time(f'POLL_{attempt}') - start
+        if elapsed == ticks:
+            return
+        if elapsed > ticks:
+            break
+    raise ValueError(f'Expected {ticks} frozen-server steps, observed {elapsed}: {label}')
 
 
 def drive_commands(origin, powered):
@@ -69,15 +89,6 @@ def client_plot(wait, sample_data, label):
     return matched
 
 
-def configure_gravity(home):
-    pack = home / 'world' / 'datapacks' / 'horizon-thrust-fixture'
-    data = pack / 'data' / 'horizon_fixture' / 'dimension_physics'
-    data.mkdir(parents=True)
-    write_report(pack / 'pack.mcmeta', {'pack': {'pack_format': 48, 'description': 'Horizon thrust control'}})
-    write_report(data / 'overworld.json', {'dimension': 'minecraft:overworld',
-                 'priority': 1_000_000, 'base_gravity': [0.0, 0.0, 0.0]})
-
-
 def scenario(console, ctl, wait, evidence):
     console.reply('forceload add 64 64 111 111', 'sable paused true', 'time set 6000',
                   'gamerule doDaylightCycle false', 'weather clear', 'gamerule doMobSpawning false',
@@ -85,7 +96,7 @@ def scenario(console, ctl, wait, evidence):
     mounts = []
     for dx, dz, _ in MOUNTS:
         x, z = ORIGIN[0] + dx, ORIGIN[2] + dz
-        mounts.extend((f'setblock {x} 187 {z} create:creative_motor[facing=up]',
+        mounts.extend((f'setblock {x} 187 {z} create:creative_motor[facing=up]{{ScrollValue:{MOTOR_RPM}}}',
                        f'setblock {x} 188 {z} create:clutch[axis=y]',
                        f'setblock {x} 189 {z} {PROPELLER}'))
     setup = console.reply(
@@ -121,48 +132,66 @@ def scenario(console, ctl, wait, evidence):
     off = speed_samples(console, plot_min, 'AERO_OFF_SPEED')
     if any(abs(speed) > 0.025 for speed in off):
         raise ValueError(f'The control craft has spinning propellers: {off}')
-    console.reply('sable paused false', label='AERO_FREE_IDLE')
-    ctl('wait', 15, timeout=30)
-    console.reply('sable paused true', label='AERO_FREE_IDLE_END')
+    console.reply('tick freeze', 'sable paused false', label='AERO_FREE_IDLE')
+    try:
+        step_physics(console, 10, 'AERO_FREE_IDLE_STEP')
+    finally:
+        console.reply('sable paused true', 'tick unfreeze', label='AERO_FREE_IDLE_END')
     idle = sample(console, 'AERO_IDLE_POSE')
-    if idle['id'] != before['id'] or math.dist(idle['position'], before['position']) > 0.20:
-        raise ValueError(f'The unpowered craft moved: {before} -> {idle}')
+    drop = before['position'][1] - idle['position'][1]
+    if idle['id'] != before['id'] or not 0.5 <= drop <= 7.0 or idle['velocity'][1] >= -0.2:
+        raise ValueError(f'The unpowered craft did not fall in free air: {before} -> {idle}')
+    idle_plot = client_plot(wait, idle, 'unpowered')
+    ctl('look-at', *idle['position'])
     ctl('screenshot', evidence / '01-aeronautics-before.png', timeout=45)
 
     console.reply(*drive_commands(plot_min, powered=False), label='AERO_ENABLE_THRUST')
     for attempt in range(12):
         on = speed_samples(console, plot_min, f'AERO_ON_SPEED_{attempt}')
-        if all(speed > 1.0 for speed in on):
+        if all(speed >= MOTOR_RPM * 0.3 * 0.8 for speed in on):
             break
         ctl('wait', 4, timeout=10)
     else:
-        raise ValueError(f'The stock propellers never reached positive RPM: {on}')
-    console.reply('sable paused false', label='AERO_RELEASE_POWERED_CRAFT')
+        raise ValueError(f'The stock propellers did not approach {MOTOR_RPM} RPM: {on}')
+    powered_start = sample(console, 'AERO_POWERED_START')
+    if powered_start['id'] != idle['id'] or math.dist(powered_start['position'], idle['position']) > 0.15:
+        raise ValueError(f'The craft changed pose while the propellers spun up: {idle} -> {powered_start}')
+
+    console.reply('tick freeze', 'sable paused false', label='AERO_RELEASE_POWERED_CRAFT')
+    trajectory = []
     try:
-        for attempt in range(14):
-            ctl('wait', 2, timeout=10)
+        for attempt in range(16):
+            step_physics(console, 4, f'AERO_POWERED_STEP_{attempt}')
             moving = sample(console, f'AERO_MOVING_{attempt}')
-            if moving['position'][1] - idle['position'][1] >= 2.0:
+            if moving['id'] != idle['id']:
+                raise ValueError(f'Unexpected ship while powered: {moving}')
+            trajectory.append(moving)
+            if moving['position'][1] - before['position'][1] >= 2.0:
                 break
     finally:
-        console.reply('sable paused true', label='AERO_FREEZE_FOR_CAPTURE')
+        console.reply('sable paused true', 'tick unfreeze', label='AERO_FREEZE_FOR_CAPTURE')
     after = sample(console, 'AERO_POWER_AFTER')
-    if after['id'] != idle['id'] or after['position'][1] - idle['position'][1] < 2.0:
-        raise ValueError(f'The same ship did not climb under power: {idle} -> {after}')
+    climb = after['position'][1] - before['position'][1]
+    if (after['id'] != idle['id'] or climb < 2.0
+            or trajectory[-1]['position'][1] - before['position'][1] < 2.0
+            or trajectory[-1]['velocity'][1] <= 0.2):
+        raise ValueError(f'The same ship did not climb above its initial height: {before} -> {after}')
     aligned = client_plot(wait, after, 'end')
     ctl('look-at', *after['position'])
     ctl('screenshot', evidence / '02-aeronautics-powered.png', timeout=45)
     write_report(evidence / 'powered-flight-proof.json', {
         'run': os.environ['GITHUB_RUN_ID'], 'commit': os.environ['GITHUB_SHA'],
-        'gravity': [0, 0, 0], 'server_start': before, 'server_idle': idle, 'server_end': after,
-        'client_start': first_plot, 'client_end': aligned, 'unpowered_speed': off,
-        'powered_speed': on, 'lift_blocks': after['position'][1] - idle['position'][1],
+        'gravity': 'stock_overworld', 'configured_motor_rpm': MOTOR_RPM, 'server_start': before,
+        'server_idle': idle, 'server_powered_start': powered_start, 'server_end': after,
+        'client_start': first_plot, 'client_idle': idle_plot, 'client_end': aligned,
+        'unpowered_speed': off, 'powered_speed': on, 'powered_trajectory': trajectory,
+        'drop_blocks': drop, 'climb_above_initial_blocks': climb,
+        'lift_blocks': after['position'][1] - powered_start['position'][1],
     })
 
 
 def play(horizon, home, evidence):
     states = export_states(horizon, home, evidence)
-    configure_gravity(home)
     runtime = home.parent / 'runtime'
     runtime.mkdir(mode=0o700)
     bins = horizon / 'target' / 'fast'
