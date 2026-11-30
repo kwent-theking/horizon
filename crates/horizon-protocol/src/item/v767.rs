@@ -443,6 +443,9 @@ fn skip_ae2_component(
             skip::ident(r)?;
             r.i64()?; // Block position of the access point.
         }
+        "ae2:entangled_singularity_id" => {
+            r.varlong()?;
+        }
         "ae2:stored_energy" | "ae2:energy_capacity" => {
             r.f64()?;
         }
@@ -1365,6 +1368,26 @@ mod tests {
         let mut truncated = Reader::new(&wire.data[..wire.data.len() - 3]);
         assert!(
             skip_ae2_component("ae2:wireless_link_target", &mut truncated, 1, |_| None).is_err()
+        );
+    }
+
+    #[test]
+    fn ae2_entangled_singularity_frequency_leaves_the_next_slot_aligned() {
+        let mut wire = Writer::new();
+        wire.varlong(173176989813213);
+        let component_len = wire.data.len();
+        wire.varint(251);
+
+        let mut reader = Reader::new(&wire.data);
+        assert!(
+            skip_ae2_component("ae2:entangled_singularity_id", &mut reader, 1, |_| None).unwrap()
+        );
+        assert_eq!(reader.varint().unwrap(), 251);
+        assert_eq!(reader.remaining(), 0);
+        let mut truncated = Reader::new(&wire.data[..component_len - 1]);
+        assert!(
+            skip_ae2_component("ae2:entangled_singularity_id", &mut truncated, 1, |_| None)
+                .is_err()
         );
     }
 

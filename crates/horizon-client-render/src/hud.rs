@@ -869,6 +869,8 @@ impl HudAtlas {
                     "ae2/textures/guis/drive.png",
                     "ae2/textures/guis/condenser.png",
                     "ae2/textures/guis/spatialio.png",
+                    "ae2/textures/guis/spatialanchor.png",
+                    "ae2/textures/guis/vibchamber.png",
                     "ae2/textures/guis/priority.png",
                     "ae2/textures/guis/me_chest.png",
                     "ae2/textures/guis/skychest.png",

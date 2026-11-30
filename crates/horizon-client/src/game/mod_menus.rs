@@ -1,8 +1,8 @@
 //! Client screens for menus whose control data or slot order differs from vanilla.
 
 use super::{Game, Screen};
-use horizon_client::hud::HudBatch;
 use horizon_client::widgets::{Kind, Node};
+use horizon_client::{hud::HudBatch, text::Text};
 use horizon_protocol::{
     Result,
     buf::{Reader, unpack_block_pos},
@@ -15,6 +15,7 @@ use winit::keyboard::KeyCode;
 
 mod ae2;
 mod ae2_machines;
+mod ae2_network_machines;
 mod apotheosis;
 mod arcane_anvil;
 mod farmers_delight;
@@ -40,7 +41,8 @@ impl Menu {
             return Some(Self::Storage(ae2::State::new(variant, extra, toolbox)));
         }
         if let Some(kind) = ae2_machines::Kind::from_id(id) {
-            return ae2_machines::State::open(kind, extra).map(Self::Ae2Machine);
+            return ae2_machines::State::open(kind, extra)
+                .map(|state| Self::Ae2Machine(state.with_toolbox(toolbox)));
         }
         if let Some(state) = supplementaries::State::open(id, extra) {
             return Some(Self::Supplementaries(state));
@@ -70,6 +72,9 @@ impl Menu {
 
     pub(super) fn server_slot(id: &str, slot: usize) -> Option<usize> {
         if let Some(kind) = ae2_machines::Kind::from_id(id) {
+            if kind == ae2_machines::Kind::VibrationChamber {
+                return ae2_network_machines::VibrationChamber::default().wire_slot(slot);
+            }
             return kind
                 .has_inventory()
                 .then(|| Self::map_slot(kind.own_slots(), slot, true))
@@ -98,7 +103,7 @@ impl Menu {
     pub(super) fn slot_count(&self) -> usize {
         match self {
             Self::Storage(state) => state.slot_count(),
-            Self::Ae2Machine(state) => state.kind().own_slots(),
+            Self::Ae2Machine(state) => state.slot_count(),
             Self::Cooking(..) => farmers_delight::OWN_SLOTS,
             Self::Reforging(_) => apotheosis::OWN_SLOTS,
             Self::ArcaneAnvil => arcane_anvil::OWN_SLOTS,
@@ -109,19 +114,27 @@ impl Menu {
     pub(super) fn sync_contents_count(&mut self, count: usize) -> Option<usize> {
         match self {
             Self::Storage(state) => state.sync_contents_count(count),
+            Self::Ae2Machine(state) => state.sync_contents_count(count),
             _ => None,
         }
     }
 
     pub(super) fn set_toolbox_slot(&mut self, slot: Option<usize>) {
-        if let Self::Storage(state) = self {
-            state.set_toolbox_slot(slot);
+        match self {
+            Self::Storage(state) => state.set_toolbox_slot(slot),
+            Self::Ae2Machine(state) => state.set_toolbox_slot(slot),
+            _ => {}
         }
     }
 
     pub(super) fn incoming_slot(&self, id: &str, wire_slot: usize) -> Option<usize> {
         match self {
             Self::Storage(state) => Self::map_slot(state.slot_count(), wire_slot, true),
+            Self::Ae2Machine(state) if state.kind() == ae2_machines::Kind::VibrationChamber => {
+                state
+                    .vibration_chamber()
+                    .and_then(|data| data.wire_slot(wire_slot))
+            }
             Self::Supplementaries(state) => {
                 let wire_own = state.wire_slots();
                 if (state.slot_count()..wire_own).contains(&wire_slot) {
@@ -143,7 +156,13 @@ impl Menu {
     }
 
     pub(super) fn slot_locked(&self, internal: usize) -> bool {
-        matches!(self, Self::Storage(state) if state.slot_locked(internal))
+        match self {
+            Self::Storage(state) => state.slot_locked(internal),
+            Self::Ae2Machine(state) => state
+                .vibration_chamber()
+                .is_some_and(|data| data.slot_locked(internal)),
+            _ => false,
+        }
     }
 
     pub(super) fn set_data(&mut self, index: i32, value: i32) {
@@ -422,15 +441,20 @@ impl Game<'_> {
                     }
                 }
             }
-            Menu::Ae2Machine(state) => state.draw(
-                batch,
-                atlas,
-                origin,
-                &title,
-                &inventory,
-                self.has_shift_down() || self.has_control_down(),
-                |key, fallback| self.translate(key, fallback),
-            ),
+            Menu::Ae2Machine(state) => {
+                state.draw(
+                    batch,
+                    atlas,
+                    origin,
+                    &title,
+                    &inventory,
+                    self.has_shift_down() || self.has_control_down(),
+                    |key, fallback| self.translate(key, fallback),
+                );
+                if let Some(entity) = self.container_kind() {
+                    state.draw_machine_contents(batch, atlas, origin, entity.slots());
+                }
+            }
             Menu::Cooking(state, target) => {
                 state.draw(
                     batch,
@@ -477,13 +501,27 @@ impl Game<'_> {
     }
 
     pub(super) fn draw_mod_menu_overlay(&self, batch: &mut HudBatch, origin: (f32, f32)) {
-        if let Some(Menu::Storage(state)) = self.mod_menu() {
-            state.draw_overlay(
+        match self.mod_menu() {
+            Some(Menu::Storage(state)) => state.draw_overlay(
                 batch,
                 &self.gui.atlas,
                 origin,
                 (self.cursor.0 - origin.0, self.cursor.1 - origin.1),
-            );
+            ),
+            Some(Menu::Ae2Machine(state)) if self.carried.is_none() => {
+                if let Some(data) = state.vibration_chamber()
+                    && let Some(lines) = data.generation_tooltip(
+                        (self.cursor.0 - origin.0, self.cursor.1 - origin.1),
+                        self.container_kind()
+                            .map(|kind| kind.slots())
+                            .unwrap_or_default(),
+                    )
+                {
+                    let lines = lines.map(|line| (Text::literal(line), u32::MAX));
+                    self.draw_tooltip_lines(batch, &lines, self.cursor.0, self.cursor.1);
+                }
+            }
+            _ => {}
         }
     }
 
@@ -693,6 +731,62 @@ impl Game<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ae2_vibration_chamber_maps_toolbox_upgrades_player_and_fuel_in_wire_order() {
+        let id = "ae2:vibrationchamber";
+        let mut menu = Menu::open(id, None, &[], None).unwrap();
+        assert_eq!(Menu::own_slots(id), Some(4));
+        assert_eq!(menu.sync_contents_count(40), Some(4));
+        for (wire, local) in [(0, 300), (2, 302), (3, 0), (38, 35), (39, 303)] {
+            assert_eq!(menu.incoming_slot(id, wire), Some(local));
+            assert_eq!(menu.outgoing_slot(id, local), Some(wire));
+        }
+        assert_eq!(menu.slot_position(303), Some((80.0, 37.0)));
+        assert_eq!(menu.incoming_slot(id, 40), None);
+
+        assert_eq!(menu.sync_contents_count(49), Some(13));
+        menu.set_toolbox_slot(Some(40));
+        assert!(menu.slot_locked(504));
+        assert!(!menu.slot_locked(0));
+        for (wire, local) in [
+            (0, 300),
+            (8, 308),
+            (9, 309),
+            (11, 311),
+            (12, 0),
+            (47, 35),
+            (48, 312),
+        ] {
+            assert_eq!(menu.incoming_slot(id, wire), Some(local));
+            assert_eq!(menu.outgoing_slot(id, local), Some(wire));
+        }
+        assert_eq!(menu.slot_position(312), Some((80.0, 37.0)));
+        assert_eq!(menu.incoming_slot(id, 49), None);
+        assert_eq!(menu.sync_contents_count(48), None);
+        assert_eq!(menu.slot_count(), 13);
+        assert_eq!(menu.sync_contents_count(40), Some(4));
+        assert!(!menu.slot_locked(504));
+    }
+
+    #[test]
+    fn ae2_anchor_has_no_slots_and_qnb_has_one_singularity_slot() {
+        let id = "ae2:spatialanchor";
+        let anchor = Menu::open(id, None, &[], None).unwrap();
+        assert_eq!(Menu::own_slots(id), Some(0));
+        assert_eq!(anchor.size(), (195.0, 100.0));
+        assert_eq!(anchor.incoming_slot(id, 0), None);
+        assert_eq!(anchor.outgoing_slot(id, 0), None);
+        assert_eq!(anchor.slot_position(0), None);
+
+        let id = "ae2:qnb";
+        let qnb = Menu::open(id, None, &[], Some(0)).unwrap();
+        assert_eq!(qnb.slot_count(), 1);
+        assert_eq!(qnb.slot_position(300), Some((80.0, 37.0)));
+        assert_eq!(qnb.incoming_slot(id, 0), Some(300));
+        assert_eq!(qnb.outgoing_slot(id, 35), Some(36));
+        assert_eq!(qnb.incoming_slot(id, 37), None);
+    }
     use horizon_protocol::buf::{Writer, pack_block_pos};
     use horizon_world::nbt::Tag;
 

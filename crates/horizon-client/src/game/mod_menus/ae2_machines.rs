@@ -1,7 +1,9 @@
 //! Fixed-slot AE2 19.2.18 machine screens and the shared priority submenu.
 
 use super::ae2::Click;
+use super::ae2_network_machines::{SpatialAnchor, VibrationChamber};
 use horizon_client::hud::{HudAtlas, HudBatch};
+use horizon_client::items::ItemStack;
 use horizon_client::text::{Text, format_translation};
 use horizon_client::widgets::{Kind as WidgetKind, Node};
 use horizon_protocol::{
@@ -16,12 +18,12 @@ const SWITCH_GUI: &str = "ae2:switch_guis";
 const PRIORITY_ID: &str = "ae2:priority";
 const TAB: [f32; 4] = [152.0, -5.0, 20.0, 20.0];
 const MODE: [f32; 4] = [129.0, 53.0, 16.0, 16.0];
-const UNIT: [f32; 4] = [-18.0, 6.0, 16.0, 16.0];
+pub(super) const UNIT: [f32; 4] = [-18.0, 6.0, 16.0, 16.0];
 const WIRELESS_PANEL: [f32; 4] = [174.0, 0.0, 31.0, 92.0];
 const PRIORITY_FIELD: [f32; 4] = [60.0, 55.0, 61.0, 12.0];
 const STEPS: [i32; 4] = [1, 10, 100, 1000];
 const STACK_STEPS: [i32; 4] = [1, 16, 32, 64];
-const INK: u32 = 0xff404040;
+pub(super) const INK: u32 = 0xff404040;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Kind {
@@ -31,6 +33,9 @@ pub(super) enum Kind {
     WirelessAccessPoint,
     Condenser,
     SpatialIo,
+    QuantumLinkChamber,
+    SpatialAnchor,
+    VibrationChamber,
     Priority,
 }
 
@@ -43,6 +48,9 @@ impl Kind {
             "ae2:wireless_access_point" => Self::WirelessAccessPoint,
             "ae2:condenser" => Self::Condenser,
             "ae2:spatialioport" => Self::SpatialIo,
+            "ae2:qnb" => Self::QuantumLinkChamber,
+            "ae2:spatialanchor" => Self::SpatialAnchor,
+            "ae2:vibrationchamber" => Self::VibrationChamber,
             PRIORITY_ID => Self::Priority,
             _ => return None,
         })
@@ -56,12 +64,14 @@ impl Kind {
             Self::WirelessAccessPoint => 3,
             Self::Condenser => 3,
             Self::SpatialIo => 2,
-            Self::Priority => 0,
+            Self::QuantumLinkChamber => 1,
+            Self::SpatialAnchor | Self::Priority => 0,
+            Self::VibrationChamber => VibrationChamber::OWN_SLOTS,
         }
     }
 
     pub(super) fn has_inventory(self) -> bool {
-        self != Self::Priority
+        !matches!(self, Self::Priority | Self::SpatialAnchor)
     }
 
     fn assets(self) -> (&'static str, &'static str, &'static str, f32) {
@@ -86,6 +96,24 @@ impl Kind {
                 "gui.ae2.SpatialIOPort",
                 "Spatial I/O Port",
                 199.0,
+            ),
+            Self::QuantumLinkChamber => (
+                "ae2:guis/me_chest",
+                "gui.ae2.QuantumLinkChamber",
+                "Quantum Link Chamber",
+                168.0,
+            ),
+            Self::SpatialAnchor => (
+                "ae2:guis/spatialanchor",
+                "gui.ae2.SpatialAnchor",
+                "Spatial Anchor",
+                100.0,
+            ),
+            Self::VibrationChamber => (
+                "ae2:guis/vibchamber",
+                "gui.ae2.VibrationChamber",
+                "Vibration Chamber",
+                168.0,
             ),
             Self::Priority => ("ae2:guis/priority", "gui.ae2.Priority", "Priority", 125.0),
         }
@@ -301,6 +329,8 @@ enum Contents {
     WirelessAccessPoint(WirelessAccessPoint),
     Condenser(Condenser),
     Spatial(Spatial),
+    SpatialAnchor(SpatialAnchor),
+    VibrationChamber(VibrationChamber),
     Priority(Priority),
 }
 
@@ -311,17 +341,26 @@ pub(in crate::game) struct State {
 
 impl State {
     pub(super) fn contains_extension(&self, point: (f32, f32)) -> bool {
-        self.kind == Kind::WirelessAccessPoint && contains(WIRELESS_PANEL, point)
+        match &self.contents {
+            Contents::WirelessAccessPoint(_) => contains(WIRELESS_PANEL, point),
+            Contents::SpatialAnchor(data) => data.contains_extension(point),
+            Contents::VibrationChamber(data) => data.contains_extension(point),
+            _ => false,
+        }
     }
 
     pub(super) fn open(kind: Kind, extra: &[u8]) -> Option<Self> {
         let contents = match kind {
-            Kind::Drive | Kind::MeChest | Kind::SkyChest => Contents::Storage,
+            Kind::Drive | Kind::MeChest | Kind::SkyChest | Kind::QuantumLinkChamber => {
+                Contents::Storage
+            }
             Kind::WirelessAccessPoint => {
                 Contents::WirelessAccessPoint(WirelessAccessPoint::default())
             }
             Kind::Condenser => Contents::Condenser(Condenser::default()),
             Kind::SpatialIo => Contents::Spatial(Spatial::default()),
+            Kind::SpatialAnchor => Contents::SpatialAnchor(SpatialAnchor::default()),
+            Kind::VibrationChamber => Contents::VibrationChamber(VibrationChamber::default()),
             Kind::Priority => Contents::Priority(Priority::from_open_data(extra).ok()?),
         };
         Some(Self { kind, contents })
@@ -331,8 +370,45 @@ impl State {
         self.kind
     }
 
+    pub(super) fn with_toolbox(mut self, slot: Option<usize>) -> Self {
+        if let Contents::VibrationChamber(data) = &mut self.contents {
+            data.initialize_toolbox(slot);
+        }
+        self
+    }
+
+    pub(super) fn vibration_chamber(&self) -> Option<&VibrationChamber> {
+        match &self.contents {
+            Contents::VibrationChamber(data) => Some(data),
+            _ => None,
+        }
+    }
+
+    pub(super) fn slot_count(&self) -> usize {
+        self.vibration_chamber()
+            .map_or_else(|| self.kind.own_slots(), VibrationChamber::slot_count)
+    }
+
+    pub(super) fn sync_contents_count(&mut self, count: usize) -> Option<usize> {
+        match &mut self.contents {
+            Contents::VibrationChamber(data) => data.sync_contents_count(count),
+            _ => None,
+        }
+    }
+
+    pub(super) fn set_toolbox_slot(&mut self, slot: Option<usize>) {
+        if let Contents::VibrationChamber(data) = &mut self.contents {
+            data.set_toolbox_slot(slot);
+        }
+    }
+
     pub(super) fn size(&self) -> (f32, f32) {
-        (176.0, self.kind.assets().3)
+        let width = if self.kind == Kind::SpatialAnchor {
+            195.0
+        } else {
+            176.0
+        };
+        (width, self.kind.assets().3)
     }
 
     pub(super) fn slot_position(&self, slot: usize) -> Option<(f32, f32)> {
@@ -356,7 +432,7 @@ impl State {
                         71.0 + (index % 2) as f32 * 18.0,
                         14.0 + (index / 2) as f32 * 18.0,
                     )),
-                    Kind::MeChest if index == 0 => Some((80.0, 37.0)),
+                    Kind::MeChest | Kind::QuantumLinkChamber if index == 0 => Some((80.0, 37.0)),
                     Kind::SkyChest if index < self.kind.own_slots() => Some((
                         8.0 + (index % 9) as f32 * 18.0,
                         18.0 + (index / 9) as f32 * 18.0,
@@ -368,6 +444,7 @@ impl State {
                         .get(index)
                         .copied(),
                     Kind::SpatialIo => [(52.0, 48.0), (113.0, 48.0)].get(index).copied(),
+                    Kind::VibrationChamber => self.vibration_chamber()?.slot_position(index),
                     _ => None,
                 }
             }
@@ -442,6 +519,8 @@ impl State {
                 }
                 *data = next;
             }
+            Contents::SpatialAnchor(data) => data.apply_sync(&mut fields)?,
+            Contents::VibrationChamber(data) => data.apply_sync(&mut fields)?,
             _ => return Ok(false),
         }
         Ok(true)
@@ -451,6 +530,9 @@ impl State {
         match &self.contents {
             Contents::Storage if self.kind == Kind::SkyChest => {
                 json!({ "slots": self.kind.own_slots() })
+            }
+            Contents::Storage if self.kind == Kind::QuantumLinkChamber => {
+                json!({ "singularity_slots": self.kind.own_slots() })
             }
             Contents::Storage => json!({ "cell_slots": self.kind.own_slots() }),
             Contents::WirelessAccessPoint(data) => json!({
@@ -471,6 +553,8 @@ impl State {
                 "region": data.size
             }),
             Contents::Priority(data) => json!({ "priority": data.value }),
+            Contents::SpatialAnchor(data) => data.status(),
+            Contents::VibrationChamber(data) => data.status(),
         }
     }
 
@@ -508,10 +592,7 @@ impl State {
                 switch(Some(PRIORITY_ID))
             }
             Contents::Condenser(_) if button <= 1 && contains(MODE, point) => {
-                let mut packet = Writer::new();
-                packet.string("condenser_output");
-                packet.bool(button == 1);
-                Click::Send("ae2:config_button", packet.data)
+                config_button("condenser_output", button == 1)
             }
             Contents::Spatial(data) if button <= 1 && contains(UNIT, point) => {
                 data.forge_units = !data.forge_units;
@@ -521,6 +602,8 @@ impl State {
                 data.forge_units = !data.forge_units;
                 Click::Consumed
             }
+            Contents::SpatialAnchor(data) => data.click(point, button),
+            Contents::VibrationChamber(data) => data.click(point, button),
             Contents::Priority(priority) if button == 0 => {
                 if contains(TAB, point) {
                     return switch(None);
@@ -574,7 +657,27 @@ impl State {
                 WidgetKind::Button,
                 UNIT,
             )],
-            Kind::SkyChest => Vec::new(),
+            Kind::SpatialAnchor => vec![
+                node(
+                    "ae2-anchor-units",
+                    "Energy units".into(),
+                    WidgetKind::Button,
+                    UNIT,
+                ),
+                node(
+                    "ae2-anchor-overlay",
+                    "Overlay Mode".into(),
+                    WidgetKind::Button,
+                    SpatialAnchor::OVERLAY,
+                ),
+            ],
+            Kind::VibrationChamber => vec![node(
+                "ae2-vibration-units",
+                "Energy units".into(),
+                WidgetKind::Button,
+                UNIT,
+            )],
+            Kind::SkyChest | Kind::QuantumLinkChamber => Vec::new(),
             Kind::Priority => {
                 let mut nodes = vec![
                     node("ae2-priority-back", "Back".into(), WidgetKind::Button, TAB),
@@ -748,6 +851,8 @@ impl State {
                 line(batch, atlas, origin, 13.0, 93.0, &size);
                 power_button(batch, atlas, origin, data.forge_units);
             }
+            Contents::SpatialAnchor(data) => data.draw(batch, atlas, origin, &translate),
+            Contents::VibrationChamber(data) => data.draw_panels(batch, atlas, origin),
             Contents::Priority(priority) => {
                 button_icon(batch, atlas, origin, TAB, ([96.0, 16.0], "<"));
                 for (rect, delta) in step_buttons(alternate) {
@@ -823,9 +928,31 @@ impl State {
             }
         }
     }
+
+    pub(super) fn draw_machine_contents(
+        &self,
+        batch: &mut HudBatch,
+        atlas: &HudAtlas,
+        origin: (f32, f32),
+        slots: &[Option<ItemStack>],
+    ) {
+        if let Some(chamber) = self.vibration_chamber() {
+            chamber.draw_fuel(batch, atlas, origin, slots);
+        } else if self.kind == Kind::QuantumLinkChamber
+            && slots.first().is_some_and(Option::is_none)
+        {
+            draw_texture(
+                batch,
+                atlas,
+                "ae2:guis/states",
+                (origin.0 + 80.0, origin.1 + 37.0),
+                [240.0, 160.0, 16.0, 16.0],
+            );
+        }
+    }
 }
 
-fn sync_field(reader: &mut Reader<'_>) -> Result<Option<i16>> {
+pub(super) fn sync_field(reader: &mut Reader<'_>) -> Result<Option<i16>> {
     let field = reader.i16()?;
     if field == -1 {
         // AE2 writes a VarInt(-1) after its fixed-width field indices.
@@ -847,7 +974,7 @@ fn no_trailing(reader: &Reader<'_>) -> Result<()> {
     }
 }
 
-fn format_power(raw: i64, forge_units: bool) -> String {
+pub(super) fn format_power(raw: i64, forge_units: bool) -> String {
     let mut amount = raw as f64 / if forge_units { 50.0 } else { 100.0 };
     let mut prefix = "";
     for next in ["k", "M", "G", "T", "P", "E"] {
@@ -863,6 +990,13 @@ fn format_power(raw: i64, forge_units: bool) -> String {
         number.trim_end_matches('0').trim_end_matches('.'),
         if forge_units { "FE" } else { "AE" }
     )
+}
+
+pub(super) fn config_button(setting: &str, backwards: bool) -> Click {
+    let mut packet = Writer::new();
+    packet.string(setting);
+    packet.bool(backwards);
+    Click::Send("ae2:config_button", packet.data)
 }
 
 fn switch(target: Option<&str>) -> Click {
@@ -888,7 +1022,7 @@ fn step_buttons(alternate: bool) -> impl Iterator<Item = ([f32; 4], i32)> {
         })
 }
 
-fn contains([x, y, w, h]: [f32; 4], (px, py): (f32, f32)) -> bool {
+pub(super) fn contains([x, y, w, h]: [f32; 4], (px, py): (f32, f32)) -> bool {
     x <= px && px < x + w && y <= py && py < y + h
 }
 
@@ -909,18 +1043,28 @@ fn panel_line(
     batch.clip_since(first, ox + x, oy + y, ox + 169.0, oy + y + 10.0);
 }
 
-fn recessed_panel(batch: &mut HudBatch, atlas: &HudAtlas, [x, y, w, h]: [f32; 4], color: u32) {
+pub(super) fn recessed_panel(
+    batch: &mut HudBatch,
+    atlas: &HudAtlas,
+    [x, y, w, h]: [f32; 4],
+    color: u32,
+) {
     batch.fill(atlas, x, y, w, h, 0xff515151);
     batch.fill(atlas, x + 1.0, y + 1.0, w - 2.0, h - 2.0, color);
 }
 
-fn slot_frame(batch: &mut HudBatch, atlas: &HudAtlas, x: f32, y: f32) {
+pub(super) fn slot_frame(batch: &mut HudBatch, atlas: &HudAtlas, x: f32, y: f32) {
     batch.fill(atlas, x - 1.0, y - 1.0, 18.0, 18.0, 0xffeeeeee);
     batch.fill(atlas, x - 1.0, y - 1.0, 17.0, 17.0, 0xff555555);
     batch.fill(atlas, x, y, 16.0, 16.0, 0xff8b8b8b);
 }
 
-fn power_button(batch: &mut HudBatch, atlas: &HudAtlas, origin: (f32, f32), forge_units: bool) {
+pub(super) fn power_button(
+    batch: &mut HudBatch,
+    atlas: &HudAtlas,
+    origin: (f32, f32),
+    forge_units: bool,
+) {
     let icon = if forge_units {
         ([64.0, 160.0], "FE")
     } else {
@@ -949,7 +1093,7 @@ fn button_label(
     );
 }
 
-fn button_icon(
+pub(super) fn button_icon(
     batch: &mut HudBatch,
     atlas: &HudAtlas,
     (ox, oy): (f32, f32),
@@ -981,7 +1125,7 @@ fn button_frame(
     batch.fill(atlas, x + 1.0, y + 1.0, w - 2.0, h - 2.0, 0xffdddddd);
 }
 
-fn draw_texture(
+pub(super) fn draw_texture(
     batch: &mut HudBatch,
     atlas: &HudAtlas,
     sprite: &str,
@@ -1004,6 +1148,85 @@ fn draw_texture(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ae2_spatial_anchor_syncs_all_counters_and_sends_overlay_rotation() {
+        let mut state = State::open(Kind::SpatialAnchor, &[]).unwrap();
+        let mut fields = Writer::new();
+        fields.i16(0);
+        fields.i64(4_294_967_400);
+        for (field, value) in [(1, 17), (10, 2), (11, 32), (20, 3), (21, 47)] {
+            fields.i16(field);
+            fields.i32(value);
+        }
+        fields.i16(2);
+        fields.i16(0); // YesNo.YES.
+        assert!(
+            state
+                .apply_payload(19, GUI_SYNC, &framed(19, fields))
+                .unwrap()
+        );
+        let status = state.status();
+        assert_eq!(status["power"], 4_294_967_400_i64);
+        assert_eq!(status["loaded_chunks"], 17);
+        assert_eq!(status["network_loaded_worlds"], 2);
+        assert_eq!(status["network_loaded_chunks"], 32);
+        assert_eq!(status["network_worlds"], 3);
+        assert_eq!(status["network_chunks"], 47);
+        assert_eq!(status["overlay"], true);
+        let Click::Send("ae2:config_button", payload) = state.click((-10.0, 31.0), 1, false, 19)
+        else {
+            panic!("expected overlay button packet");
+        };
+        let mut packet = Reader::new(&payload);
+        assert_eq!(packet.string(40).unwrap(), "overlay_mode");
+        assert!(packet.bool().unwrap());
+        assert_eq!(packet.remaining(), 0);
+        assert_eq!(state.status()["overlay"], true);
+        assert!(matches!(
+            state.click((-10.0, 12.0), 0, false, 19),
+            Click::Consumed
+        ));
+        assert_eq!(state.status()["display_unit"], "FE");
+
+        let mut invalid = Writer::new();
+        invalid.i16(1);
+        invalid.i32(6);
+        invalid.i16(2);
+        invalid.i16(2); // UNDECIDED is not in OVERLAY_MODE's allowed values.
+        assert!(
+            state
+                .apply_payload(19, GUI_SYNC, &framed(19, invalid))
+                .is_err()
+        );
+        assert_eq!(state.status()["loaded_chunks"], 17);
+    }
+
+    #[test]
+    fn ae2_vibration_chamber_syncs_inherited_enums_burn_percentage_and_fractional_rate() {
+        let mut state = State::open(Kind::VibrationChamber, &[]).unwrap();
+        let mut fields = Writer::new();
+        for (field, ordinal) in [(0, 0), (1, 0), (5, 1), (6, 0)] {
+            fields.i16(field);
+            fields.i16(ordinal);
+        }
+        fields.i16(2);
+        fields.f64(3.125);
+        fields.i16(3);
+        fields.i32(67);
+        let packet = framed(39, fields);
+        assert!(!state.apply_payload(38, GUI_SYNC, &packet).unwrap());
+        assert_eq!(state.status()["burn_percent"], 0);
+        assert!(state.apply_payload(39, GUI_SYNC, &packet).unwrap());
+        assert_eq!(state.status()["fuel_ticks_per_tick"], 3.125);
+        assert_eq!(state.status()["burn_percent"], 67);
+        assert!(
+            state
+                .apply_payload(39, GUI_SYNC, &packet[..packet.len() - 1])
+                .is_err()
+        );
+        assert_eq!(state.status()["burn_percent"], 67);
+    }
 
     fn framed(window: i32, fields: Writer) -> Vec<u8> {
         let mut packet = Writer::new();
