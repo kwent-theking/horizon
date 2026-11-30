@@ -1,0 +1,8 @@
+modLoader = "javafml"
+loaderVersion = "[4,)"
+license = "Apache-2.0"
+
+[[mods]]
+modId = "horizon_gyro_oracle"
+version = "1"
+displayName = "Horizon stock gyro oracle"
