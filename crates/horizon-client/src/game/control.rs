@@ -1122,7 +1122,9 @@ impl Game<'_> {
             status["sable_plots"] = json!(plots.iter().map(|(id, level)| json!({
                 "id": format!("{id:032x}"),
                 "position": level.logical_pose().position,
+                "orientation": level.logical_pose().orientation().to_array(),
                 "network_position": level.latest_server_pose().position,
+                "network_orientation": level.latest_server_pose().orientation().to_array(),
                 "plot_min": level.bounds().min,
             })).collect::<Vec<_>>());
         }

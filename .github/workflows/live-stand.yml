@@ -1220,7 +1220,7 @@ jobs:
           test -s "$evidence/gyro-proof.json"
           test -s "$evidence/gyro-stop-proof.json"
           test -s "$evidence/collision-proof.json"
-      - name: Verify Aeronautics climb under stock gravity and capture Horizon renders
+      - name: Verify stock Aeronautics thrust and capture Horizon renders
         if: matrix.powered_flight == '1'
         timeout-minutes: 25
         run: |
