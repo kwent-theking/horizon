@@ -338,7 +338,7 @@ impl VibrationChamber {
         atlas: &HudAtlas,
         origin @ (ox, oy): (f32, f32),
     ) {
-        let panel = |batch: &mut HudBatch, [x, y, w, h]| {
+        let panel = |batch: &mut HudBatch, [x, y, w, h]: [f32; 4]| {
             recessed_panel(batch, atlas, [ox + x, oy + y, w, h], 0xffc6c6c6);
         };
         panel(batch, UPGRADES_PANEL);
