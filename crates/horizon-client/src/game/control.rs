@@ -1116,6 +1116,16 @@ impl Game<'_> {
         status["particles"] = json!(self.particles.made());
         status["bearing_rotors"] = self.bearing_render_status();
         status["gyro_bearings"] = self.gyro_bearing_status();
+        if let Some(remote) = self.remote.as_ref().filter(|r| !r.sublevels.is_empty()) {
+            let mut plots: Vec<_> = remote.sublevels.tracked_levels().collect();
+            plots.sort_unstable_by_key(|(id, _)| *id);
+            status["sable_plots"] = json!(plots.iter().map(|(id, level)| json!({
+                "id": format!("{id:032x}"),
+                "position": level.logical_pose().position,
+                "network_position": level.latest_server_pose().position,
+                "plot_min": level.bounds().min,
+            })).collect::<Vec<_>>());
+        }
         status["mod_menu"] = self.mod_menu_status();
         // The world border this side knows of.
         status["border"] = json!({ "center": self.border.center(), "size": self.border.size() });

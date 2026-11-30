@@ -236,6 +236,10 @@ def prepare(horizon, home, evidence, *, droneworks):
 
 
 def play(horizon, home, evidence, phase):
+    if phase == 'powered-flight':
+        from horizon_aeronautics_flight import play as powered_flight
+        powered_flight(horizon, home, evidence)
+        return
     if phase == 'gyro-wall':
         from horizon_aeronautics_acceptance import gyro_and_wall
         gyro_and_wall(horizon, home, evidence)
@@ -251,19 +255,19 @@ if __name__ == '__main__':
     sys.modules['stand128'] = sys.modules[__name__]
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('action', choices=('reuse', 'provision', 'prepare', 'play'))
-    parser.add_argument('phase', choices=('gyro-wall', 'flight', 'attitude-rotor'))
+    parser.add_argument('phase', choices=('gyro-wall', 'powered-flight', 'flight', 'attitude-rotor'))
     for name in ('horizon', 'home', 'evidence'):
         parser.add_argument(name, type=lambda value: Path(value).resolve())
     args = parser.parse_args()
     require_runner(args.home, args.evidence)
     args.evidence.mkdir(parents=True, exist_ok=True)
     if args.action == 'reuse':
-        if args.phase != 'gyro-wall':
-            parser.error('Prepared ci/proto-d inputs only cover gyro-wall')
+        if args.phase not in ('gyro-wall', 'powered-flight'):
+            parser.error('Prepared ci/proto-d inputs only cover stock Aeronautics')
         reuse(args.home, args.evidence)
     elif args.action == 'provision':
-        provision(args.home, args.evidence, droneworks=args.phase != 'gyro-wall')
+        provision(args.home, args.evidence, droneworks=args.phase in ('flight', 'attitude-rotor'))
     elif args.action == 'prepare':
-        prepare(args.horizon, args.home, args.evidence, droneworks=args.phase != 'gyro-wall')
+        prepare(args.horizon, args.home, args.evidence, droneworks=args.phase in ('flight', 'attitude-rotor'))
     else:
         play(args.horizon, args.home, args.evidence, args.phase)
