@@ -25,6 +25,8 @@ const LOCK_STOCK_KEEPER_CHANNEL: &str = "create:lock_stock_keeper";
 const CBC_NEOFORGE_CHANNEL: &str = "createbigcannons:neoforge_packet";
 const ATLAS_CLICK_CHANNEL: &str = "createoreexcavation:atlas_click";
 const TYPEWRITER_DISCONNECT_CHANNEL: &str = "simulated:typewriter_disconnect_user";
+const MIN_TRACER_SPACING: i32 = 1;
+const MAX_TRACER_SPACING: i32 = 6;
 
 pub(super) const IDS: [&str; 17] = [
     "create:schematic_table",
@@ -193,6 +195,7 @@ pub(super) struct State {
     vein_data: [i32; 3],
     stock_response_batches: usize,
     stock_item_count: usize,
+    stock_response_complete: bool,
 }
 
 impl State {
@@ -285,7 +288,7 @@ impl State {
             Variant::AutocannonAmmoContainer => {
                 if !extra.is_empty() {
                     is_creative = r.bool()?;
-                    tracer_spacing = r.varint()?;
+                    tracer_spacing = r.varint()?.clamp(MIN_TRACER_SPACING, MAX_TRACER_SPACING);
                     if r.bool()? {
                         let raw = r.i64()?;
                         pos_raw = Some(raw);
@@ -317,6 +320,7 @@ impl State {
             vein_data: [0; 3],
             stock_response_batches: 0,
             stock_item_count: 0,
+            stock_response_complete: false,
         })
     }
 
@@ -365,7 +369,7 @@ impl State {
     pub(super) fn set_data(&mut self, index: i32, value: i32) {
         if let Ok(idx) = usize::try_from(index) {
             if self.variant == Variant::AutocannonAmmoContainer && idx == 0 {
-                self.tracer_spacing = value;
+                self.tracer_spacing = value.clamp(MIN_TRACER_SPACING, MAX_TRACER_SPACING);
             } else if self.variant == Variant::VeinAtlas && idx < self.vein_data.len() {
                 self.vein_data[idx] = value;
             }
@@ -519,10 +523,13 @@ impl State {
                     }
                     "spacing_dec" | "spacing_inc" => {
                         let next = if action == "spacing_inc" {
-                            (self.tracer_spacing + 1).min(16)
+                            (self.tracer_spacing + 1).min(MAX_TRACER_SPACING)
                         } else {
-                            (self.tracer_spacing - 1).max(1)
+                            (self.tracer_spacing - 1).max(MIN_TRACER_SPACING)
                         };
+                        if next == self.tracer_spacing {
+                            return Click::Consumed;
+                        }
                         self.tracer_spacing = next;
                         let mut w = Writer::new();
                         w.varint(7);
@@ -555,8 +562,11 @@ impl State {
         let mut r = Reader::new(bytes);
         match channel {
             LOGISTICS_STOCK_RESPONSE_CHANNEL => {
-                let _last = r.bool()?;
-                let _pos = unpack_block_pos(r.i64()?);
+                let last = r.bool()?;
+                let pos_raw = r.i64()?;
+                if self.variant != Variant::StockKeeperRequest || self.pos_raw != Some(pos_raw) {
+                    return Ok(false);
+                }
                 let count = r.count(r.remaining())?;
                 for _ in 0..count {
                     let _ = decode_slot_767(&mut r)?;
@@ -565,8 +575,13 @@ impl State {
                 if r.remaining() != 0 {
                     return Err(Error::new("trailing logistics_stock_response bytes"));
                 }
+                if self.stock_response_complete {
+                    self.stock_response_batches = 0;
+                    self.stock_item_count = 0;
+                }
                 self.stock_response_batches += 1;
                 self.stock_item_count += count;
+                self.stock_response_complete = last;
                 Ok(true)
             }
             REDSTONE_REQUESTER_EFFECT_CHANNEL => {
@@ -631,6 +646,16 @@ impl State {
             title
         };
         batch.text(atlas, heading, ox + 8.0, oy + 6.0, 0xff404040, false);
+        if self.variant == Variant::AutocannonAmmoContainer {
+            batch.text(
+                atlas,
+                &format!("Spacing {}", self.tracer_spacing),
+                ox + w - 76.0,
+                oy + 55.0,
+                0xff202020,
+                false,
+            );
+        }
         let point = (cursor.0 - ox, cursor.1 - oy);
         for (idx, (_, label)) in self.buttons().iter().enumerate() {
             let rect @ [x, y, bw, bh] = self.button_rect(idx);
@@ -646,11 +671,16 @@ impl State {
 }
 
 #[cfg(test)]
+pub(super) fn fixture_extra(id: &str) -> Option<Vec<u8>> {
+    Variant::from_id(id).map(tests::extra_for)
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use horizon_protocol::buf::pack_block_pos;
 
-    fn extra_for(v: Variant) -> Vec<u8> {
+    pub(super) fn extra_for(v: Variant) -> Vec<u8> {
         let mut w = Writer::new();
         match v {
             Variant::SchematicTable
@@ -725,10 +755,24 @@ mod tests {
         assert_eq!(req.stock_item_count, 1);
 
         let r = req.button_rect(0);
-        let Click::Send(ch, _) = req.click((r[0] + 2.0, r[1] + 2.0), 0, 5) else {
+        let Click::Send(ch, _) = req.click((r[0] + 2.0, r[1] + 2.0), 0) else {
             panic!("expected stock request");
         };
         assert_eq!(ch, LOGISTICS_STOCK_REQUEST_CHANNEL);
+
+        let mut ammo = State::open(
+            Variant::AutocannonAmmoContainer.id(),
+            &extra_for(Variant::AutocannonAmmoContainer),
+        )
+        .unwrap()
+        .unwrap();
+        let [x, y, _, _] = ammo.button_rect(1);
+        let Click::Send(channel, data) = ammo.click((x + 2.0, y + 2.0), 0) else {
+            panic!("expected tracer spacing update");
+        };
+        assert_eq!(channel, CBC_NEOFORGE_CHANNEL);
+        assert_eq!(data, [7, 6]);
+        assert!(matches!(ammo.click((x + 2.0, y + 2.0), 0), Click::Consumed));
 
         assert!(
             State::open("createoreexcavation:vein_atlas", &[1])

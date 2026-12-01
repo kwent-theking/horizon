@@ -1,7 +1,10 @@
 //! Magic, RPG, Pipez, Industrial Foregoing, Supplementaries (remaining 5),
 //! Chipped, and Twilight Forest Uncrafting menus.
 
-use super::ae2_machines::{contains, recessed_panel};
+use super::{
+    ae2_machines::{contains, recessed_panel},
+    equipment_menus::{own_slot_id, own_slot_index},
+};
 use horizon_client::{
     hud::{HudAtlas, HudBatch},
     scoreboard::{comp_text, tag_to_json},
@@ -10,8 +13,12 @@ use horizon_client::{
 use horizon_protocol::{
     Error, Result,
     buf::{Reader, Writer, unpack_block_pos},
-    item::decode_slot_767,
+    ids::play::clientbound::MERCHANT_OFFERS,
+    item::{Stack, decode_slot_767},
+    packets::play::{Clientbound, NetOffer},
+    translation::p767,
 };
+use horizon_world::nbt::Tag;
 use serde_json::{Value, json};
 
 pub(super) const APOTHEOSIS_REROLL_CHANNEL: &str = "apotheosis:reroll_result";
@@ -48,6 +55,28 @@ const SUPP_SELECT_TRADE_CHANNEL: &str = "supplementaries:c2s_select_merchant_tra
 const TF_SWITCH_UNCRAFTING_CHANNEL: &str = "twilightforest:switch_uncrafting_operation";
 const IF_CONVEYOR_BTN_CHANNEL: &str = "industrialforegoing:conveyor_button_interact";
 const IF_TRANSPORTER_BTN_CHANNEL: &str = "industrialforegoing:transporter_button_interact";
+const VISIBLE_TRADES: usize = 7;
+const TRADE_PREV: [f32; 4] = [8.0, 144.0, 40.0, 14.0];
+const TRADE_NEXT: [f32; 4] = [52.0, 144.0, 40.0, 14.0];
+
+#[derive(Clone, Debug)]
+struct Trade {
+    items: [Option<Stack>; 3],
+    out_of_stock: bool,
+}
+
+impl From<NetOffer> for Trade {
+    fn from(offer: NetOffer) -> Self {
+        Self {
+            items: [
+                Some(offer.cost_a.into()),
+                offer.cost_b.map(Into::into),
+                Some(offer.result),
+            ],
+            out_of_stock: offer.out_of_stock,
+        }
+    }
+}
 
 pub(super) const IDS: [&str; 29] = [
     "apotheosis:salvage",
@@ -249,6 +278,7 @@ impl Variant {
             Self::ApothGemCase | Self::ApothLibrary => (176.0, 230.0),
             Self::L2Filtered | Self::L2Recycle | Self::L2Dissolve | Self::L2Shape => (210.0, 220.0),
             Self::SuppRedMerchant => (276.0, 166.0),
+            Self::SolsAsterTable => (360.0, 272.0),
             Self::PipezExtract => (176.0, 196.0),
             Self::PipezFilter => (176.0, 222.0),
             Self::ChippedWorkbench => (256.0, 248.0),
@@ -260,6 +290,7 @@ impl Variant {
 #[derive(Clone, Debug)]
 pub(super) enum Action {
     Ignored,
+    Consumed,
     Send(&'static str, Vec<u8>),
     Button(i32),
 }
@@ -272,10 +303,14 @@ pub(super) struct State {
     pos: Option<[i32; 3]>,
     target_entity: Option<i32>,
     pipez_index: i32,
+    facing: i32,
     chest_idx: i32,
     data: Vec<i32>,
     raven_stats: [i32; 3],
     preview_label: Option<String>,
+    trades: Vec<Trade>,
+    trade_offset: usize,
+    selected_trade: Option<usize>,
 }
 
 impl State {
@@ -290,6 +325,7 @@ impl State {
         let mut pos = None;
         let mut target_entity = None;
         let mut pipez_index = 0;
+        let mut facing = 0;
         let mut chest_idx = 0;
         let mut raven_stats = [0; 3];
 
@@ -377,9 +413,9 @@ impl State {
                     let raw = r.i64()?;
                     pos_raw = Some(raw);
                     pos = Some(unpack_block_pos(raw));
-                    let _dir = r.varint()?;
-                    if r.remaining() != 0 {
-                        return Err(Error::new("trailing IndustrialForegoing menu data"));
+                    facing = r.varint()?;
+                    if !(0..6).contains(&facing) || r.remaining() != 0 {
+                        return Err(Error::new("invalid IndustrialForegoing menu data"));
                     }
                 }
             }
@@ -400,10 +436,14 @@ impl State {
             pos,
             target_entity,
             pipez_index,
+            facing,
             chest_idx,
             data: vec![0; 16],
             raven_stats,
             preview_label: None,
+            trades: Vec::new(),
+            trade_offset: 0,
+            selected_trade: None,
         })
     }
 
@@ -449,7 +489,7 @@ impl State {
                 _ => None,
             },
             Variant::SolsAsterTable => match wire {
-                0..2 => Some(300 + wire),
+                0..2 => Some(own_slot_id(wire)),
                 2..6 => Some(503 - (wire - 2)),
                 6 => Some(504),
                 7..34 => Some(9 + (wire - 7)),
@@ -467,12 +507,12 @@ impl State {
                     }
                 } else {
                     let o = wire - 36;
-                    (o < self.own_slots).then_some(300 + o)
+                    (o < self.own_slots).then_some(own_slot_id(o))
                 }
             }
             _ => {
                 if wire < self.own_slots {
-                    Some(300 + wire)
+                    Some(own_slot_id(wire))
                 } else {
                     let p = wire - self.own_slots;
                     match p {
@@ -499,15 +539,20 @@ impl State {
     pub(super) fn slot_position(&self, slot: usize) -> Option<(f32, f32)> {
         if (500..=503).contains(&slot) && self.variant.has_armor() {
             let idx = 503 - slot;
-            return Some((8.0, 8.0 + idx as f32 * 18.0));
+            return Some(if self.variant == Variant::SolsAsterTable {
+                (46.0, 184.0 + idx as f32 * 18.0)
+            } else {
+                (8.0, 8.0 + idx as f32 * 18.0)
+            });
         }
         if slot == 504 && self.variant.has_offhand() {
-            return Some((77.0, 62.0));
+            return Some((106.0, 238.0));
         }
         if (0..36).contains(&slot) {
             let (_, h) = self.variant.size();
             let (px, my, hy) = match self.variant {
                 Variant::SuppRedMerchant => (108.0, 84.0, 142.0),
+                Variant::SolsAsterTable => (154.0, 184.0, 242.0),
                 Variant::ChippedWorkbench => (86.0, 167.0, 225.0),
                 _ => (8.0, h - 82.0, h - 24.0),
             };
@@ -520,7 +565,7 @@ impl State {
                 _ => None,
             };
         }
-        let own = slot.checked_sub(300)?;
+        let own = own_slot_index(slot)?;
         if own >= self.own_slots {
             return None;
         }
@@ -535,6 +580,7 @@ impl State {
                 Some((220.0, 37.0)),
             ][own],
             Variant::PipezExtract => Some((9.0, 81.0)),
+            Variant::SolsAsterTable => [(243.0, 67.0), (307.0, 67.0)].get(own).copied(),
             Variant::TfUncrafting => match own {
                 0 => Some((13.0, 35.0)),
                 1 => Some((147.0, 35.0)),
@@ -552,17 +598,43 @@ impl State {
         }
     }
 
-    pub(super) fn payload(&mut self, channel: &str, bytes: &[u8]) -> Result<bool> {
+    pub(super) fn payload(
+        &mut self,
+        channel: &str,
+        bytes: &[u8],
+        active_window: i32,
+    ) -> Result<bool> {
         let mut r = Reader::new(bytes);
         match channel {
             APOTHEOSIS_REROLL_CHANNEL
             | APOTHIC_STATS_CHANNEL
             | APOTHIC_INFO_CHANNEL
             | SUPP_SYNC_CANNON_CHANNEL
-            | SUPP_SYNC_TRADES_CHANNEL
             | IF_TRANSPORTER_SYNC_CHANNEL
             | TITANIUM_TILE_FIELD_CHANNEL => {
                 let _ = r.rest();
+                Ok(true)
+            }
+            SUPP_SYNC_TRADES_CHANNEL if self.variant == Variant::SuppRedMerchant => {
+                if r.varint()? != active_window {
+                    return Ok(false);
+                }
+                let count = r.count(r.remaining())?;
+                let translated = p767::body767_to_777(MERCHANT_OFFERS, bytes)
+                    .ok_or_else(|| Error::new("failed to translate red merchant offers"))?;
+                let Clientbound::MerchantOffers(packet) =
+                    Clientbound::decode(MERCHANT_OFFERS, &translated)?
+                else {
+                    return Err(Error::new("expected red merchant offers"));
+                };
+                if packet.offers.len() != count {
+                    return Err(Error::new("incomplete red merchant offers"));
+                }
+                self.trades = packet.offers.into_iter().map(Trade::from).collect();
+                self.trade_offset = self
+                    .trade_offset
+                    .min(self.trades.len().saturating_sub(VISIBLE_TRADES));
+                self.selected_trade = self.selected_trade.filter(|&i| i < self.trades.len());
                 Ok(true)
             }
             APOTHIC_CLUE_CHANNEL => {
@@ -576,10 +648,23 @@ impl State {
             | SOLS_REROLL_RESULT_CHANNEL
             | SOLS_RECYCLE_PREVIEW_CHANNEL
             | SOLS_ASCENSION_PREVIEW_CHANNEL
-            | SOLS_ASCENSION_RESULT_CHANNEL => {
-                self.preview_label =
-                    Some(comp_text(&tag_to_json(&r.nbt()?)).resolve_legacy().plain());
-                let _ = r.rest();
+            | SOLS_ASCENSION_RESULT_CHANNEL
+                if self.variant == Variant::SolsAsterTable =>
+            {
+                let success = if matches!(
+                    channel,
+                    SOLS_REROLL_RESULT_CHANNEL | SOLS_ASCENSION_RESULT_CHANNEL
+                ) {
+                    Some(r.bool()?)
+                } else {
+                    None
+                };
+                let name = comp_text(&tag_to_json(&r.nbt()?)).resolve_legacy().plain();
+                self.preview_label = Some(if success == Some(false) {
+                    format!("Could not update {name}")
+                } else {
+                    name
+                });
                 Ok(true)
             }
             SOLS_PHANTOM_SYNC_CHANNEL => {
@@ -664,7 +749,6 @@ impl State {
             Variant::L2Dissolve => &[("dissolve", "Select #0")],
             Variant::MahouMysticCode => &[("switch", "Switch Slot")],
             Variant::SuppTrappedPresent => &[("pack", "Pack")],
-            Variant::SuppRedMerchant => &[("trade0", "Select Trade #0")],
             Variant::PipezExtract => &[("dist", "Dist"), ("mode", "Filter"), ("red", "Redstone")],
             Variant::PipezFilter => &[("back", "Back")],
             Variant::IfConveyor | Variant::IfTransporter => &[("btn0", "Toggle")],
@@ -678,9 +762,63 @@ impl State {
         [w - 76.0, 18.0 + idx as f32 * 18.0, 68.0, 15.0]
     }
 
+    fn trade_rect(row: usize) -> [f32; 4] {
+        [8.0, 16.0 + row as f32 * 18.0, 84.0, 17.0]
+    }
+
+    fn visible_trades(&self) -> impl Iterator<Item = (usize, &Trade)> {
+        self.trades
+            .iter()
+            .enumerate()
+            .skip(self.trade_offset)
+            .take(VISIBLE_TRADES)
+    }
+
+    pub(super) fn visible_trade_items(&self) -> impl Iterator<Item = (&Stack, f32, f32)> {
+        self.visible_trades()
+            .enumerate()
+            .flat_map(|(row, (_, trade))| {
+                let [x, y, _, _] = Self::trade_rect(row);
+                trade
+                    .items
+                    .iter()
+                    .zip([x + 2.0, x + 20.0, x + 60.0])
+                    .filter_map(move |(item, x)| Some((item.as_ref()?, x, y)))
+            })
+    }
+
+    fn click_trade(&mut self, point: (f32, f32)) -> Action {
+        if contains(TRADE_PREV, point) {
+            self.trade_offset = self.trade_offset.saturating_sub(1);
+            return Action::Consumed;
+        }
+        if contains(TRADE_NEXT, point) {
+            self.trade_offset =
+                (self.trade_offset + 1).min(self.trades.len().saturating_sub(VISIBLE_TRADES));
+            return Action::Consumed;
+        }
+        let Some((index, trade)) = self
+            .visible_trades()
+            .enumerate()
+            .find_map(|(row, entry)| contains(Self::trade_rect(row), point).then_some(entry))
+        else {
+            return Action::Ignored;
+        };
+        if trade.out_of_stock {
+            return Action::Consumed;
+        }
+        self.selected_trade = Some(index);
+        let mut w = Writer::new();
+        w.varint(index as i32);
+        Action::Send(SUPP_SELECT_TRADE_CHANNEL, w.data)
+    }
+
     pub(super) fn click(&mut self, point: (f32, f32), button: u8, container_id: i32) -> Action {
         if button != 0 {
             return Action::Ignored;
+        }
+        if self.variant == Variant::SuppRedMerchant {
+            return self.click_trade(point);
         }
         for (idx, &(act, _)) in self.buttons().iter().enumerate() {
             if contains(self.button_rect(idx), point) {
@@ -729,11 +867,6 @@ impl State {
                         w.bool(true);
                         Action::Send(SUPP_SET_TRAPPED_CHANNEL, w.data)
                     }
-                    (Variant::SuppRedMerchant, _) => {
-                        let mut w = Writer::new();
-                        w.varint(0);
-                        Action::Send(SUPP_SELECT_TRADE_CHANNEL, w.data)
-                    }
                     (Variant::PipezExtract, act) => {
                         let mut w = Writer::new();
                         w.i32(self.pipez_index);
@@ -756,8 +889,8 @@ impl State {
                         let mut w = Writer::new();
                         w.i64(raw);
                         w.i32(0);
-                        w.i32(0);
-                        w.u8(0); // empty CompoundTag
+                        w.i32(self.facing);
+                        w.nbt(&Tag::Compound(Default::default()));
                         let ch = if self.variant == Variant::IfConveyor {
                             IF_CONVEYOR_BTN_CHANNEL
                         } else {
@@ -787,10 +920,54 @@ impl State {
             "chest_idx": self.chest_idx,
             "raven_stats": self.raven_stats,
             "preview": self.preview_label,
+            "offers": self.trades.len(),
+            "selected_trade": self.selected_trade,
         })
     }
 
     pub(super) fn nodes(&self, (ox, oy): (f32, f32)) -> Vec<Node> {
+        if self.variant == Variant::SuppRedMerchant {
+            let rows = self
+                .visible_trades()
+                .enumerate()
+                .map(|(row, (index, trade))| {
+                    let [x, y, w, h] = Self::trade_rect(row);
+                    Node {
+                        id: format!("red-merchant-trade-{index}"),
+                        kind: Kind::Button,
+                        label: Some(format!("Trade {}", index + 1)),
+                        rect: [ox + x, oy + y, w, h],
+                        enabled: !trade.out_of_stock,
+                    }
+                });
+            let controls = [
+                (
+                    "previous",
+                    "Previous trade",
+                    TRADE_PREV,
+                    self.trade_offset > 0,
+                ),
+                (
+                    "next",
+                    "Next trade",
+                    TRADE_NEXT,
+                    self.trade_offset + VISIBLE_TRADES < self.trades.len(),
+                ),
+            ];
+            return rows
+                .chain(
+                    controls
+                        .into_iter()
+                        .map(|(id, label, [x, y, w, h], enabled)| Node {
+                            id: format!("red-merchant-{id}"),
+                            kind: Kind::Button,
+                            label: Some(label.into()),
+                            rect: [ox + x, oy + y, w, h],
+                            enabled,
+                        }),
+                )
+                .collect();
+        }
         self.buttons()
             .iter()
             .enumerate()
@@ -824,6 +1001,30 @@ impl State {
         };
         batch.text(atlas, heading, ox + 8.0, oy + 6.0, 0xff404040, false);
         let point = (cursor.0 - ox, cursor.1 - oy);
+        if let Some(preview) = &self.preview_label {
+            batch.text(atlas, preview, ox + 166.0, oy + 100.0, 0xff404040, false);
+        }
+        if self.variant == Variant::SuppRedMerchant {
+            for (row, (index, trade)) in self.visible_trades().enumerate() {
+                let rect @ [x, y, tw, th] = Self::trade_rect(row);
+                let fill = if trade.out_of_stock {
+                    0xffa5a5a5
+                } else if contains(rect, point) || self.selected_trade == Some(index) {
+                    0xffeeeeee
+                } else {
+                    0xffbcbcbc
+                };
+                recessed_panel(batch, atlas, [ox + x, oy + y, tw, th], fill);
+                let label = if trade.out_of_stock { "X" } else { ">" };
+                batch.text(atlas, label, ox + x + 45.0, oy + y + 4.0, 0xff404040, false);
+            }
+            if self.trades.len() > VISIBLE_TRADES {
+                for ([x, y, bw, bh], label) in [(TRADE_PREV, "Prev"), (TRADE_NEXT, "Next")] {
+                    recessed_panel(batch, atlas, [ox + x, oy + y, bw, bh], 0xffaaaaaa);
+                    batch.text(atlas, label, ox + x + 4.0, oy + y + 3.0, 0xff202020, false);
+                }
+            }
+        }
         for (idx, (_, label)) in self.buttons().iter().enumerate() {
             let rect @ [x, y, bw, bh] = self.button_rect(idx);
             let fill = if contains(rect, point) {
@@ -838,12 +1039,16 @@ impl State {
 }
 
 #[cfg(test)]
+pub(super) fn fixture_extra(id: &str) -> Option<Vec<u8>> {
+    Some(tests::extra_for(Variant::from_id(id)?))
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use horizon_protocol::buf::pack_block_pos;
-    use horizon_world::nbt::Tag;
 
-    fn extra_for(v: Variant) -> Vec<u8> {
+    pub(super) fn extra_for(v: Variant) -> Vec<u8> {
         let mut w = Writer::new();
         match v {
             Variant::ApothSalvage
@@ -886,6 +1091,47 @@ mod tests {
     }
 
     #[test]
+    fn red_merchant_uses_the_current_windows_offers_and_selects_the_clicked_row() {
+        let mut state = State::open("supplementaries:red_merchant", &[])
+            .unwrap()
+            .unwrap();
+        let mut w = Writer::new();
+        w.varint(4);
+        w.varint(8);
+        for index in 0..8 {
+            w.varint(20);
+            w.varint(2);
+            w.varint(0); // Exact cost components.
+            w.varint(1);
+            w.varint(10 + index);
+            w.varint(0); // Result stack additions.
+            w.varint(0); // Result stack removals.
+            w.bool(false); // No second cost.
+            w.bool(index == 0); // First offer is out of stock.
+            for field in [0, 12, 2, 0] {
+                w.i32(field);
+            }
+            w.f32(0.05);
+            w.i32(0);
+        }
+        w.varint(2);
+        w.varint(10);
+        w.bool(true);
+        w.bool(false);
+        assert!(!state.payload(SUPP_SYNC_TRADES_CHANNEL, &w.data, 7).unwrap());
+        assert_eq!(state.visible_trade_items().count(), 0);
+        assert!(state.payload(SUPP_SYNC_TRADES_CHANNEL, &w.data, 4).unwrap());
+        assert_eq!(state.visible_trade_items().count(), 14);
+        assert!(matches!(state.click((10.0, 18.0), 0, 4), Action::Consumed));
+        assert!(matches!(state.click((54.0, 146.0), 0, 4), Action::Consumed));
+        let Action::Send(channel, payload) = state.click((10.0, 18.0), 0, 4) else {
+            panic!("expected the second red merchant offer");
+        };
+        assert_eq!(channel, SUPP_SELECT_TRADE_CHANNEL);
+        assert_eq!(payload, [1]);
+    }
+
+    #[test]
     fn opens_all_twenty_nine_magic_tech_menus_and_handles_channels() {
         assert_eq!(IDS.len(), 29);
         for &id in &IDS {
@@ -922,12 +1168,28 @@ mod tests {
         sp.bool(true);
         sp.bool(true);
         sp.varint(10);
-        assert!(sols.payload(SOLS_PHANTOM_SYNC_CHANNEL, &sp.data).unwrap());
+        assert!(
+            sols.payload(SOLS_PHANTOM_SYNC_CHANNEL, &sp.data, 1)
+                .unwrap()
+        );
 
         let mut sp2 = Writer::new();
         sp2.nbt(&Tag::String("Tier 2".into()));
-        assert!(sols.payload(SOLS_MILESTONE_CHANNEL, &sp2.data).unwrap());
+        assert!(sols.payload(SOLS_MILESTONE_CHANNEL, &sp2.data, 1).unwrap());
         assert_eq!(sols.preview_label.as_deref(), Some("Tier 2"));
+        assert_eq!(sols.slot_position(300), Some((243.0, 67.0)));
+        assert_eq!(sols.slot_position(9), Some((154.0, 184.0)));
+        let mut result = Writer::new();
+        result.bool(false);
+        result.nbt(&Tag::String("Relic".into()));
+        assert!(
+            sols.payload(SOLS_REROLL_RESULT_CHANNEL, &result.data, 1)
+                .unwrap()
+        );
+        assert_eq!(
+            sols.preview_label.as_deref(),
+            Some("Could not update Relic")
+        );
 
         // Twilight Forest uncrafting sync + switch
         let mut tf = State::open("twilightforest:uncrafting", &[])
@@ -944,7 +1206,7 @@ mod tests {
         tw.bool(false);
         tw.varint(0);
         tw.bool(false);
-        assert!(tf.payload(TF_SYNC_UNCRAFTING_CHANNEL, &tw.data).unwrap());
+        assert!(tf.payload(TF_SYNC_UNCRAFTING_CHANNEL, &tw.data, 1).unwrap());
         let r = tf.button_rect(1);
         let Action::Send(ch, _) = tf.click((r[0] + 2.0, r[1] + 2.0), 0, 1) else {
             panic!("expected tf switch");

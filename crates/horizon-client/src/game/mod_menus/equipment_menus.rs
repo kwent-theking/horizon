@@ -13,11 +13,17 @@ use horizon_protocol::{
     buf::{Reader, Writer, unpack_block_pos},
     item::decode_slot_767,
 };
+use horizon_world::nbt::Tag;
 use serde_json::{Value, json};
 
-pub(super) const EXTRA_OWN_BASE: usize = 10_000;
+pub(in crate::game) const EXTRA_OWN_BASE: usize = 10_000;
+const MAX_OWN_SLOTS: usize = 4096;
+const BACKPACK_COLUMNS: usize = 9;
+const BACKPACK_PAGE_SLOTS: usize = BACKPACK_COLUMNS * 7;
+const BACKPACK_PREV: [f32; 4] = [178.0, 38.0, 60.0, 15.0];
+const BACKPACK_NEXT: [f32; 4] = [178.0, 56.0, 60.0, 15.0];
 
-pub(super) const fn own_slot_id(i: usize) -> usize {
+pub(in crate::game) const fn own_slot_id(i: usize) -> usize {
     if i < 200 {
         300 + i
     } else {
@@ -25,10 +31,10 @@ pub(super) const fn own_slot_id(i: usize) -> usize {
     }
 }
 
-pub(super) const fn own_slot_index(id: usize) -> Option<usize> {
+pub(in crate::game) const fn own_slot_index(id: usize) -> Option<usize> {
     if id >= EXTRA_OWN_BASE {
         Some(200 + (id - EXTRA_OWN_BASE))
-    } else if (300..500).contains(&id) {
+    } else if id >= 300 && id < 500 {
         Some(id - 300)
     } else {
         None
@@ -53,7 +59,7 @@ pub(super) const SB_SYNC_CLIENT_INFO_CHANNEL: &str = "sophisticatedbackpacks:syn
 
 const CURIOS_CLIENT_PAGE_CHANNEL: &str = "curios:client_page";
 const CURIOS_TOGGLE_COSMETICS_CHANNEL: &str = "curios:toggle_cosmetics";
-const SB_REQUEST_SETTINGS_CHANNEL: &str = "sophisticatedbackpacks:request_player_settings";
+const SB_SETTINGS_ACTION_CHANNEL: &str = "sophisticatedcore:sync_container_client_data";
 
 pub(super) const IDS: [&str; 7] = [
     "accessories:original_menu",
@@ -106,6 +112,13 @@ impl Variant {
         !matches!(self, Self::SophisticatedSettings)
     }
 
+    fn is_backpack(self) -> bool {
+        matches!(
+            self,
+            Self::SophisticatedBackpack | Self::SophisticatedSettings
+        )
+    }
+
     pub(super) fn has_armor(self) -> bool {
         matches!(
             self,
@@ -129,7 +142,7 @@ impl Variant {
             Self::Curios => (220.0, 176.0),
             Self::L2TabsCurios => (200.0, 216.0),
             Self::AetherAccessories => (176.0, 166.0),
-            Self::SophisticatedBackpack | Self::SophisticatedSettings => (230.0, 240.0),
+            Self::SophisticatedBackpack | Self::SophisticatedSettings => (246.0, 240.0),
         }
     }
 }
@@ -137,6 +150,7 @@ impl Variant {
 #[derive(Clone, Debug)]
 pub(super) enum Action {
     Ignored,
+    Consumed,
     Send(&'static str, Vec<u8>),
     Button(i32),
 }
@@ -149,6 +163,7 @@ pub(super) struct State {
     upg_slots: usize,
     target_entity: Option<i32>,
     page: i32,
+    backpack_page: usize,
     locked_player_slot: Option<usize>,
     backpack_pos: Option<[i32; 3]>,
     cols_taken: i32,
@@ -177,7 +192,7 @@ impl State {
                     if r.bool()? {
                         target_entity = Some(r.varint()?);
                     }
-                    added = usize::try_from(r.varint()?.max(0)).unwrap_or(0);
+                    added = r.count(MAX_OWN_SLOTS)?;
                     if r.remaining() != 0 {
                         return Err(Error::new("trailing accessories:original_menu data"));
                     }
@@ -190,7 +205,7 @@ impl State {
                     if r.bool()? {
                         target_entity = Some(r.varint()?);
                     }
-                    added = usize::try_from(r.varint()?.max(0)).unwrap_or(0);
+                    added = r.count(MAX_OWN_SLOTS - 5)?;
                     if r.remaining() != 0 {
                         return Err(Error::new("trailing accessories:experimental_menu data"));
                     }
@@ -235,7 +250,7 @@ impl State {
                             let _id = r.string(32767)?;
                             let slot = r.i32()?;
                             let _from_inv = r.bool()?;
-                            if handler.is_empty()
+                            if handler == "main"
                                 && let Ok(idx) = usize::try_from(slot)
                                 && idx < 36
                             {
@@ -243,12 +258,18 @@ impl State {
                             }
                         }
                         3 => {
-                            let _handler = r.string(32767)?;
+                            let handler = r.string(32767)?;
                             let _id = r.string(32767)?;
-                            let _slot = r.i32()?;
+                            let slot = r.i32()?;
                             let _from_inv = r.bool()?;
                             let _sub = r.i32()?;
                             let _save = r.bool()?;
+                            if handler == "main"
+                                && let Ok(idx) = usize::try_from(slot)
+                                && idx < 36
+                            {
+                                locked_player_slot = Some(idx);
+                            }
                         }
                         4 => {
                             target_entity = Some(r.i32()?);
@@ -277,8 +298,8 @@ impl State {
                         let _rev = r.varlong()?;
                         let _contents_nbt = r.nbt()?;
                         let _display_name = r.nbt()?;
-                        inv_slots = usize::try_from(r.varint()?.max(0)).unwrap_or(27);
-                        upg_slots = usize::try_from(r.varint()?.max(0)).unwrap_or(0);
+                        inv_slots = r.count(MAX_OWN_SLOTS)?;
+                        upg_slots = r.count(MAX_OWN_SLOTS)?;
                         cols_taken = r.varint()?;
                         let _host_nbt = r.nbt()?;
                     }
@@ -286,10 +307,14 @@ impl State {
                         return Err(Error::new("trailing SophisticatedBackpacks data"));
                     }
                 }
+                let total = inv_slots
+                    .checked_add(upg_slots)
+                    .filter(|&slots| slots <= MAX_OWN_SLOTS)
+                    .ok_or_else(|| Error::new("too many backpack slots"))?;
                 if variant == Variant::SophisticatedSettings {
                     inv_slots
                 } else {
-                    inv_slots + upg_slots
+                    total
                 }
             }
         };
@@ -301,6 +326,7 @@ impl State {
             upg_slots,
             target_entity,
             page,
+            backpack_page: 0,
             locked_player_slot,
             backpack_pos,
             cols_taken,
@@ -326,6 +352,9 @@ impl State {
             Variant::SophisticatedSettings => 0,
         };
         let dynamic_total = count.checked_sub(fixed_non_own)?;
+        if dynamic_total > MAX_OWN_SLOTS {
+            return None;
+        }
         self.own_slots = match self.variant {
             Variant::AccessoriesOriginal
             | Variant::L2TabsCurios
@@ -342,6 +371,7 @@ impl State {
                 dynamic_total
             }
         };
+        self.backpack_page = self.backpack_page.min(self.backpack_last_page());
         Some(self.own_slots)
     }
 
@@ -356,6 +386,10 @@ impl State {
     }
 
     pub(super) fn filter_slots(&self, slots: &mut Vec<usize>) {
+        if self.variant.is_backpack() {
+            let visible = self.backpack_visible();
+            slots.retain(|&slot| own_slot_index(slot).is_none_or(|own| visible.contains(&own)));
+        }
         if !self.variant.has_player_inv() {
             slots.retain(|&s| own_slot_index(s).is_some());
             return;
@@ -370,6 +404,15 @@ impl State {
         if self.variant.has_offhand() && !slots.contains(&504) {
             slots.push(504);
         }
+    }
+
+    fn backpack_last_page(&self) -> usize {
+        self.own_slots.saturating_sub(1) / BACKPACK_PAGE_SLOTS
+    }
+
+    fn backpack_visible(&self) -> std::ops::Range<usize> {
+        let first = self.backpack_page * BACKPACK_PAGE_SLOTS;
+        first..(first + BACKPACK_PAGE_SLOTS).min(self.own_slots)
     }
 
     pub(super) fn slot_locked(&self, internal: usize) -> bool {
@@ -487,6 +530,17 @@ impl State {
         if own >= self.own_slots {
             return None;
         }
+        if self.variant.is_backpack() {
+            let visible = self.backpack_visible();
+            if !visible.contains(&own) {
+                return None;
+            }
+            let i = own - visible.start;
+            return Some((
+                8.0 + (i % BACKPACK_COLUMNS) as f32 * 18.0,
+                18.0 + (i / BACKPACK_COLUMNS) as f32 * 18.0,
+            ));
+        }
         if self.variant == Variant::AetherAccessories {
             return match own {
                 0 => Some((154.0, 28.0)),
@@ -514,7 +568,12 @@ impl State {
         ))
     }
 
-    pub(super) fn payload(&mut self, channel: &str, bytes: &[u8]) -> Result<bool> {
+    pub(super) fn payload(
+        &mut self,
+        channel: &str,
+        bytes: &[u8],
+        active_window: i32,
+    ) -> Result<bool> {
         let mut r = Reader::new(bytes);
         match channel {
             ACCESSORIES_MAIN_CHANNEL => {
@@ -578,12 +637,16 @@ impl State {
                 }
                 Ok(true)
             }
-            CURIOS_SERVER_PAGE_CHANNEL => {
-                let _window = r.i32()?;
-                self.page = r.i32()?;
+            CURIOS_SERVER_PAGE_CHANNEL if self.variant == Variant::Curios => {
+                let window = r.i32()?;
+                let page = r.i32()?;
                 if r.remaining() != 0 {
                     return Err(Error::new("trailing curios:server_page bytes"));
                 }
+                if window != active_window {
+                    return Ok(false);
+                }
+                self.page = page;
                 Ok(true)
             }
             CURIOS_SET_ICONS_CHANNEL => {
@@ -652,9 +715,46 @@ impl State {
         [w - 68.0, 18.0 + idx as f32 * 18.0, 60.0, 15.0]
     }
 
+    fn controls(&self) -> impl Iterator<Item = (&'static str, &'static str, [f32; 4], bool)> {
+        let last = self.backpack_last_page();
+        let has_pages = self.variant.is_backpack() && last > 0;
+        self.buttons()
+            .iter()
+            .enumerate()
+            .map(move |(idx, &(id, label))| (id, label, self.button_rect(idx), true))
+            .chain(
+                [
+                    (
+                        "backpack-prev",
+                        "Prev",
+                        BACKPACK_PREV,
+                        self.backpack_page > 0,
+                    ),
+                    (
+                        "backpack-next",
+                        "Next",
+                        BACKPACK_NEXT,
+                        self.backpack_page < last,
+                    ),
+                ]
+                .into_iter()
+                .filter(move |_| has_pages),
+            )
+    }
+
     pub(super) fn click(&mut self, point: (f32, f32), button: u8, container_id: i32) -> Action {
         if button != 0 {
             return Action::Ignored;
+        }
+        if self.variant.is_backpack() && self.backpack_last_page() > 0 {
+            if contains(BACKPACK_PREV, point) {
+                self.backpack_page = self.backpack_page.saturating_sub(1);
+                return Action::Consumed;
+            }
+            if contains(BACKPACK_NEXT, point) {
+                self.backpack_page = (self.backpack_page + 1).min(self.backpack_last_page());
+                return Action::Consumed;
+            }
         }
         for (idx, &(act, _)) in self.buttons().iter().enumerate() {
             if contains(self.button_rect(idx), point) {
@@ -673,7 +773,13 @@ impl State {
                     (Variant::L2TabsCurios, "prev") => Action::Button(1),
                     (Variant::L2TabsCurios, "next") => Action::Button(2),
                     (Variant::SophisticatedBackpack, "settings") => {
-                        Action::Send(SB_REQUEST_SETTINGS_CHANNEL, Vec::new())
+                        let mut w = Writer::new();
+                        w.bool(true);
+                        w.nbt(&Tag::compound([(
+                            "action",
+                            Tag::String("openSettings".into()),
+                        )]));
+                        Action::Send(SB_SETTINGS_ACTION_CHANNEL, w.data)
                     }
                     _ => Action::Ignored,
                 };
@@ -694,18 +800,13 @@ impl State {
     }
 
     pub(super) fn nodes(&self, (ox, oy): (f32, f32)) -> Vec<Node> {
-        self.buttons()
-            .iter()
-            .enumerate()
-            .map(|(idx, (id, label))| {
-                let [x, y, w, h] = self.button_rect(idx);
-                Node {
-                    id: format!("{}-{id}", self.variant.id()),
-                    kind: Kind::Button,
-                    label: Some((*label).to_owned()),
-                    rect: [ox + x, oy + y, w, h],
-                    enabled: true,
-                }
+        self.controls()
+            .map(|(id, label, [x, y, w, h], enabled)| Node {
+                id: format!("{}-{id}", self.variant.id()),
+                kind: Kind::Button,
+                label: Some(label.to_owned()),
+                rect: [ox + x, oy + y, w, h],
+                enabled,
             })
             .collect()
     }
@@ -727,30 +828,134 @@ impl State {
         };
         batch.text(atlas, heading, ox + 8.0, oy + 6.0, 0xff404040, false);
         let point = (cursor.0 - ox, cursor.1 - oy);
-        for (idx, (_, label)) in self.buttons().iter().enumerate() {
-            let rect @ [x, y, bw, bh] = self.button_rect(idx);
-            let fill = if contains(rect, point) {
+        for (_, label, rect @ [x, y, bw, bh], enabled) in self.controls() {
+            let fill = if enabled && contains(rect, point) {
                 0xffeeeeee
             } else {
                 0xffaaaaaa
             };
             recessed_panel(batch, atlas, [ox + x, oy + y, bw, bh], fill);
-            batch.text(atlas, label, ox + x + 4.0, oy + y + 3.0, 0xff202020, false);
+            let color = if enabled { 0xff202020 } else { 0xff606060 };
+            batch.text(atlas, label, ox + x + 4.0, oy + y + 3.0, color, false);
         }
     }
+}
+
+#[cfg(test)]
+pub(super) fn fixture_extra(id: &str) -> Option<Vec<u8>> {
+    let mut w = Writer::new();
+    match Variant::from_id(id)? {
+        Variant::AccessoriesOriginal | Variant::AccessoriesExperimental => {
+            w.bool(false);
+            w.varint(8);
+        }
+        Variant::L2TabsCurios => w.i32(0),
+        Variant::SophisticatedBackpack | Variant::SophisticatedSettings => {
+            w.u8(2);
+            w.string("main");
+            w.string("");
+            w.i32(4);
+            w.bool(false);
+            w.bool(false);
+        }
+        Variant::Curios | Variant::AetherAccessories => {}
+    }
+    Some(w.data)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use horizon_protocol::buf::pack_block_pos;
-    use horizon_world::nbt::Tag;
+
+    fn linked_backpack_extra(inventory: i32, upgrades: i32) -> Vec<u8> {
+        let mut w = Writer::new();
+        w.u8(0); // Block context.
+        w.i64(pack_block_pos([10, 64, 10]));
+        w.bool(true); // Linked storage snapshot.
+        w.uuid(0x99);
+        w.varlong(1);
+        w.nbt(&Tag::End);
+        w.nbt(&Tag::String("Pack".into()));
+        w.varint(inventory);
+        w.varint(upgrades);
+        w.varint(9);
+        w.nbt(&Tag::End);
+        w.data
+    }
+
+    #[test]
+    fn rejects_excess_equipment_slots_before_resizing() {
+        for (id, count) in [
+            ("accessories:original_menu", 4097),
+            ("accessories:original_menu", -1),
+            ("accessories:experimental_menu", 4092),
+        ] {
+            let mut w = Writer::new();
+            w.bool(false);
+            w.varint(count);
+            assert!(State::open(id, &w.data).unwrap().is_err());
+        }
+        let id = "sophisticatedbackpacks:backpack";
+        assert!(
+            State::open(id, &linked_backpack_extra(4096, 1))
+                .unwrap()
+                .is_err()
+        );
+        let mut state = State::open(id, &linked_backpack_extra(4095, 1))
+            .unwrap()
+            .unwrap();
+        assert_eq!(state.slot_count(), MAX_OWN_SLOTS);
+        assert_eq!(state.sync_contents_count(MAX_OWN_SLOTS + 37), None);
+        assert_eq!(state.slot_count(), MAX_OWN_SLOTS);
+    }
+
+    #[test]
+    fn pages_keep_backpack_and_player_slots_separate() {
+        let id = "sophisticatedbackpacks:backpack";
+        let mut state = State::open(id, &linked_backpack_extra(210, 4))
+            .unwrap()
+            .unwrap();
+        let player_top = state.slot_position(9).unwrap().1;
+        let all_slots = (0..36)
+            .chain((0..state.slot_count()).map(own_slot_id))
+            .collect::<Vec<_>>();
+        let mut seen = Vec::new();
+        for page in 0..=state.backpack_last_page() {
+            let mut visible = all_slots.clone();
+            state.filter_slots(&mut visible);
+            assert!(visible.starts_with(&(0..36).collect::<Vec<_>>()));
+            for slot in visible.into_iter().skip(36) {
+                let (x, y) = state.slot_position(slot).unwrap();
+                assert!(y + 16.0 <= player_top);
+                assert!(x + 16.0 <= BACKPACK_NEXT[0]);
+                seen.push(slot);
+            }
+            let [x, y, _, _] = BACKPACK_NEXT;
+            assert!(matches!(
+                state.click((x + 1.0, y + 1.0), 0, 1),
+                Action::Consumed
+            ));
+            assert_eq!(
+                state.backpack_page,
+                (page + 1).min(state.backpack_last_page())
+            );
+        }
+        assert_eq!(seen, all_slots[36..]);
+        assert_eq!(state.incoming_slot(209), Some(own_slot_id(209)));
+        assert_eq!(state.incoming_slot(248), Some(own_slot_id(212)));
+        assert_eq!(state.sync_contents_count(36 + 58), Some(58));
+        assert_eq!(state.backpack_page, 0);
+        assert_eq!(state.slot_position(own_slot_id(0)), Some((8.0, 18.0)));
+    }
 
     #[test]
     fn opens_all_seven_equipment_menus_and_handles_over_200_slots() {
         assert_eq!(IDS.len(), 7);
         for &id in &IDS {
-            let st = State::open(id, &[]).unwrap().unwrap();
+            let st = State::open(id, &fixture_extra(id).unwrap())
+                .unwrap()
+                .unwrap();
             for wire in 0..st.wire_slot_count() {
                 if let Some(internal) = st.incoming_slot(wire) {
                     assert!(st.slot_position(internal).is_some());
@@ -778,22 +983,31 @@ mod tests {
         assert_eq!(acc.incoming_slot(42 + (244 - 5)), Some(EXTRA_OWN_BASE + 44));
 
         // SophisticatedBackpacks block context + LinkedStorageSnapshot
-        let mut sb = Writer::new();
-        sb.u8(0); // block ctx
-        sb.i64(pack_block_pos([10, 64, 10]));
-        sb.bool(true); // snapshot
-        sb.uuid(0x99);
-        sb.varlong(1);
-        sb.nbt(&Tag::End);
-        sb.nbt(&Tag::String("Pack".into()));
-        sb.varint(54);
-        sb.varint(4);
-        sb.varint(9);
-        sb.nbt(&Tag::End);
-        let bp = State::open("sophisticatedbackpacks:backpack", &sb.data)
+        let bp = State::open(
+            "sophisticatedbackpacks:backpack",
+            &linked_backpack_extra(54, 4),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(bp.own_slots, 58);
+        let id = "sophisticatedbackpacks:backpack";
+        let mut held = State::open(id, &fixture_extra(id).unwrap())
             .unwrap()
             .unwrap();
-        assert_eq!(bp.own_slots, 58);
+        assert!(held.slot_locked(4));
+        assert!(!held.slot_locked(3));
+        let [x, y, _, _] = held.button_rect(0);
+        let Action::Send(channel, bytes) = held.click((x + 2.0, y + 2.0), 0, 1) else {
+            panic!("expected backpack settings action");
+        };
+        assert_eq!(channel, SB_SETTINGS_ACTION_CHANNEL);
+        let mut settings = Reader::new(&bytes);
+        assert!(settings.bool().unwrap());
+        assert_eq!(
+            settings.nbt().unwrap().get("action"),
+            Some(&Tag::String("openSettings".into()))
+        );
+        assert_eq!(settings.remaining(), 0);
 
         // Curios S->C page & icons & C->S button
         let mut cur = State::open("curios:curios_container", &[])
@@ -802,7 +1016,22 @@ mod tests {
         let mut pg = Writer::new();
         pg.i32(1);
         pg.i32(2);
-        assert!(cur.payload(CURIOS_SERVER_PAGE_CHANNEL, &pg.data).unwrap());
+        assert!(
+            !cur.payload(CURIOS_SERVER_PAGE_CHANNEL, &pg.data, 3)
+                .unwrap()
+        );
+        assert_eq!(cur.page, 0);
+        assert!(
+            cur.payload(CURIOS_SERVER_PAGE_CHANNEL, &pg.data, 1)
+                .unwrap()
+        );
+        assert_eq!(cur.page, 2);
+        let mut trailing = pg.data;
+        trailing.push(0);
+        assert!(
+            cur.payload(CURIOS_SERVER_PAGE_CHANNEL, &trailing, 1)
+                .is_err()
+        );
         assert_eq!(cur.page, 2);
 
         let r = cur.button_rect(1);

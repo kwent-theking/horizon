@@ -32,7 +32,7 @@ mod storage_menus;
 mod supplementaries;
 mod waystones;
 
-pub(super) use equipment_menus::{EXTRA_OWN_BASE, own_slot_id};
+pub(super) use equipment_menus::{own_slot_id, own_slot_index};
 
 pub(super) enum Menu {
     Storage(ae2::State),
@@ -53,6 +53,22 @@ pub(super) enum Menu {
 }
 
 impl Menu {
+    fn terminal(&self) -> Option<&ae2::State> {
+        match self {
+            Self::Storage(state) => Some(state),
+            Self::Ae2Extra(state) => state.terminal.as_ref(),
+            _ => None,
+        }
+    }
+
+    fn terminal_mut(&mut self) -> Option<&mut ae2::State> {
+        match self {
+            Self::Storage(state) => Some(state),
+            Self::Ae2Extra(state) => state.terminal.as_mut(),
+            _ => None,
+        }
+    }
+
     pub(super) fn open(
         id: &str,
         target: Option<[i32; 3]>,
@@ -248,7 +264,6 @@ impl Menu {
             Self::Ae2Machine(state) => state.set_toolbox_slot(slot),
             Self::Ae2Extra(state) => {
                 state.toolbox_slot = slot;
-                state.toolbox = state.variant.has_toolbox() && slot.is_some();
             }
             _ => {}
         }
@@ -298,6 +313,21 @@ impl Menu {
             Self::Ae2Extra(state) => state.slot_locked(internal),
             Self::StorageMenu(state) => state.slot_locked(internal),
             Self::Equipment(state) => state.slot_locked(internal),
+            _ => false,
+        }
+    }
+
+    fn hides_inventory(&self) -> bool {
+        match self {
+            Self::CbcFuze(_) => true,
+            Self::Ae2Machine(state) => !state.kind().has_inventory(),
+            Self::Ae2Extra(state) => state.hides_inventory(),
+            Self::Waystones(state) => state.hides_inventory(),
+            Self::Standard(state) => state.hides_player_inventory(),
+            Self::Create(state) => state.hides_inventory(),
+            Self::ComputerCraft(state) => state.hides_inventory(),
+            Self::StorageMenu(state) => state.hides_inventory(),
+            Self::Equipment(state) => state.hides_inventory(),
             _ => false,
         }
     }
@@ -499,21 +529,17 @@ impl Game<'_> {
     }
 
     pub(super) fn mod_menu_hides_inventory(&self) -> bool {
-        match self.mod_menu() {
-            Some(Menu::CbcFuze(_)) => true,
-            Some(Menu::Ae2Machine(state)) => !state.kind().has_inventory(),
-            Some(Menu::Ae2Extra(state)) => state.hides_inventory(),
-            Some(Menu::Waystones(state)) => state.hides_inventory(),
-            Some(Menu::Standard(state)) => state.hides_player_inventory(),
-            Some(Menu::Create(state)) => state.hides_inventory(),
-            Some(Menu::ComputerCraft(state)) => state.hides_inventory(),
-            Some(Menu::StorageMenu(state)) => state.hides_inventory(),
-            Some(Menu::Equipment(state)) => state.hides_inventory(),
-            _ => false,
-        }
+        self.mod_menu().is_some_and(Menu::hides_inventory)
     }
 
     pub(super) fn mod_menu_contains_extension(&self, point: (f32, f32)) -> bool {
+        if self
+            .mod_menu()
+            .and_then(Menu::terminal)
+            .is_some_and(|state| state.contains_extension(point))
+        {
+            return true;
+        }
         if matches!(self.mod_menu(), Some(Menu::CbcFuze(_))) {
             return cbc_fuzes::State::preview_at(point);
         }
@@ -539,20 +565,7 @@ impl Game<'_> {
         };
         let mut status = json!({ "id": id, "window": self.remote_menu_id() });
         match menu {
-            Menu::Storage(state) => {
-                let entries: Vec<_> = state
-                    .visible_entries()
-                    .map(|(_, e)| {
-                        json!({
-                            "resource": e.key.resource,
-                            "stored": e.stored,
-                            "craftable": e.craftable
-                        })
-                    })
-                    .collect();
-                status["storage_visible"] = json!(entries);
-                status["storage_diagnostics"] = json!(state.diagnostics());
-            }
+            Menu::Storage(_) => {}
             Menu::Ae2Machine(state) => status["ae2_machine"] = state.status(),
             Menu::Cooking(state, target) => {
                 status["cook_times"] = json!(state.cook_times());
@@ -570,14 +583,29 @@ impl Game<'_> {
             Menu::Ae2Extra(state) => status["ae2_extra"] = json!(state.variant.id()),
             Menu::ArcaneAnvil | Menu::Supplementaries(_) => {}
         }
+        if let Some(state) = menu.terminal() {
+            let entries: Vec<_> = state
+                .visible_entries()
+                .map(|(_, e)| {
+                    json!({
+                        "resource": e.key.resource,
+                        "stored": e.stored,
+                        "craftable": e.craftable
+                    })
+                })
+                .collect();
+            status["storage_visible"] = json!(entries);
+            status["storage_diagnostics"] = json!(state.diagnostics());
+        }
         status
     }
 
     pub(super) fn mod_menu_nodes(&self, (ox, oy): (f32, f32)) -> Vec<Node> {
+        let mut nodes = Vec::new();
         match self.mod_menu() {
             Some(Menu::CbcFuze(state)) => return state.nodes((ox, oy)),
             Some(Menu::Waystones(state)) => return state.nodes((ox, oy)),
-            Some(Menu::Ae2Extra(state)) => return state.nodes((ox, oy)),
+            Some(Menu::Ae2Extra(state)) => nodes = state.nodes((ox, oy)),
             Some(Menu::Standard(state)) => return state.nodes((ox, oy)),
             Some(Menu::Create(state)) => return state.nodes((ox, oy)),
             Some(Menu::ComputerCraft(state)) => return state.nodes((ox, oy)),
@@ -594,8 +622,8 @@ impl Game<'_> {
             }
             return state.nodes((ox, oy), self.has_shift_down() || self.has_control_down());
         }
-        let Some(Menu::Storage(state)) = self.mod_menu() else {
-            return Vec::new();
+        let Some(state) = self.mod_menu().and_then(Menu::terminal) else {
+            return nodes;
         };
         let [x, y, w, h] = ae2::SEARCH;
         let search = Node {
@@ -605,20 +633,18 @@ impl Game<'_> {
             rect: [ox + x, oy + y, w, h],
             enabled: true,
         };
-        std::iter::once(search)
-            .chain(
-                state
-                    .visible_entries()
-                    .enumerate()
-                    .map(|(index, ((x, y), entry))| Node {
-                        id: format!("ae2-entry-{index}"),
-                        kind: Kind::Button,
-                        label: Some(entry.key.name.clone()),
-                        rect: [ox + x, oy + y, 16.0, 16.0],
-                        enabled: true,
-                    }),
-            )
-            .collect()
+        nodes.extend(
+            std::iter::once(search).chain(state.visible_entries().enumerate().map(
+                |(index, ((x, y), entry))| Node {
+                    id: format!("ae2-entry-{index}"),
+                    kind: Kind::Button,
+                    label: Some(entry.key.name.clone()),
+                    rect: [ox + x, oy + y, 16.0, 16.0],
+                    enabled: true,
+                },
+            )),
+        );
+        nodes
     }
 
     fn cooking_pot_heated(&self, target: Option<[i32; 3]>) -> bool {
@@ -676,11 +702,6 @@ impl Game<'_> {
         match menu {
             Menu::Storage(state) => {
                 state.draw(batch, atlas, origin, &title);
-                for ((x, y), entry) in state.visible_entries() {
-                    if let Some(stack) = self.to_stack(&entry.key.item) {
-                        self.draw_item(batch, &stack, ox + x, oy + y);
-                    }
-                }
             }
             Menu::Ae2Machine(state) => {
                 state.draw(
@@ -772,9 +793,37 @@ impl Game<'_> {
             }
             Menu::Create(state) => state.draw(batch, atlas, origin, &title, self.cursor),
             Menu::ComputerCraft(state) => state.draw(batch, atlas, origin, &title, self.cursor),
-            Menu::StorageMenu(state) => state.draw(batch, atlas, origin, &title, self.cursor),
+            Menu::StorageMenu(state) => {
+                state.draw(batch, atlas, origin, &title, self.cursor);
+                for ((x, y), item, count) in state.visible_entries() {
+                    if let Some(stack) = self.to_stack(&Some(item.clone())) {
+                        self.draw_item_model(batch, &stack, ox + x, oy + y);
+                        self.draw_item_decorations(
+                            batch,
+                            &stack,
+                            ox + x,
+                            oy + y,
+                            Some(ae2::format_count(count, false)),
+                        );
+                    }
+                }
+            }
             Menu::Equipment(state) => state.draw(batch, atlas, origin, &title, self.cursor),
-            Menu::MagicTech(state) => state.draw(batch, atlas, origin, &title, self.cursor),
+            Menu::MagicTech(state) => {
+                state.draw(batch, atlas, origin, &title, self.cursor);
+                for (stack, x, y) in state.visible_trade_items() {
+                    if let Some(item) = self.to_stack(&Some(stack.clone())) {
+                        self.draw_item(batch, &item, ox + x, oy + y);
+                    }
+                }
+            }
+        }
+        if let Some(state) = menu.terminal() {
+            for ((x, y), entry) in state.visible_entries() {
+                if let Some(stack) = self.to_stack(&entry.key.item) {
+                    self.draw_item(batch, &stack, ox + x, oy + y);
+                }
+            }
         }
         if matches!(self.mod_menu(), Some(Menu::Cooking(..))) && self.slot_view(307).is_none() {
             farmers_delight::draw_empty_container_slot(batch, &self.gui.atlas, origin);
@@ -783,13 +832,15 @@ impl Game<'_> {
     }
 
     pub(super) fn draw_mod_menu_overlay(&self, batch: &mut HudBatch, origin: (f32, f32)) {
-        match self.mod_menu() {
-            Some(Menu::Storage(state)) => state.draw_overlay(
+        if let Some(state) = self.mod_menu().and_then(Menu::terminal) {
+            state.draw_overlay(
                 batch,
                 &self.gui.atlas,
                 origin,
                 (self.cursor.0 - origin.0, self.cursor.1 - origin.1),
-            ),
+            );
+        }
+        match self.mod_menu() {
             Some(Menu::Ae2Machine(state)) if self.carried.is_none() => {
                 let point = (self.cursor.0 - origin.0, self.cursor.1 - origin.1);
                 let slots = self.mod_menu_slots();
@@ -834,7 +885,7 @@ impl Game<'_> {
                 }
             }
             Some(Menu::Ae2Extra(state)) => {
-                if let Err(err) = state.payload(channel, bytes, |kind, reader| {
+                if let Err(err) = state.payload(id, channel, bytes, |kind, reader| {
                     self.decode_storage_key(kind, reader)
                 }) {
                     log::debug!("AE2 extra payload {channel}: {err}");
@@ -851,22 +902,28 @@ impl Game<'_> {
                 }
             }
             Some(Menu::ComputerCraft(state)) => {
-                if let Err(err) = state.payload(channel, bytes) {
+                if let Err(err) = state.payload(id, channel, bytes) {
                     log::debug!("ComputerCraft payload {channel}: {err}");
                 }
             }
             Some(Menu::StorageMenu(state)) => {
-                if let Err(err) = state.payload(channel, bytes) {
+                if let Err(err) = state.payload(channel, bytes, |stack| {
+                    self.to_stack(&Some(stack.clone()))
+                        .map(|item| self.pack.names.display_item(&item.item))
+                        .unwrap_or_else(|| format!("item {}", stack.item))
+                }) {
                     log::debug!("Storage menu payload {channel}: {err}");
+                } else if let Some(cursor) = state.take_cursor_update() {
+                    self.carried = self.to_stack(&cursor);
                 }
             }
             Some(Menu::Equipment(state)) => {
-                if let Err(err) = state.payload(channel, bytes) {
+                if let Err(err) = state.payload(channel, bytes, id) {
                     log::debug!("Equipment menu payload {channel}: {err}");
                 }
             }
             Some(Menu::MagicTech(state)) => {
-                if let Err(err) = state.payload(channel, bytes) {
+                if let Err(err) = state.payload(channel, bytes, id) {
                     log::debug!("Magic/tech menu payload {channel}: {err}");
                 }
             }
@@ -939,7 +996,13 @@ impl Game<'_> {
             && match self.mod_menu() {
                 Some(Menu::Storage(state)) => state.search_focused(),
                 Some(Menu::Ae2Machine(state)) => state.focused(),
-                Some(Menu::Ae2Extra(state)) => state.focused,
+                Some(Menu::Ae2Extra(state)) => {
+                    state.focused
+                        || state
+                            .terminal
+                            .as_ref()
+                            .is_some_and(|terminal| terminal.search_focused())
+                }
                 Some(Menu::Waystones(state)) => state.focused(),
                 Some(Menu::ComputerCraft(state)) => state.focused(),
                 Some(Menu::StorageMenu(state)) => state.focused(),
@@ -957,7 +1020,15 @@ impl Game<'_> {
                 let action = state.input(text, id);
                 self.send_storage_action(action);
             }
-            Some(Menu::Ae2Extra(state)) => state.push_text(text),
+            Some(Menu::Ae2Extra(state)) => {
+                if state.focused {
+                    state.push_text(text);
+                } else if text.chars().all(|character| !character.is_control()) {
+                    if let Some(terminal) = state.terminal.as_mut() {
+                        terminal.push_search(text);
+                    }
+                }
+            }
             Some(Menu::Waystones(state)) => state.push_search(text),
             Some(Menu::ComputerCraft(state)) => {
                 let action = state.push_text(text, id);
@@ -981,7 +1052,9 @@ impl Game<'_> {
         let id = self.remote_menu_id();
         if let Some(Menu::Ae2Extra(state)) = self.mod_menu_mut() {
             let action = state.key(key, id);
-            return self.send_storage_action(action);
+            if self.send_storage_action(action) {
+                return true;
+            }
         }
         if let Some(Menu::ComputerCraft(state)) = self.mod_menu_mut() {
             let action = state.key(key, id);
@@ -998,7 +1071,7 @@ impl Game<'_> {
             let action = state.key(key, control, id);
             return self.send_storage_action(action);
         }
-        let Some(Menu::Storage(state)) = self.mod_menu_mut() else {
+        let Some(state) = self.mod_menu_mut().and_then(Menu::terminal_mut) else {
             return false;
         };
         match key {
@@ -1011,6 +1084,18 @@ impl Game<'_> {
             _ => {}
         }
         true
+    }
+
+    pub(super) fn mod_menu_key_release(&mut self, key: KeyCode) -> bool {
+        if self.screen != Screen::Inventory {
+            return false;
+        }
+        let id = self.remote_menu_id();
+        if let Some(Menu::ComputerCraft(state)) = self.mod_menu_mut() {
+            let action = state.key_release(key, id);
+            return self.handle_cc_action(action);
+        }
+        false
     }
 
     fn mod_menu_mouse(&self) -> Option<(f32, f32)> {
@@ -1065,9 +1150,16 @@ impl Game<'_> {
         }
     }
 
+    pub(super) fn open_mod_menu(&self) {
+        if let Some(Menu::StorageMenu(state)) = self.mod_menu() {
+            self.handle_storage_menu_action(state.open_action());
+        }
+    }
+
     fn handle_equipment_action(&self, action: equipment_menus::Action) -> bool {
         match action {
             equipment_menus::Action::Ignored => false,
+            equipment_menus::Action::Consumed => true,
             equipment_menus::Action::Send(channel, data) => {
                 self.send_storage_action(ae2::Click::Send(channel, data))
             }
@@ -1078,6 +1170,7 @@ impl Game<'_> {
     fn handle_magic_tech_action(&self, action: magic_tech_menus::Action) -> bool {
         match action {
             magic_tech_menus::Action::Ignored => false,
+            magic_tech_menus::Action::Consumed => true,
             magic_tech_menus::Action::Send(channel, data) => {
                 self.send_storage_action(ae2::Click::Send(channel, data))
             }
@@ -1116,7 +1209,9 @@ impl Game<'_> {
         let id = self.remote_menu_id();
         if let Some(Menu::Ae2Extra(state)) = self.mod_menu_mut() {
             let action = state.click(pos, button, id);
-            return self.send_storage_action(action);
+            if self.send_storage_action(action) {
+                return true;
+            }
         }
         if let Some(Menu::Standard(state)) = self.mod_menu()
             && let Some(btn_id) = state.click_button(pos, button)
@@ -1131,8 +1226,14 @@ impl Game<'_> {
             let action = state.click(pos, button, id);
             return self.handle_cc_action(action);
         }
+        let (shift, control, space, carried) = (
+            self.has_shift_down(),
+            self.has_control_down(),
+            self.physical_keys.contains(&KeyCode::Space),
+            self.carried.is_some(),
+        );
         if let Some(Menu::StorageMenu(state)) = self.mod_menu_mut() {
-            let action = state.click(pos, button);
+            let action = state.click(pos, button, shift, control, space, carried);
             return self.handle_storage_menu_action(action);
         }
         if let Some(Menu::Equipment(state)) = self.mod_menu_mut() {
@@ -1157,7 +1258,7 @@ impl Game<'_> {
             let action = state.click(pos, button, alternate, id);
             return self.send_storage_action(action);
         }
-        let Some(Menu::Storage(state)) = self.mod_menu_mut() else {
+        let Some(state) = self.mod_menu_mut().and_then(Menu::terminal_mut) else {
             return false;
         };
         let action = state.click(pos, button, shift, space, carried, creative, id);
@@ -1165,24 +1266,46 @@ impl Game<'_> {
     }
 
     pub(super) fn mod_menu_drag(&mut self) {
-        if let Some((_, y)) = self.mod_menu_mouse()
-            && let Some(Menu::Storage(state)) = self.mod_menu_mut()
-        {
-            state.drag_scrollbar(y);
+        let Some(pos) = self.mod_menu_mouse() else {
+            return;
+        };
+        let id = self.remote_menu_id();
+        if let Some(Menu::ComputerCraft(state)) = self.mod_menu_mut() {
+            let action = state.mouse_drag(pos, id);
+            self.handle_cc_action(action);
+            return;
+        }
+        if let Some(state) = self.mod_menu_mut().and_then(Menu::terminal_mut) {
+            state.drag_scrollbar(pos.1);
         }
     }
 
-    pub(super) fn mod_menu_release(&mut self) {
-        if let Some(Menu::Storage(state)) = self.mod_menu_mut() {
+    pub(super) fn mod_menu_release(&mut self, button: u8) -> bool {
+        let id = self.remote_menu_id();
+        if let Some(pos) = self.mod_menu_mouse()
+            && let Some(Menu::ComputerCraft(state)) = self.mod_menu_mut()
+        {
+            let action = state.mouse_release(pos, button, id);
+            return self.handle_cc_action(action);
+        }
+        if let Some(state) = self.mod_menu_mut().and_then(Menu::terminal_mut) {
             state.release_scrollbar();
         }
+        false
     }
 
     pub(super) fn mod_menu_scroll(&mut self, delta: f32) -> bool {
         let Some(pos) = self.mod_menu_mouse() else {
             return false;
         };
+        let id = self.remote_menu_id();
+        if let Some(Menu::ComputerCraft(state)) = self.mod_menu() {
+            return self.handle_cc_action(state.wheel(pos, delta, id));
+        }
         if let Some(Menu::Waystones(state)) = self.mod_menu_mut() {
+            return state.wheel(pos, delta);
+        }
+        if let Some(Menu::StorageMenu(state)) = self.mod_menu_mut() {
             return state.wheel(pos, delta);
         }
         let shift = self.has_shift_down();
@@ -1190,7 +1313,7 @@ impl Game<'_> {
             return state.scroll(pos, delta, shift);
         }
         let id = self.remote_menu_id();
-        let Some(Menu::Storage(state)) = self.mod_menu_mut() else {
+        let Some(state) = self.mod_menu_mut().and_then(Menu::terminal_mut) else {
             return false;
         };
         let action = state.wheel(pos, delta.round().clamp(-8.0, 8.0) as i32, shift, id);
@@ -1745,6 +1868,41 @@ mod tests {
     }
 
     #[test]
+    fn generic_menu_slots_above_two_hundred_avoid_equipment_ids() {
+        let menu = "horizon:genericall_252";
+        for index in [199, 200, 204, 251] {
+            let local = own_slot_id(index);
+            assert_eq!(own_slot_index(local), Some(index));
+            assert_eq!(Game::menu_slot_index(menu, local), Some(index));
+        }
+        assert_eq!(Game::menu_slot_index(menu, 504), None);
+        assert_eq!(Game::menu_slot_index(menu, own_slot_id(252)), None);
+    }
+
+    #[test]
+    fn ae2_extra_toolbox_location_preserves_the_server_confirmed_layout() {
+        let id = ae2_extra::CRAFTING_TERM_ID;
+        let extra = ae2_extra::fixture_extra(id).unwrap();
+        let without_toolbox = Menu::open(id, None, &extra, None).unwrap();
+        let mut menu = Menu::open(id, None, &extra, Some(0)).unwrap();
+        let count = without_toolbox.wire_slot_count();
+        assert_eq!(
+            menu.sync_contents_count(count),
+            Some(without_toolbox.slot_count())
+        );
+        menu.set_toolbox_slot(Some(4));
+        assert_eq!(menu.slot_count(), without_toolbox.slot_count());
+        assert_eq!(menu.wire_slot_count(), count);
+        for wire in 0..count {
+            assert_eq!(
+                menu.incoming_slot(id, wire),
+                without_toolbox.incoming_slot(id, wire)
+            );
+        }
+        assert!(menu.slot_locked(4));
+    }
+
+    #[test]
     fn ae2_fixed_machines_use_wire_hotbar_first_and_priority_has_no_inventory() {
         for (id, own) in [
             ("ae2:drive", 10),
@@ -1883,6 +2041,17 @@ mod tests {
     }
 
     fn completeness_extra_for(id: &str) -> Vec<u8> {
+        if let Some(extra) = equipment_menus::fixture_extra(id)
+            .or_else(|| magic_tech_menus::fixture_extra(id))
+            .or_else(|| standard::fixture_extra(id))
+            .or_else(|| ae2_extra::fixture_extra(id))
+            .or_else(|| computercraft::fixture_extra(id))
+            .or_else(|| create_menus::fixture_extra(id))
+            .or_else(|| waystones::fixture_extra(id))
+            .or_else(|| storage_menus::fixture_extra(id))
+        {
+            return extra;
+        }
         let mut w = Writer::new();
         match id {
             "ae2:priority" => {
@@ -1902,6 +2071,16 @@ mod tests {
             }
             "titanium:addon_container" => {
                 w.string("empty");
+            }
+            "kubejs:menu" => {
+                for value in [176, 166, 8, 6] {
+                    w.i16(value);
+                }
+                for value in [27, 9, 3] {
+                    w.u8(value);
+                }
+                w.i16(8);
+                w.i16(102);
             }
             _ if id.starts_with("ae2:") => {}
             "createbigcannons:set_timed_fuze"
@@ -2130,8 +2309,6 @@ mod tests {
                     );
                 }
             }
-            let _ = menu.status();
-            let _ = menu.nodes((0.0, 0.0));
         }
     }
 

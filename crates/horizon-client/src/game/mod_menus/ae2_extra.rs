@@ -1,7 +1,7 @@
 //! Remaining Applied Energistics 2 menus: bus/interface/pattern configuration,
 //! pattern encoding & access terminals, autocrafting flow, and network status.
 
-use super::ae2::{Click, Key, inventory_locator_slot};
+use super::ae2::{self, Click, Key, inventory_locator_slot};
 use super::ae2_machines::{contains, recessed_panel};
 use horizon_client::{
     hud::{HudAtlas, HudBatch},
@@ -73,6 +73,7 @@ const AE2_LINK_STATUS: &str = "ae2:set_link_status";
 pub(super) const CONFIRM_AUTO_CRAFT_CHANNEL: &str = "ae2:confirm_auto_craft";
 pub(super) const QUICK_MOVE_PATTERN_CHANNEL: &str = "ae2:quick_move_pattern";
 pub(super) const SWAP_SLOTS_CHANNEL: &str = "ae2:swap_slots";
+const AMOUNT_FIELD: [f32; 4] = [8.0, 42.0, 88.0, 16.0];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Variant {
@@ -215,15 +216,14 @@ impl Variant {
 
     pub(super) fn size(self) -> (f32, f32) {
         match self {
-            Self::PatternTerm => (246.0, 240.0),
+            Self::PatternTerm => (414.0, 296.0),
             Self::CellWorkbench
             | Self::ImportBus
             | Self::ExportBus
             | Self::StorageBus
             | Self::FormationPlane => (210.0, 256.0),
-            Self::CraftingTerm | Self::WirelessCraftingTerm | Self::PatternAccessTerm => {
-                (210.0, 222.0)
-            }
+            Self::CraftingTerm | Self::WirelessCraftingTerm => (258.0, 222.0),
+            Self::PatternAccessTerm => (210.0, 222.0),
             Self::Interface | Self::PatternProvider => (210.0, 200.0),
             Self::CraftConfirm
             | Self::CraftingCpu
@@ -250,9 +250,9 @@ pub(super) struct NetworkGroupSummary {
     pub(super) count: i32,
 }
 
-#[derive(Clone, Debug)]
 pub(super) struct State {
     pub(super) variant: Variant,
+    pub(super) terminal: Option<ae2::State>,
     pub(super) toolbox: bool,
     pub(super) toolbox_slot: Option<usize>,
     pub(super) held_slot: Option<usize>,
@@ -275,6 +275,16 @@ impl State {
         extra: &[u8],
         toolbox_slot: Option<usize>,
     ) -> Result<Self> {
+        let terminal = match variant {
+            Variant::CraftingTerm | Variant::PatternTerm => Some(ae2::State::embedded(
+                ae2::Variant::Wired,
+                variant == Variant::PatternTerm,
+            )),
+            Variant::WirelessCraftingTerm => {
+                Some(ae2::State::embedded(ae2::Variant::Wireless, false))
+            }
+            _ => None,
+        };
         let mut reader = Reader::new(extra);
         let held_slot = if !extra.is_empty() {
             let class_key = reader.string(256)?;
@@ -287,9 +297,8 @@ impl State {
                     let _side = reader.varint()?;
                 }
                 "appeng.menu.locator.InventoryItemLocator" => {
-                    let slot = reader.i32()?;
-                    let _ = skip_block_hit_result(&mut reader)?;
-                    let _ = slot;
+                    reader.i32()?;
+                    skip_block_hit_result(&mut reader)?;
                 }
                 "appeng.menu.locator.CuriosItemLocator" => {
                     let _ident = reader.string(256)?;
@@ -334,6 +343,7 @@ impl State {
             let held = inventory_locator_slot(extra);
             return Ok(Self {
                 variant,
+                terminal,
                 toolbox: variant.has_toolbox() && toolbox_slot.is_some(),
                 toolbox_slot,
                 held_slot: held,
@@ -355,6 +365,7 @@ impl State {
 
         Ok(Self {
             variant,
+            terminal,
             toolbox: variant.has_toolbox() && toolbox_slot.is_some(),
             toolbox_slot,
             held_slot,
@@ -443,12 +454,18 @@ impl State {
         if own >= self.slot_count() {
             return None;
         }
-        if self.variant == Variant::CraftAmount || self.variant == Variant::SetStockAmount {
-            return Some((34.0, 53.0));
+        if matches!(self.variant, Variant::CraftAmount | Variant::SetStockAmount) {
+            return Some((34.0, 70.0));
         }
+        let (columns, top) = match self.variant {
+            Variant::PatternTerm => (18, 62.0),
+            Variant::CraftingTerm | Variant::WirelessCraftingTerm => (9, 62.0),
+            Variant::StorageLevelEmitter | Variant::EnergyLevelEmitter => (9, 62.0),
+            _ => (9, 18.0),
+        };
         Some((
-            8.0 + (own % 9) as f32 * 18.0,
-            18.0 + (own / 9) as f32 * 18.0,
+            8.0 + (own % columns) as f32 * 18.0,
+            top + (own / columns) as f32 * 18.0,
         ))
     }
 
@@ -516,6 +533,7 @@ impl State {
             Variant::StorageLevelEmitter | Variant::EnergyLevelEmitter => {
                 &[("setReportingValue", "Apply")]
             }
+            Variant::CraftAmount => &[("confirm", "Next")],
             Variant::SetStockAmount => &[("setStockAmount", "Confirm")],
             _ => &[],
         }
@@ -526,18 +544,21 @@ impl State {
         [w - 78.0, 20.0 + index as f32 * 18.0, 70.0, 15.0]
     }
 
-    pub(super) fn click(&mut self, point: (f32, f32), button: u8, container_id: i32) -> Click {
-        if button != 0 {
-            return Click::Ignored;
-        }
-        if matches!(
+    fn has_amount_field(&self) -> bool {
+        matches!(
             self.variant,
             Variant::CraftAmount
                 | Variant::SetStockAmount
                 | Variant::StorageLevelEmitter
                 | Variant::EnergyLevelEmitter
-        ) && contains([34.0, 24.0, 108.0, 16.0], point)
-        {
+        )
+    }
+
+    pub(super) fn click(&mut self, point: (f32, f32), button: u8, container_id: i32) -> Click {
+        if button != 0 {
+            return Click::Ignored;
+        }
+        if self.has_amount_field() && contains(AMOUNT_FIELD, point) {
             self.focused = true;
             return Click::Consumed;
         }
@@ -557,19 +578,21 @@ impl State {
                 return gui_action_opt(container_id, action, json_arg);
             }
         }
-        if self.variant == Variant::CraftAmount && contains([120.0, 53.0, 48.0, 16.0], point) {
-            let amt = self.amount_input.parse::<i32>().unwrap_or(1).max(1);
-            return Self::confirm_auto_craft_payload(amt, false, false);
-        }
         Click::Ignored
     }
 
     pub(super) fn payload(
         &mut self,
+        window: i32,
         channel: &str,
         bytes: &[u8],
         mut decode_key: impl FnMut(i32, &mut Reader<'_>) -> Result<Key>,
     ) -> Result<bool> {
+        if let Some(terminal) = self.terminal.as_mut()
+            && terminal.apply_payload(window, channel, bytes, &mut decode_key)?
+        {
+            return Ok(true);
+        }
         match channel {
             CLEAR_PATTERN_ACCESS_CHANNEL => {
                 if !bytes.is_empty() {
@@ -617,7 +640,7 @@ impl State {
             }
             CRAFT_CONFIRM_PLAN_CHANNEL => {
                 let mut r = Reader::new(bytes);
-                self.plan_bytes = r.varlong()?;
+                let plan_bytes = r.varlong()?;
                 let _limited = r.bool()?;
                 let entries = r.count(r.remaining())?;
                 for _ in 0..entries {
@@ -630,17 +653,19 @@ impl State {
                 if r.remaining() != 0 {
                     return Err(Error::new("trailing craft_confirm_plan bytes"));
                 }
+                self.plan_bytes = plan_bytes;
                 Ok(true)
             }
             CRAFTING_STATUS_CHANNEL => {
                 let mut r = Reader::new(bytes);
-                let _container_id = r.i32()?;
+                if r.i32()? != window {
+                    return Ok(false);
+                }
                 let _full = r.bool()?;
                 let _elapsed = r.varlong()?;
-                let _total_items = r.varlong()?;
                 let _remaining_items = r.varlong()?;
+                let _start_items = r.varlong()?;
                 let entries = r.count(r.remaining())?;
-                self.status_entries = entries;
                 for _ in 0..entries {
                     let _serial = r.varlong()?;
                     let _active = r.varlong()?;
@@ -655,6 +680,7 @@ impl State {
                 if r.remaining() != 0 {
                     return Err(Error::new("trailing crafting_status bytes"));
                 }
+                self.status_entries = entries;
                 Ok(true)
             }
             CRAFTING_JOB_STATUS_CHANNEL => {
@@ -674,19 +700,19 @@ impl State {
                 let mut r = Reader::new(bytes);
                 let _average_power_injection = r.f64()?;
                 let _power_usage = r.f64()?;
-                self.stored_power = r.f64()?;
-                self.max_power = r.f64()?;
+                let stored_power = r.f64()?;
+                let max_power = r.f64()?;
                 let _channel_power = r.f64()?;
                 let _channels_used = r.varint()?;
                 let groups = r.count(r.remaining())?;
-                self.network_groups.clear();
+                let mut network_groups = Vec::with_capacity(groups);
                 for _ in 0..groups {
                     let _display = decode_key(0, &mut r)?;
                     let missing_channel = r.bool()?;
                     let idle_power = r.f64()?;
                     let generation = r.f64()?;
                     let count = r.varint()?;
-                    self.network_groups.push(NetworkGroupSummary {
+                    network_groups.push(NetworkGroupSummary {
                         missing_channel,
                         idle_power,
                         generation,
@@ -696,17 +722,21 @@ impl State {
                 if r.remaining() != 0 {
                     return Err(Error::new("trailing network_status bytes"));
                 }
+                self.network_groups = network_groups;
+                self.stored_power = stored_power;
+                self.max_power = max_power;
                 Ok(true)
             }
             AE2_LINK_STATUS => {
                 let mut r = Reader::new(bytes);
-                self.link_connected = r.bool()?;
+                let connected = r.bool()?;
                 if r.bool()? {
                     let _ = r.nbt()?;
                 }
                 if r.remaining() != 0 {
                     return Err(Error::new("trailing link status bytes"));
                 }
+                self.link_connected = connected;
                 Ok(true)
             }
             AE2_CONFIG_VALUE => {
@@ -720,11 +750,34 @@ impl State {
             }
             "ae2:" => {
                 let mut r = Reader::new(bytes);
-                let _window = r.varint()?;
+                if r.varint()? != window {
+                    return Ok(false);
+                }
                 let len = r.count(bytes.len())?;
-                let _fields = r.bytes(len)?;
+                let mut fields = Reader::new(r.bytes(len)?);
                 if r.remaining() != 0 {
                     return Err(Error::new("trailing ae2 gui sync bytes"));
+                }
+                if self.variant == Variant::SetStockAmount {
+                    let mut initial = None;
+                    loop {
+                        match fields.i16()? {
+                            -1 => break,
+                            1 => initial = Some(fields.i32()?),
+                            2 => {
+                                fields.i32()?;
+                            }
+                            id => return Err(Error::new(format!("unknown AE2 stock field {id}"))),
+                        }
+                    }
+                    if fields.remaining() != 0 {
+                        return Err(Error::new("trailing AE2 stock fields"));
+                    }
+                    if let Some(amount) = initial.filter(|&amount| amount >= 0)
+                        && !self.focused
+                    {
+                        self.amount_input = amount.to_string();
+                    }
                 }
                 Ok(true)
             }
@@ -766,15 +819,24 @@ impl State {
     }
 
     pub(super) fn push_text(&mut self, text: &str) {
+        let digits = if matches!(
+            self.variant,
+            Variant::StorageLevelEmitter | Variant::EnergyLevelEmitter
+        ) {
+            19
+        } else {
+            10
+        };
         for ch in text.chars().filter(|c| c.is_ascii_digit()) {
-            if self.amount_input.len() < 10 {
+            if self.amount_input.len() < digits {
                 self.amount_input.push(ch);
             }
         }
     }
 
     pub(super) fn nodes(&self, (ox, oy): (f32, f32)) -> Vec<Node> {
-        self.action_buttons()
+        let mut nodes: Vec<Node> = self
+            .action_buttons()
             .iter()
             .enumerate()
             .map(|(idx, (action, label))| {
@@ -787,7 +849,18 @@ impl State {
                     enabled: true,
                 }
             })
-            .collect()
+            .collect();
+        if self.has_amount_field() {
+            let [x, y, w, h] = AMOUNT_FIELD;
+            nodes.push(Node {
+                id: format!("{}-amount", self.variant.id()),
+                kind: Kind::Field,
+                label: Some("Amount".into()),
+                rect: [ox + x, oy + y, w, h],
+                enabled: true,
+            });
+        }
+        nodes
     }
 
     pub(super) fn draw(
@@ -805,7 +878,26 @@ impl State {
         } else {
             title
         };
-        batch.text(atlas, heading, ox + 8.0, oy + 6.0, 0xff404040, false);
+        if let Some(terminal) = &self.terminal {
+            terminal.draw_embedded(batch, atlas, (ox, oy), heading);
+        } else {
+            batch.text(atlas, heading, ox + 8.0, oy + 6.0, 0xff404040, false);
+        }
+        if self.has_amount_field() {
+            let [x, y, w, h] = AMOUNT_FIELD;
+            recessed_panel(batch, atlas, [ox + x, oy + y, w, h], 0xff242424);
+            let start = batch.vertices.len();
+            let shift = (HudBatch::text_width(atlas, &self.amount_input) - w + 8.0).max(0.0);
+            batch.text(
+                atlas,
+                &self.amount_input,
+                ox + x + 4.0 - shift,
+                oy + y + 4.0,
+                u32::MAX,
+                false,
+            );
+            batch.clip_since(start, ox + x + 2.0, oy + y, ox + x + w - 2.0, oy + y + h);
+        }
         let point = (cursor.0 - ox, cursor.1 - oy);
         for (idx, (_, label)) in self.action_buttons().iter().enumerate() {
             let rect @ [x, y, bw, bh] = self.button_rect(idx);
@@ -845,6 +937,11 @@ fn skip_block_hit_result(reader: &mut Reader<'_>) -> Result<()> {
 }
 
 #[cfg(test)]
+pub(super) fn fixture_extra(id: &str) -> Option<Vec<u8>> {
+    Variant::from_id(id).map(tests::open_extra)
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use horizon_protocol::buf::pack_block_pos;
@@ -858,43 +955,139 @@ mod tests {
         w.data
     }
 
+    pub(super) fn open_extra(v: Variant) -> Vec<u8> {
+        match v {
+            Variant::EnergyLevelEmitter => {
+                let mut w = Writer::new();
+                w.bytes(&block_locator());
+                w.varlong(1024);
+                w.data
+            }
+            Variant::StorageLevelEmitter => {
+                let mut w = Writer::new();
+                w.bytes(&block_locator());
+                w.bool(true);
+                w.varint(0); // Item key type.
+                w.varint(1); // Item stack count.
+                w.varint(4); // Registry ID.
+                w.varint(0);
+                w.varint(0);
+                w.varlong(64); // Stored amount.
+                w.varlong(128); // Reporting value.
+                w.data
+            }
+            Variant::WirelessCraftingTerm => {
+                let mut w = Writer::new();
+                w.string("appeng.menu.locator.InventoryItemLocator");
+                w.i32(3);
+                w.bool(false);
+                w.bool(false);
+                w.data
+            }
+            _ => block_locator(),
+        }
+    }
+
     #[test]
     fn opens_all_twenty_ae2_extra_variants_and_maps_slots() {
         for &id in &IDS {
             let v = Variant::from_id(id).unwrap();
             assert_eq!(v.id(), id);
-            let extra = match v {
-                Variant::EnergyLevelEmitter => {
-                    let mut w = Writer::new();
-                    w.bytes(&block_locator());
-                    w.varlong(1024);
-                    w.data
-                }
-                Variant::StorageLevelEmitter => {
-                    let mut w = Writer::new();
-                    w.bytes(&block_locator());
-                    w.bool(true);
-                    w.varint(0);
-                    w.varint(0); // empty slot
-                    w.varlong(64); // stored amt
-                    w.varlong(128); // reporting value
-                    w.data
-                }
-                _ => block_locator(),
-            };
-            let mut st = State::open(v, &extra, Some(2)).unwrap();
+            let mut st = State::open(v, &open_extra(v), Some(2)).unwrap();
             let own = st.before_player();
             if v.has_player_inv() {
-                assert_eq!(st.incoming_slot(own), Some(9));
+                assert_eq!(st.incoming_slot(own), Some(0));
                 assert_eq!(st.outgoing_slot(35), Some(own + 35));
             }
             if v.has_toolbox() {
                 let with_tb = st.wire_slot_count();
-                assert_eq!(st.sync_contents_count(with_tb), Some(own + TOOLBOX_SLOTS));
+                let own_with_toolbox = st.slot_count();
+                assert_eq!(st.sync_contents_count(with_tb), Some(own_with_toolbox));
+                assert_eq!(
+                    st.sync_contents_count(with_tb - TOOLBOX_SLOTS),
+                    Some(own_with_toolbox - TOOLBOX_SLOTS)
+                );
+                assert!(!st.toolbox);
+                assert_eq!(st.sync_contents_count(with_tb), Some(own_with_toolbox));
                 assert!(st.toolbox);
             }
             assert!(st.slot_count() <= 200);
             let _ = st.nodes((10.0, 20.0));
+        }
+    }
+
+    #[test]
+    fn crafting_terminals_search_and_act_on_the_shared_me_inventory() {
+        for variant in [
+            Variant::CraftingTerm,
+            Variant::WirelessCraftingTerm,
+            Variant::PatternTerm,
+        ] {
+            let mut state = State::open(variant, &open_extra(variant), None).unwrap();
+            let first_player = state.before_player();
+            assert_eq!(state.incoming_slot(first_player), Some(0));
+            assert_eq!(state.outgoing_slot(35), Some(first_player + 35));
+
+            let mut data = Writer::new();
+            data.varint(12);
+            data.bool(true);
+            data.varint(1);
+            data.varlong(302);
+            data.bool(true);
+            data.varint(0);
+            for field in [1, 4, 0, 0] {
+                data.varint(field);
+            }
+            data.varlong(0);
+            data.varlong(0);
+            data.bool(true);
+            let decode_key = |kind, reader: &mut Reader<'_>| {
+                assert_eq!(kind, 0);
+                Ok(Key {
+                    name: "Cobblestone".into(),
+                    resource: "minecraft:cobblestone".into(),
+                    item: decode_slot_767(reader)?,
+                })
+            };
+            assert!(
+                !state
+                    .payload(11, "ae2:me_inventory_update", &data.data, decode_key)
+                    .unwrap()
+            );
+            assert!(
+                state
+                    .payload(12, "ae2:set_link_status", &[1, 0], |_, _| unreachable!())
+                    .unwrap()
+            );
+            assert!(
+                state
+                    .payload(12, "ae2:me_inventory_update", &data.data, decode_key)
+                    .unwrap()
+            );
+            let terminal = state.terminal.as_mut().unwrap();
+            assert_eq!(terminal.visible_entries().count(), 1);
+
+            let [x, y, _, _] = ae2::SEARCH;
+            assert!(matches!(
+                terminal.click((x + 1.0, y + 1.0), 0, false, false, false, false, 12),
+                Click::Consumed
+            ));
+            assert!(terminal.search_focused());
+            terminal.push_search("dirt");
+            assert_eq!(terminal.visible_entries().count(), 0);
+            terminal.clear_search();
+            terminal.push_search("cobble");
+            let (entry, _) = terminal.visible_entries().next().unwrap();
+            let Click::Send("ae2:me_interaction", packet) =
+                terminal.click(entry, 0, false, false, false, false, 12)
+            else {
+                panic!("expected autocraft from an unstocked craftable entry");
+            };
+            let mut reader = Reader::new(&packet);
+            assert_eq!(reader.i32().unwrap(), 12);
+            assert_eq!(reader.varlong().unwrap(), 302);
+            assert_eq!(reader.varint().unwrap(), 18);
+            assert_eq!(reader.remaining(), 0);
         }
     }
 
@@ -938,15 +1131,12 @@ mod tests {
         pa.i16(0);
         pa.varint(0);
         assert!(
-            st.payload(PATTERN_ACCESS_CHANNEL, &pa.data, |_, _| Ok(Key {
-                label: "x".into(),
-                amount: 1
-            }))
-            .unwrap()
+            st.payload(4, PATTERN_ACCESS_CHANNEL, &pa.data, |_, _| unreachable!())
+                .unwrap()
         );
         assert_eq!(st.pattern_groups.len(), 1);
         assert!(
-            st.payload(CLEAR_PATTERN_ACCESS_CHANNEL, &[], |_, _| unreachable!())
+            st.payload(4, CLEAR_PATTERN_ACCESS_CHANNEL, &[], |_, _| unreachable!())
                 .unwrap()
         );
         assert!(st.pattern_groups.is_empty());
@@ -966,7 +1156,7 @@ mod tests {
         cs.bool(false);
         cs.bool(true); // suspended
         assert!(
-            st.payload(CRAFTING_STATUS_CHANNEL, &cs.data, |_, _| unreachable!())
+            st.payload(4, CRAFTING_STATUS_CHANNEL, &cs.data, |_, _| unreachable!())
                 .unwrap()
         );
         assert_eq!(st.status_entries, 1);
@@ -980,16 +1170,23 @@ mod tests {
         ns.f64(1.5);
         ns.varint(3);
         ns.varint(1);
+        ns.varint(1);
+        ns.varint(4);
+        ns.varint(0);
         ns.varint(0);
         ns.bool(false);
         ns.f64(0.5);
         ns.f64(0.0);
         ns.varint(4);
         assert!(
-            st.payload(NETWORK_STATUS_CHANNEL, &ns.data, |_, _| Ok(Key {
-                label: "k".into(),
-                amount: 1
-            }))
+            st.payload(4, NETWORK_STATUS_CHANNEL, &ns.data, |kind, reader| {
+                assert_eq!(kind, 0);
+                Ok(Key {
+                    name: "k".into(),
+                    resource: "minecraft:stone".into(),
+                    item: decode_slot_767(reader)?,
+                })
+            })
             .unwrap()
         );
         assert_eq!(st.network_groups.len(), 1);
@@ -998,11 +1195,15 @@ mod tests {
         let mut gs = Writer::new();
         gs.varint(4);
         gs.byte_array(&[0xff, 0xff]);
-        assert!(st.payload("ae2:", &gs.data, |_, _| unreachable!()).unwrap());
+        assert!(
+            st.payload(4, "ae2:", &gs.data, |_, _| unreachable!())
+                .unwrap()
+        );
 
         // Truncated/trailing rejection
         assert!(
             st.payload(
+                4,
                 CRAFTING_STATUS_CHANNEL,
                 &cs.data[..cs.data.len() - 1],
                 |_, _| unreachable!()
@@ -1010,7 +1211,7 @@ mod tests {
             .is_err()
         );
         assert!(
-            st.payload(CLEAR_PATTERN_ACCESS_CHANNEL, &[1], |_, _| unreachable!())
+            st.payload(4, CLEAR_PATTERN_ACCESS_CHANNEL, &[1], |_, _| unreachable!())
                 .is_err()
         );
     }

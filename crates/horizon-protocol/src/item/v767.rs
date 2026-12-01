@@ -1638,6 +1638,8 @@ mod tests {
 
     #[test]
     fn skips_remaining_ae2_components_without_losing_alignment() {
+        use horizon_world::nbt::Tag;
+
         let mut w = Writer::new();
         w.bool(true);
         w.varint(0); // ae2:i

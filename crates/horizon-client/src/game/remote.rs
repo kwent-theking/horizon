@@ -203,6 +203,7 @@ pub(super) struct Remote {
     /// The open menu's title as the server named it, with its styles.
     pub(super) menu_title: Option<horizon_client::text::Text>,
     state_id: i32,
+    inventory_state_id: i32,
     use_target: Option<[i32; 3]>,
     entities: HashMap<i32, Tracked>,
     pub(super) create_contraptions: super::create_contraption::State,
@@ -669,6 +670,7 @@ impl Game<'_> {
             mod_menu: None,
             menu_title: None,
             state_id: 0,
+            inventory_state_id: 0,
             use_target: None,
             entities: HashMap::new(),
             create_contraptions: Default::default(),
@@ -2292,7 +2294,9 @@ impl Game<'_> {
             m if super::mod_menus::Menu::own_slots(m).is_some() => {
                 super::mod_menus::Menu::server_slot(m, s)
             }
-            m if m.starts_with(GENERIC_ALL_MENU) => (s < generic_menu_slots(m)?).then_some(300 + s),
+            m if m.starts_with(GENERIC_ALL_MENU) => {
+                (s < generic_menu_slots(m)?).then(|| super::mod_menus::own_slot_id(s))
+            }
             m if m.starts_with(GENERIC_MENU) => slots(generic_menu_slots(m)?),
             "minecraft:brewing_stand" => slots(5),
             // CrafterMenu: the grid, the inventory, then the result (the
@@ -3647,8 +3651,17 @@ impl Game<'_> {
                 }
             }
             C::ContainerSetContent(p) => {
+                let active = self.remote_menu_id();
+                if p.container != 0 && p.container != active {
+                    return Ok(());
+                }
                 if let Some(r) = self.remote.as_mut() {
-                    r.state_id = p.state;
+                    if p.container == 0 {
+                        r.inventory_state_id = p.state;
+                    }
+                    if p.container == active {
+                        r.state_id = p.state;
+                    }
                 }
                 let own = self
                     .active_remote_mod_menu_mut(p.container)
@@ -3670,7 +3683,9 @@ impl Game<'_> {
                         menu.set_toolbox_slot(toolbox);
                     }
                 }
-                self.carried = self.to_stack(&p.carried);
+                if p.container == active {
+                    self.carried = self.to_stack(&p.carried);
+                }
                 self.remote_synced();
             }
             // handleContainerSetSlot: -1 sets the carried stack and -2 a slot of the
@@ -3687,8 +3702,17 @@ impl Game<'_> {
                 }
             }
             C::ContainerSetSlot(p) => {
+                let active = self.remote_menu_id();
+                if p.container != 0 && p.container != active {
+                    return Ok(());
+                }
                 if let Some(r) = self.remote.as_mut() {
-                    r.state_id = p.state;
+                    if p.container == 0 {
+                        r.inventory_state_id = p.state;
+                    }
+                    if p.container == active {
+                        r.state_id = p.state;
+                    }
                 }
                 let stack = self.to_stack(&p.item);
                 self.tutorial_get_item(stack.as_ref());
@@ -3722,6 +3746,7 @@ impl Game<'_> {
                 self.set_player_inventory_slot(p.slot, stack);
                 self.remote_synced_since(&before);
             }
+            C::ContainerSetData(p) if p.container != self.remote_menu_id() => {}
             C::ContainerSetData(p) if self.open_menu_name(p.container) == "minecraft:lectern" => {
                 self.remote_lectern_page(i32::from(p.value));
             }
@@ -3769,7 +3794,12 @@ impl Game<'_> {
             C::RecipeBookSettings(p) => self.remote_recipe_book_settings(p),
             C::PlaceGhostRecipe(p) => self.remote_ghost_recipe(p),
             C::MerchantOffers(p) => self.remote_merchant_offers(p),
-            C::ContainerClose(_) if self.remote_lectern_closed() => {}
+            C::ContainerClose(p) if p.container != self.remote_menu_id() => {}
+            C::ContainerClose(_) if self.remote_lectern_closed() => {
+                if let Some(r) = self.remote.as_mut() {
+                    r.state_id = r.inventory_state_id;
+                }
+            }
             C::ContainerClose(_) => {
                 if self.screen == Screen::Inventory {
                     self.remote_close_local();
@@ -7492,6 +7522,7 @@ impl Game<'_> {
             r.menu = None;
             r.mod_menu = None;
             r.menu_title = None;
+            r.state_id = r.inventory_state_id;
         }
         self.mount_menu_reset();
         // The client's menu has no level access: what it holds is the server's.
@@ -7585,8 +7616,10 @@ impl Game<'_> {
         // even when the server replaces a menu without a close packet.
         self.recipe_ui.reset_screen();
         self.reset_inventory_clicks();
+        self.mount_menu_reset();
         if let Some(remote) = &mut self.remote {
             remote.mod_menu = None;
+            remote.state_id = 0;
         }
         let menu = self
             .remote
@@ -7619,6 +7652,7 @@ impl Game<'_> {
             self.craft_size = 2;
             self.screen = Screen::Inventory;
             self.capture(false);
+            self.open_mod_menu();
             return;
         }
         let target = target.map(|[x, y, z]| (x, y, z));
@@ -7733,6 +7767,7 @@ impl Game<'_> {
             }
             r.menu = Some((p.container, format!("{MOUNT_MENU}{columns}")));
             r.menu_title = None;
+            r.state_id = 0;
         }
     }
     /// A generic menu's layout from what its contents hold (see

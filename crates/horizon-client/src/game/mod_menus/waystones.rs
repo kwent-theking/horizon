@@ -319,11 +319,23 @@ impl State {
                 if r.remaining() != 0 {
                     return Err(Error::new("trailing update_waystone bytes"));
                 }
-                if let Some(existing) = self.destinations.iter_mut().find(|d| d.id == updated.id) {
-                    *existing = updated;
-                } else if !updated.hidden {
-                    self.destinations.push(updated);
+                if self
+                    .source
+                    .as_ref()
+                    .is_some_and(|source| source.id == updated.id)
+                {
+                    self.source = Some(updated.clone());
                 }
+                if updated.hidden {
+                    self.destinations.retain(|d| d.id != updated.id);
+                } else if let Some(existing) =
+                    self.destinations.iter_mut().find(|d| d.id == updated.id)
+                {
+                    *existing = updated;
+                    self.destinations
+                        .sort_by_key(|destination| !destination.return_portal);
+                }
+                self.offset = self.offset.min(self.max_offset());
                 Ok(true)
             }
             WAYSTONE_REMOVED_CHANNEL => {
@@ -334,12 +346,12 @@ impl State {
                     return Err(Error::new("trailing waystone_removed bytes"));
                 }
                 self.destinations.retain(|d| d.id != id);
+                self.offset = self.offset.min(self.max_offset());
                 Ok(true)
             }
             WAYSTONE_GROUPS_CHANNEL => {
                 let count = usize::try_from(r.i16()?)
                     .map_err(|_| Error::new("negative waystone group count"))?;
-                self.group_count = count;
                 for _ in 0..count {
                     let _id = r.string(32767)?;
                     let _name = r.nbt()?;
@@ -352,6 +364,7 @@ impl State {
                 if r.remaining() != 0 {
                     return Err(Error::new("trailing waystone_groups bytes"));
                 }
+                self.group_count = count;
                 Ok(true)
             }
             SORTING_INDEX_CHANNEL => {
@@ -768,8 +781,27 @@ fn row(index: usize) -> [f32; 4] {
 }
 
 #[cfg(test)]
+pub(super) fn fixture_extra(id: &str) -> Option<Vec<u8>> {
+    if id == EDIT_ID {
+        Some(tests::fixture_edit())
+    } else if id == MODIFIERS_ID {
+        Some(Vec::new())
+    } else if IDS.contains(&id) {
+        let mut extra = Writer::new();
+        extra.bool(false);
+        extra.varint(0);
+        extra.varint(0);
+        extra.bool(false);
+        Some(extra.data)
+    } else {
+        None
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
+    use horizon_protocol::buf::pack_block_pos;
     use horizon_world::nbt::Tag;
 
     fn fixture_destination(
@@ -877,8 +909,7 @@ mod tests {
         assert_eq!(state.visible().next().unwrap().id, 1);
     }
 
-    #[test]
-    fn edit_modifiers_and_waystones_s2c_c2s_codecs() {
+    pub(super) fn fixture_edit() -> Vec<u8> {
         let mut edit_extra = Writer::new();
         edit_extra.i64(pack_block_pos([12, 70, -8]));
         fixture_destination(&mut edit_extra, 0xABCD, "Spawn", None, false);
@@ -887,8 +918,12 @@ mod tests {
         edit_extra.varint(2);
         edit_extra.varint(0);
         edit_extra.varint(2);
+        edit_extra.data
+    }
 
-        let mut edit = State::open(EDIT_ID, &edit_extra.data).unwrap();
+    #[test]
+    fn edit_modifiers_and_waystones_s2c_c2s_codecs() {
+        let mut edit = State::open(EDIT_ID, &fixture_edit()).unwrap();
         assert_eq!(edit.mode, KindMode::Edit);
         assert!(edit.hides_inventory());
         assert_eq!(edit.slot_count(), 0);

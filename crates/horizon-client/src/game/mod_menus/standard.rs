@@ -1,7 +1,10 @@
 //! Table-driven support for modded container menus with standard slot layouts,
 //! `DataSlot`s, `ContainerButtonClick`, and simple `OpenScreen` extra data.
 
-use super::ae2_machines::{contains, recessed_panel};
+use super::{
+    ae2_machines::{contains, recessed_panel},
+    equipment_menus::{own_slot_id, own_slot_index},
+};
 use horizon_client::{
     hud::{HudAtlas, HudBatch},
     widgets::{Kind, Node},
@@ -401,7 +404,7 @@ pub(super) const SPECS: &[Spec] = &[
         width: 176.0,
         height: 166.0,
         own_slots: 0,
-        dynamic_own: true,
+        dynamic_own: false,
         data_slots: 0,
         order: PlayerOrder::OwnThenMainHotbar,
         extra: ExtraCodec::KubeJs,
@@ -564,25 +567,31 @@ impl State {
                 }
             }
             ExtraCodec::KubeJs => {
-                if !extra.is_empty() {
-                    width = f32::from(r.i16()?.max(16));
-                    height = f32::from(r.i16()?.max(16));
-                    let _label_x = r.i16()?;
-                    let _label_y = r.i16()?;
-                    let w = usize::from(r.u8()?);
-                    let h = usize::from(r.u8()?);
-                    let px = i32::from(r.i16()?);
-                    let py = i32::from(r.i16()?);
-                    let _ = r.nbt()?; // title component
-                    kube_inv_w = w;
-                    kube_inv_h = h;
+                width = f32::from(r.i16()?.max(16));
+                height = f32::from(r.i16()?.max(16));
+                let _label_x = r.i16()?;
+                let _label_y = r.i16()?;
+                let inventory_size = usize::from(r.u8()?);
+                let w = usize::from(r.u8()?);
+                let h = usize::from(r.u8()?);
+                let px = i32::from(r.i16()?);
+                let py = i32::from(r.i16()?);
+                if r.remaining() != 0 {
+                    return Err(Error::new("trailing KubeJS menu data"));
+                }
+                kube_inv_w = w;
+                kube_inv_h = h;
+                dynamic_has_player = inventory_size > 0 && px >= 0 && py >= 0;
+                if dynamic_has_player {
+                    let y_off = (h as i32 - 4) * 18;
+                    player_x = px as f32;
+                    main_y = (py + y_off) as f32;
+                    hotbar_y = (py + 58 + y_off) as f32;
+                }
+                if inventory_size > 0 {
                     own_slots = w * h;
-                    dynamic_has_player = own_slots > 0 && px >= 0 && py >= 0;
-                    if dynamic_has_player {
-                        let y_off = (h as i32 - 4) * 18;
-                        player_x = px as f32;
-                        main_y = (py + y_off) as f32;
-                        hotbar_y = (py + 58 + y_off) as f32;
+                    if own_slots > inventory_size {
+                        return Err(Error::new("KubeJS menu grid exceeds its inventory"));
                     }
                     for row in 0..h {
                         for col in 0..w {
@@ -638,11 +647,6 @@ impl State {
         let player = if self.dynamic_has_player { 36 } else { 0 };
         let own = count.checked_sub(player)?;
         self.own_slots = own;
-        if self.own_positions.len() != own {
-            self.own_positions = (0..own)
-                .map(|i| (8.0 + (i % 9) as f32 * 18.0, 18.0 + (i / 9) as f32 * 18.0))
-                .collect();
-        }
         Some(own)
     }
 
@@ -653,13 +657,13 @@ impl State {
 
     pub(super) fn incoming_slot(&self, wire: usize) -> Option<usize> {
         if !self.dynamic_has_player {
-            return (wire < self.own_slots).then_some(300 + wire);
+            return (wire < self.own_slots).then_some(own_slot_id(wire));
         }
         match self.spec.order {
             PlayerOrder::None => None,
             PlayerOrder::OwnThenMainHotbar => {
                 if wire < self.own_slots {
-                    Some(300 + wire)
+                    Some(own_slot_id(wire))
                 } else {
                     let p = wire - self.own_slots;
                     match p {
@@ -676,7 +680,7 @@ impl State {
                     Some(wire - 27)
                 } else {
                     let o = wire - 36;
-                    (o < self.own_slots).then_some(300 + o)
+                    (o < self.own_slots).then_some(own_slot_id(o))
                 }
             }
             PlayerOrder::HotbarMainThenOwn => {
@@ -686,19 +690,19 @@ impl State {
                     Some(wire)
                 } else {
                     let o = wire - 36;
-                    (o < self.own_slots).then_some(300 + o)
+                    (o < self.own_slots).then_some(own_slot_id(o))
                 }
             }
             PlayerOrder::SplitOwnMainHotbar { before, after } => {
                 if wire < before {
-                    Some(300 + wire)
+                    Some(own_slot_id(wire))
                 } else if wire < before + 27 {
                     Some(9 + (wire - before))
                 } else if wire < before + 36 {
                     Some(wire - (before + 27))
                 } else {
                     let tail = wire - (before + 36);
-                    (tail < after).then_some(300 + before + tail)
+                    (tail < after).then_some(own_slot_id(before + tail))
                 }
             }
         }
@@ -735,7 +739,7 @@ impl State {
                 _ => None,
             };
         }
-        let own = slot.checked_sub(300)?;
+        let own = own_slot_index(slot)?;
         if own >= self.own_slots {
             return None;
         }
@@ -831,12 +835,16 @@ impl State {
 }
 
 #[cfg(test)]
+pub(super) fn fixture_extra(id: &str) -> Option<Vec<u8>> {
+    Some(tests::extra_for(find_spec(id)?.extra))
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use horizon_protocol::buf::{Writer, pack_block_pos};
-    use horizon_world::nbt::Tag;
 
-    fn extra_for(codec: ExtraCodec) -> Vec<u8> {
+    pub(super) fn extra_for(codec: ExtraCodec) -> Vec<u8> {
         let mut w = Writer::new();
         match codec {
             ExtraCodec::Empty | ExtraCodec::OptionalBlockPos => {}
@@ -874,11 +882,11 @@ mod tests {
                 w.i16(166);
                 w.i16(8);
                 w.i16(6);
+                w.u8(27);
                 w.u8(9);
                 w.u8(3);
                 w.i16(8);
                 w.i16(102);
-                w.nbt(&Tag::String("Kube".into()));
             }
         }
         w.data
@@ -921,6 +929,19 @@ mod tests {
         assert_eq!(umv.own_slots(), 0);
         assert_eq!(umv.sync_contents_count(37), Some(1));
         assert_eq!(umv.own_slots(), 1);
+        assert_eq!(umv.slot_position(300), Some((69.0, 54.0)));
+
+        let extra = extra_for(ExtraCodec::KubeJs);
+        let kube = State::open("kubejs:menu", &extra).unwrap().unwrap();
+        assert_eq!(kube.wire_slot_count(), 63);
+        assert_eq!(kube.slot_position(300), Some((8.0, 18.0)));
+        assert_eq!(kube.slot_position(9), Some((8.0, 84.0)));
+        assert!(State::open("kubejs:menu", &extra[..14]).unwrap().is_err());
+        assert!(
+            State::open("kubejs:menu", &[extra, vec![0]].concat())
+                .unwrap()
+                .is_err()
+        );
 
         // Truncated/trailing checks
         assert!(

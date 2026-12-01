@@ -9,10 +9,11 @@ use horizon_client::{
 use horizon_protocol::{
     Error, Result,
     buf::{Reader, Writer, unpack_block_pos},
-    item::decode_slot_767,
+    item::{Slot, Stack, decode_slot_767},
 };
 use horizon_world::nbt::Tag;
 use serde_json::{Value, json};
+use std::collections::BTreeMap;
 use winit::keyboard::KeyCode;
 
 pub(super) const TOMS_DATA_CHANNEL: &str = "toms_storage:data";
@@ -24,6 +25,12 @@ pub(super) const OCCULTISM_LINKED_MACHINES_CHANNEL: &str = "occultism:update_lin
 pub(super) const OCCULTISM_MOUSE_HELD_CHANNEL: &str = "occultism:update_mouse_held_item";
 
 const ARS_SEARCH_CHANNEL: &str = "ars_nouveau:storage_search_packet";
+const ARS_SLOT_CLICK_CHANNEL: &str = "ars_nouveau:storage_slot_click";
+const OCCULTISM_REQUEST_STACKS_CHANNEL: &str = "occultism:request_stacks";
+const OCCULTISM_TAKE_ITEM_CHANNEL: &str = "occultism:take_item";
+const OCCULTISM_INSERT_ITEM_CHANNEL: &str = "occultism:insert_mouse_held_item";
+const MAX_OCCULTISM_CATALOG_BYTES: u64 = 16 * 1024 * 1024;
+const CATALOG_CELL: f32 = 18.0;
 const OCCULTISM_FILTER_MODE_CHANNEL: &str = "occultism:set_filter_mode";
 
 pub(super) const IDS: [&str; 19] = [
@@ -149,6 +156,13 @@ impl Variant {
         matches!(self, Self::OccSpirit | Self::OccSpiritTransporter)
     }
 
+    fn occultism_terminal(self) -> bool {
+        matches!(
+            self,
+            Self::OccStorageController | Self::OccStableWormhole | Self::OccStorageRemote
+        )
+    }
+
     pub(super) fn size(self) -> (f32, f32) {
         match self {
             Self::TomsStorageTerminal => (196.0, 202.0),
@@ -156,7 +170,7 @@ impl Variant {
             Self::TomsFilingCabinet => (176.0, 203.0),
             Self::ArsStorageLectern => (202.0, 244.0),
             Self::OccStorageController | Self::OccStableWormhole | Self::OccStorageRemote => {
-                (224.0, 150.0)
+                (224.0, 270.0)
             }
             Self::OccSpiritTransporter => (176.0, 222.0),
             Self::OccOtherworldButcher => (176.0, 193.0),
@@ -174,6 +188,72 @@ pub(super) enum Action {
     Button(i32),
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum CatalogKey {
+    Toms(i32),
+    // The 1.21.1 stack key, including components. Item clicks echo these bytes.
+    Item(Vec<u8>),
+}
+
+#[derive(Clone, Debug)]
+struct CatalogEntry {
+    stack: Stack,
+    count: i64,
+    name: String,
+    search_name: String,
+}
+
+impl CatalogEntry {
+    fn new(mut stack: Stack, count: i64, name: &mut impl FnMut(&Stack) -> String) -> Self {
+        stack.count = 1;
+        let name = name(&stack);
+        let search_name = name.to_lowercase();
+        Self {
+            stack,
+            count,
+            name,
+            search_name,
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct CatalogLayout {
+    x: f32,
+    y: f32,
+    columns: usize,
+    rows: usize,
+}
+
+impl CatalogLayout {
+    fn area(self) -> [f32; 4] {
+        [
+            self.x,
+            self.y,
+            self.columns as f32 * CATALOG_CELL - 2.0,
+            self.rows as f32 * CATALOG_CELL - 2.0,
+        ]
+    }
+
+    fn position(self, index: usize) -> (f32, f32) {
+        (
+            self.x + (index % self.columns) as f32 * CATALOG_CELL,
+            self.y + (index / self.columns) as f32 * CATALOG_CELL,
+        )
+    }
+
+    fn scrollbar(self) -> [f32; 4] {
+        let [x, y, width, height] = self.area();
+        [x + width + 3.0, y, 6.0, height]
+    }
+
+    fn index(self, point: (f32, f32)) -> usize {
+        let column = ((point.0 - self.x) / CATALOG_CELL) as usize;
+        let row = ((point.1 - self.y) / CATALOG_CELL) as usize;
+        row * self.columns + column
+    }
+}
+
 #[derive(Clone, Debug)]
 pub(super) struct State {
     pub(super) variant: Variant,
@@ -188,6 +268,10 @@ pub(super) struct State {
     storage_tabs: Vec<String>,
     stored_total: i64,
     used_types: i32,
+    catalog: BTreeMap<CatalogKey, CatalogEntry>,
+    catalog_row: usize,
+    matching_catalog_count: usize,
+    cursor_update: Option<Slot>,
 }
 
 impl State {
@@ -277,6 +361,10 @@ impl State {
             storage_tabs: Vec::new(),
             stored_total: 0,
             used_types: 0,
+            catalog: BTreeMap::new(),
+            catalog_row: 0,
+            matching_catalog_count: 0,
+            cursor_update: None,
         })
     }
 
@@ -358,7 +446,7 @@ impl State {
                 Variant::ArsStorageLectern => (13.0, 157.0, 215.0),
                 Variant::OccStorageController
                 | Variant::OccStableWormhole
-                | Variant::OccStorageRemote => (56.0, 61.0, 119.0),
+                | Variant::OccStorageRemote => (8.0, 181.0, 239.0),
                 Variant::OccSpiritTransporter => (8.0, 138.0, 196.0),
                 Variant::OccOtherworldButcher => (8.0, 111.0, 169.0),
                 Variant::OccSatchel => (44.0, 174.0, 232.0),
@@ -454,7 +542,93 @@ impl State {
         }
     }
 
-    pub(super) fn payload(&mut self, channel: &str, bytes: &[u8]) -> Result<bool> {
+    pub(super) fn open_action(&self) -> Action {
+        if self.variant.occultism_terminal() {
+            Action::Send(OCCULTISM_REQUEST_STACKS_CHANNEL, Vec::new())
+        } else {
+            Action::Ignored
+        }
+    }
+
+    pub(super) fn take_cursor_update(&mut self) -> Option<Slot> {
+        self.cursor_update.take()
+    }
+
+    fn catalog_layout(&self) -> Option<CatalogLayout> {
+        let (x, y, columns, rows) = match self.variant {
+            Variant::TomsStorageTerminal => (8.0, 22.0, 10, 5),
+            Variant::TomsCraftingTerminal => (8.0, 22.0, 6, 5),
+            Variant::ArsStorageLectern => (8.0, 66.0, 10, 5),
+            variant if variant.occultism_terminal() => (8.0, 65.0, 11, 6),
+            _ => return None,
+        };
+        Some(CatalogLayout {
+            x,
+            y,
+            columns,
+            rows,
+        })
+    }
+
+    fn matching_entries(&self) -> impl Iterator<Item = (&CatalogKey, &CatalogEntry)> {
+        let search = self.search.to_lowercase();
+        self.catalog.iter().filter(move |(_, entry)| {
+            entry.count > 0 && (search.is_empty() || entry.search_name.contains(&search))
+        })
+    }
+
+    fn max_catalog_row(&self, layout: CatalogLayout) -> usize {
+        self.matching_catalog_count
+            .div_ceil(layout.columns)
+            .saturating_sub(layout.rows)
+    }
+
+    fn refresh_catalog_view(&mut self) {
+        self.matching_catalog_count = self.matching_entries().count();
+        if let Some(layout) = self.catalog_layout() {
+            self.catalog_row = self.catalog_row.min(self.max_catalog_row(layout));
+        }
+    }
+
+    fn visible_catalog(&self) -> impl Iterator<Item = ((f32, f32), &CatalogEntry)> {
+        self.catalog_layout().into_iter().flat_map(move |layout| {
+            self.matching_entries()
+                .skip(self.catalog_row * layout.columns)
+                .take(layout.rows * layout.columns)
+                .enumerate()
+                .map(move |(index, (_, entry))| (layout.position(index), entry))
+        })
+    }
+
+    pub(super) fn visible_entries(&self) -> impl Iterator<Item = ((f32, f32), &Stack, i64)> {
+        self.visible_catalog()
+            .map(|(point, entry)| (point, &entry.stack, entry.count))
+    }
+
+    pub(super) fn wheel(&mut self, point: (f32, f32), delta: f32) -> bool {
+        let Some(layout) = self
+            .catalog_layout()
+            .filter(|layout| contains(layout.area(), point) || contains(layout.scrollbar(), point))
+        else {
+            return false;
+        };
+        let rows = delta.abs().ceil().clamp(0.0, 8.0) as usize;
+        self.catalog_row = if delta > 0.0 {
+            self.catalog_row.saturating_sub(rows)
+        } else {
+            self.catalog_row
+                .saturating_add(rows)
+                .min(self.max_catalog_row(layout))
+        };
+        true
+    }
+
+    pub(super) fn payload(
+        &mut self,
+        channel: &str,
+        bytes: &[u8],
+        mut name: impl FnMut(&Stack) -> String,
+    ) -> Result<bool> {
         let mut r = Reader::new(bytes);
         match channel {
             TOMS_DATA_CHANNEL => {
@@ -462,35 +636,56 @@ impl State {
                 if r.remaining() != 0 {
                     return Err(Error::new("trailing toms_storage:data bytes"));
                 }
-                if let Some(Tag::String(s)) = tag.get("s") {
-                    self.search = s.to_string_lossy();
+                if matches!(
+                    self.variant,
+                    Variant::TomsStorageTerminal | Variant::TomsCraftingTerminal
+                ) {
+                    self.apply_toms_catalog(&tag, &mut name)?;
+                    if let Some(Tag::String(search)) = tag.get("s") {
+                        self.search = search.to_string_lossy();
+                        self.catalog_row = 0;
+                    }
+                    self.refresh_catalog_view();
                 }
                 Ok(true)
             }
-            ARS_STORAGE_S2C_CHANNEL => {
-                self.search = r.string(32767)?;
+            ARS_STORAGE_S2C_CHANNEL if self.variant == Variant::ArsStorageLectern => {
+                let search = r.string(32767)?;
                 let tabs = r.count(r.remaining())?;
-                self.storage_tabs.clear();
+                let mut storage_tabs = Vec::with_capacity(tabs);
                 for _ in 0..tabs {
-                    self.storage_tabs.push(r.string(32767)?);
+                    storage_tabs.push(r.string(32767)?);
                 }
                 if r.remaining() != 0 {
                     return Err(Error::new("trailing ars server_to_client_storage bytes"));
                 }
+                self.search = search;
+                self.storage_tabs = storage_tabs;
+                self.catalog_row = 0;
+                self.refresh_catalog_view();
                 Ok(true)
             }
-            ARS_UPDATE_STORAGE_CHANNEL => {
-                let count = r.count(r.remaining())?;
-                self.used_types = count as i32;
+            ARS_UPDATE_STORAGE_CHANNEL if self.variant == Variant::ArsStorageLectern => {
+                let count = r.count(r.remaining() / 5)?;
+                let mut updates = Vec::with_capacity(count);
                 for _ in 0..count {
-                    if r.bool()? {
-                        let _ = decode_slot_767(&mut r)?;
-                    }
-                    let _qty = r.varint()?;
+                    let (stack, key) = read_catalog_item(&mut r)?
+                        .ok_or_else(|| Error::new("empty Ars storage entry"))?;
+                    let count = r.varlong()?;
+                    updates.push((key, CatalogEntry::new(stack, count, &mut name)));
                 }
                 if r.remaining() != 0 {
                     return Err(Error::new("trailing ars update_storage_packet bytes"));
                 }
+                for (key, entry) in updates {
+                    if entry.count > 0 {
+                        self.catalog.insert(key, entry);
+                    } else {
+                        self.catalog.remove(&key);
+                    }
+                }
+                self.used_types = self.catalog.len() as i32;
+                self.refresh_catalog_view();
                 Ok(true)
             }
             ARS_TERMINAL_SETTINGS_CHANNEL => {
@@ -509,15 +704,39 @@ impl State {
                 }
                 Ok(true)
             }
-            OCCULTISM_UPDATE_STACKS_CHANNEL => {
-                self.used_types = r.varint()?;
-                self.stored_total = r.varlong()?;
+            OCCULTISM_UPDATE_STACKS_CHANNEL if self.variant.occultism_terminal() => {
+                let used_types = r.varint()?;
+                let stored_total = r.varlong()?;
                 let _max_types = r.varint()?;
                 let _max_total = r.varlong()?;
-                let _compressed = r.byte_array(1_048_576)?;
+                let compressed = r.byte_array(r.remaining())?;
                 if r.remaining() != 0 {
                     return Err(Error::new("trailing occultism update_stacks bytes"));
                 }
+                let decompressed = inflate_occultism_catalog(&compressed)?;
+                let mut catalog_reader = Reader::new(&decompressed);
+                let count = usize::try_from(catalog_reader.i32()?)
+                    .map_err(|_| Error::new("negative Occultism catalog size"))?;
+                if count > catalog_reader.remaining() / 5 {
+                    return Err(Error::new("truncated Occultism catalog"));
+                }
+                let mut catalog = BTreeMap::new();
+                for _ in 0..count {
+                    let stack = read_catalog_item(&mut catalog_reader)?;
+                    let count = i64::from(catalog_reader.i32()?);
+                    if let Some((stack, key)) = stack
+                        && count > 0
+                    {
+                        catalog.insert(key, CatalogEntry::new(stack, count, &mut name));
+                    }
+                }
+                if catalog_reader.remaining() != 0 {
+                    return Err(Error::new("trailing Occultism catalog bytes"));
+                }
+                self.catalog = catalog;
+                self.used_types = used_types;
+                self.stored_total = stored_total;
+                self.refresh_catalog_view();
                 Ok(true)
             }
             OCCULTISM_LINKED_MACHINES_CHANNEL => {
@@ -525,17 +744,69 @@ impl State {
                 let _ = r.rest();
                 Ok(true)
             }
-            OCCULTISM_MOUSE_HELD_CHANNEL => {
-                let _ = decode_slot_767(&mut r)?;
+            OCCULTISM_MOUSE_HELD_CHANNEL if self.variant.occultism_terminal() => {
+                let cursor = decode_slot_767(&mut r)?;
                 if r.remaining() != 0 {
                     return Err(Error::new(
                         "trailing occultism update_mouse_held_item bytes",
                     ));
                 }
+                self.cursor_update = Some(cursor);
                 Ok(true)
             }
             _ => Ok(false),
         }
+    }
+
+    fn apply_toms_catalog(
+        &mut self,
+        tag: &Tag,
+        name: &mut impl FnMut(&Stack) -> String,
+    ) -> Result<()> {
+        let Some(Tag::ByteArray(data)) = tag.get("d") else {
+            return Ok(());
+        };
+        let Some(Tag::Short(count)) = tag.get("l") else {
+            return Err(Error::new("missing Tom's Storage entry count"));
+        };
+        let count = usize::try_from(*count)
+            .map_err(|_| Error::new("negative Tom's Storage entry count"))?;
+        let mut reader = Reader::new(data);
+        let mut updates = BTreeMap::<CatalogKey, CatalogEntry>::new();
+        for _ in 0..count {
+            let flags = reader.u8()?;
+            let key = CatalogKey::Toms(reader.varint()?);
+            let stack = if flags & 4 == 0 {
+                decode_slot_767(&mut reader)?
+                    .ok_or_else(|| Error::new("empty Tom's Storage entry"))?
+            } else {
+                updates
+                    .get(&key)
+                    .or_else(|| self.catalog.get(&key))
+                    .ok_or_else(|| Error::new("unknown Tom's Storage entry ID"))?
+                    .stack
+                    .clone()
+            };
+            let count = if flags & 1 == 0 {
+                let count = reader.varlong()?;
+                reader.varint()?; // Number of physical slots used by this item.
+                count
+            } else {
+                0
+            };
+            // Removed entries retain their key for later abbreviated updates.
+            updates.insert(key, CatalogEntry::new(stack, count, name));
+        }
+        if reader.remaining() != 0 {
+            return Err(Error::new("trailing Tom's Storage catalog bytes"));
+        }
+        self.catalog.extend(updates);
+        self.used_types = self
+            .catalog
+            .values()
+            .filter(|entry| entry.count > 0)
+            .count() as i32;
+        Ok(())
     }
 
     pub(super) fn focused(&self) -> bool {
@@ -543,16 +814,15 @@ impl State {
     }
 
     fn has_search_field(&self) -> bool {
-        matches!(
-            self.variant,
-            Variant::TomsStorageTerminal
-                | Variant::TomsCraftingTerminal
-                | Variant::ArsStorageLectern
-        )
+        self.catalog_layout().is_some()
     }
 
     fn search_rect(&self) -> [f32; 4] {
-        [80.0, 4.0, 100.0, 12.0]
+        if self.variant.occultism_terminal() {
+            [8.0, 46.0, 74.0, 12.0]
+        } else {
+            [80.0, 4.0, 100.0, 12.0]
+        }
     }
 
     fn buttons(&self) -> &'static [(&'static str, &'static str)] {
@@ -573,15 +843,52 @@ impl State {
         [w - 72.0, 20.0 + idx as f32 * 18.0, 64.0, 15.0]
     }
 
-    pub(super) fn click(&mut self, point: (f32, f32), button: u8) -> Action {
-        if button != 0 {
-            return Action::Ignored;
-        }
-        if self.has_search_field() && contains(self.search_rect(), point) {
+    pub(super) fn click(
+        &mut self,
+        point: (f32, f32),
+        button: u8,
+        shift: bool,
+        control: bool,
+        space: bool,
+        carried: bool,
+    ) -> Action {
+        if button == 0 && self.has_search_field() && contains(self.search_rect(), point) {
             self.focused = true;
             return Action::Consumed;
         }
         self.focused = false;
+        if button <= 1
+            && let Some(layout) = self.catalog_layout()
+        {
+            let scrollbar @ [_, top, _, height] = layout.scrollbar();
+            if button == 0 && contains(scrollbar, point) {
+                let progress = ((point.1 - top - 5.0) / (height - 10.0)).clamp(0.0, 1.0);
+                self.catalog_row =
+                    (progress * self.max_catalog_row(layout) as f32).round() as usize;
+                return Action::Consumed;
+            }
+            if contains(layout.area(), point) {
+                let local_index = layout.index(point);
+                let (x, y) = layout.position(local_index);
+                if !contains([x, y, 16.0, 16.0], point) {
+                    return Action::Consumed;
+                }
+                let index = self.catalog_row * layout.columns + local_index;
+                return self.catalog_click(
+                    self.matching_entries().nth(index),
+                    button,
+                    shift,
+                    control,
+                    carried,
+                );
+            }
+            if space && !self.variant.occultism_terminal() {
+                return self.catalog_button(None, 2, false);
+            }
+        }
+        if button != 0 {
+            return Action::Ignored;
+        }
         for (idx, &(act, _)) in self.buttons().iter().enumerate() {
             if contains(self.button_rect(idx), point) {
                 return match (self.variant, act) {
@@ -621,6 +928,77 @@ impl State {
         Action::Ignored
     }
 
+    fn catalog_click(
+        &self,
+        entry: Option<(&CatalogKey, &CatalogEntry)>,
+        button: u8,
+        shift: bool,
+        control: bool,
+        carried: bool,
+    ) -> Action {
+        if self.variant.occultism_terminal() {
+            let mut writer = Writer::new();
+            if carried {
+                writer.i32(i32::from(button));
+                return Action::Send(OCCULTISM_INSERT_ITEM_CHANNEL, writer.data);
+            }
+            let Some((CatalogKey::Item(stack), entry)) = entry else {
+                return Action::Consumed;
+            };
+            writer.bytes(stack);
+            writer.i32(entry.count.min(i64::from(i32::MAX)) as i32);
+            writer.u8(button);
+            writer.bool(shift);
+            writer.bool(control);
+            return Action::Send(OCCULTISM_TAKE_ITEM_CHANNEL, writer.data);
+        }
+        match (button, shift, control, carried) {
+            (0, _, _, true) => self.catalog_button(None, 0, false),
+            (0, true, _, false) if entry.is_some() => self.catalog_button(entry, 3, false),
+            (0, false, _, false) if entry.is_some() => self.catalog_button(entry, 0, false),
+            (1, true, control, _) => self.catalog_button(entry, 1, control),
+            (1, false, control, carried) if carried || entry.is_some() => {
+                self.catalog_button(entry, if control { 5 } else { 4 }, false)
+            }
+            _ => Action::Consumed,
+        }
+    }
+
+    fn catalog_button(
+        &self,
+        entry: Option<(&CatalogKey, &CatalogEntry)>,
+        action: i32,
+        transfer_one: bool,
+    ) -> Action {
+        let mut writer = Writer::new();
+        if self.variant == Variant::ArsStorageLectern {
+            writer.bool(transfer_one);
+            if let Some((CatalogKey::Item(stack), entry)) = entry {
+                writer.bool(true);
+                writer.bytes(stack);
+                writer.varlong(entry.count);
+            } else {
+                writer.bool(false);
+            }
+            writer.varint(action);
+            return Action::Send(ARS_SLOT_CLICK_CHANNEL, writer.data);
+        }
+
+        let flags = u8::from(transfer_one);
+        if let Some((CatalogKey::Toms(id), entry)) = entry {
+            writer.u8(flags);
+            writer.varint(*id);
+            writer.varlong(entry.count);
+        } else {
+            writer.u8(flags | 2);
+        }
+        writer.varint(action);
+        let tag = Tag::compound([("a", Tag::ByteArray(writer.data))]);
+        let mut packet = Writer::new();
+        packet.nbt(&tag);
+        Action::Send(TOMS_DATA_CHANNEL, packet.data)
+    }
+
     pub(super) fn push_text(&mut self, text: &str) -> Action {
         if !self.focused || !self.has_search_field() {
             return Action::Ignored;
@@ -630,6 +1008,8 @@ impl State {
                 self.search.push(ch);
             }
         }
+        self.catalog_row = 0;
+        self.refresh_catalog_view();
         self.send_search()
     }
 
@@ -640,6 +1020,8 @@ impl State {
         match key {
             KeyCode::Backspace => {
                 self.search.pop();
+                self.catalog_row = 0;
+                self.refresh_catalog_view();
                 (true, self.send_search())
             }
             KeyCode::Enter => {
@@ -655,6 +1037,9 @@ impl State {
     }
 
     fn send_search(&self) -> Action {
+        if self.variant.occultism_terminal() {
+            return Action::Consumed;
+        }
         if self.variant == Variant::ArsStorageLectern {
             let mut w = Writer::new();
             w.string(&self.search);
@@ -675,6 +1060,7 @@ impl State {
             "used_types": self.used_types,
             "stored_total": self.stored_total,
             "tabs": self.storage_tabs,
+            "catalog_row": self.catalog_row,
         })
     }
 
@@ -697,6 +1083,15 @@ impl State {
                 kind: Kind::Button,
                 label: Some((*label).to_owned()),
                 rect: [ox + x, oy + y, w, h],
+                enabled: true,
+            });
+        }
+        for (index, ((x, y), entry)) in self.visible_catalog().enumerate() {
+            out.push(Node {
+                id: format!("{}-entry-{index}", self.variant.id()),
+                kind: Kind::Button,
+                label: Some(format!("{} ({})", entry.name, entry.count)),
+                rect: [ox + x, oy + y, 16.0, 16.0],
                 enabled: true,
             });
         }
@@ -737,6 +1132,34 @@ impl State {
             );
         }
         let point = (cursor.0 - ox, cursor.1 - oy);
+        if let Some(layout) = self.catalog_layout() {
+            for index in 0..layout.rows * layout.columns {
+                let (x, y) = layout.position(index);
+                let fill = if contains([x, y, 16.0, 16.0], point) {
+                    0xffaaaaaa
+                } else {
+                    0xff8b8b8b
+                };
+                recessed_panel(batch, atlas, [ox + x, oy + y, 16.0, 16.0], fill);
+            }
+            let [x, y, width, height] = layout.scrollbar();
+            recessed_panel(batch, atlas, [ox + x, oy + y, width, height], 0xff808080);
+            let max = self.max_catalog_row(layout);
+            let progress = if max == 0 {
+                0.0
+            } else {
+                self.catalog_row as f32 / max as f32
+            };
+            let thumb_y = oy + y + progress * (height - 10.0);
+            batch.fill(
+                atlas,
+                ox + x + 1.0,
+                thumb_y + 1.0,
+                width - 2.0,
+                8.0,
+                0xffc6c6c6,
+            );
+        }
         for (idx, (_, label)) in self.buttons().iter().enumerate() {
             let rect @ [x, y, bw, bh] = self.button_rect(idx);
             let fill = if contains(rect, point) {
@@ -750,35 +1173,87 @@ impl State {
     }
 }
 
+fn inflate_occultism_catalog(compressed: &[u8]) -> Result<Vec<u8>> {
+    use flate2::{Decompress, FlushDecompress, Status};
+
+    let mut decoder = Decompress::new(true);
+    let mut catalog = Vec::new();
+    let mut buffer = [0; 8192];
+    loop {
+        let input_at = decoder.total_in() as usize;
+        let output_at = decoder.total_out();
+        let status = decoder
+            .decompress(&compressed[input_at..], &mut buffer, FlushDecompress::None)
+            .map_err(|err| Error::new(format!("invalid Occultism storage compression: {err}")))?;
+        if decoder.total_out() > MAX_OCCULTISM_CATALOG_BYTES {
+            return Err(Error::new("Occultism storage catalog exceeds size limit"));
+        }
+        let written = (decoder.total_out() - output_at) as usize;
+        catalog.extend_from_slice(&buffer[..written]);
+        if status == Status::StreamEnd {
+            if decoder.total_in() as usize != compressed.len() {
+                return Err(Error::new("trailing Occultism compressed bytes"));
+            }
+            return Ok(catalog);
+        }
+        if written == 0 && decoder.total_in() as usize == input_at {
+            return Err(Error::new("truncated Occultism compressed catalog"));
+        }
+    }
+}
+
+fn read_catalog_item(reader: &mut Reader<'_>) -> Result<Option<(Stack, CatalogKey)>> {
+    let start = reader.position();
+    let Some(stack) = decode_slot_767(reader)? else {
+        return Ok(None);
+    };
+    let wire = reader.since(start);
+    let count_size = wire
+        .iter()
+        .position(|byte| byte & 0x80 == 0)
+        .map_or(wire.len(), |last| last + 1);
+    // Match ItemStack.copyWithCount(1) while keeping the original registry IDs and components.
+    let mut key = vec![1];
+    key.extend_from_slice(&wire[count_size..]);
+    Ok(Some((stack, CatalogKey::Item(key))))
+}
+
+#[cfg(test)]
+pub(super) fn fixture_extra(id: &str) -> Option<Vec<u8>> {
+    use horizon_protocol::buf::pack_block_pos;
+
+    let mut w = Writer::new();
+    match Variant::from_id(id)? {
+        Variant::OccStorageController
+        | Variant::OccStableWormhole
+        | Variant::OccOtherworldMiner
+        | Variant::OccOtherworldButcher => w.i64(pack_block_pos([8, 64, 8])),
+        Variant::OccStorageRemote => w.varint(4),
+        Variant::OccSpirit | Variant::OccSpiritTransporter => w.i32(42),
+        Variant::OccSatchel | Variant::OccRitualSatchelT1 | Variant::OccRitualSatchelT2 => {
+            w.varint(5);
+            w.uuid(0xdeadbeef);
+        }
+        _ => {}
+    }
+    Some(w.data)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use horizon_protocol::buf::pack_block_pos;
 
-    fn extra_for(v: Variant) -> Vec<u8> {
-        let mut w = Writer::new();
-        match v {
-            Variant::OccStorageController
-            | Variant::OccStableWormhole
-            | Variant::OccOtherworldMiner
-            | Variant::OccOtherworldButcher => w.i64(pack_block_pos([8, 64, 8])),
-            Variant::OccStorageRemote => w.varint(4),
-            Variant::OccSpirit | Variant::OccSpiritTransporter => w.i32(42),
-            Variant::OccSatchel | Variant::OccRitualSatchelT1 | Variant::OccRitualSatchelT2 => {
-                w.varint(5);
-                w.uuid(0xdeadbeef);
-            }
-            _ => {}
-        }
-        w.data
+    fn item_name(stack: &Stack) -> String {
+        format!("item {}", stack.item)
     }
 
     #[test]
     fn opens_all_nineteen_storage_menus_and_checks_codecs() {
         assert_eq!(IDS.len(), 19);
         for &id in &IDS {
-            let v = Variant::from_id(id).unwrap();
-            let st = State::open(id, &extra_for(v)).unwrap().unwrap();
+            let st = State::open(id, &fixture_extra(id).unwrap())
+                .unwrap()
+                .unwrap();
             for wire in 0..st.wire_slot_count() {
                 if let Some(internal) = st.incoming_slot(wire) {
                     assert!(st.slot_position(internal).is_some());
@@ -788,13 +1263,15 @@ mod tests {
             let _ = st.status();
         }
 
-        // Tom's Inventory Configurator includes offhand 504
-        let mut cfg = State::open("toms_storage:inventory_configurator", &[])
+        // The configurator has one filter slot and 36 player slots.
+        let cfg = State::open("toms_storage:inventory_configurator", &[])
             .unwrap()
             .unwrap();
         let mut shown = vec![0];
         cfg.filter_slots(&mut shown);
-        assert!(shown.contains(&504));
+        assert!(!shown.contains(&504));
+        assert_eq!(cfg.wire_slot_count(), 37);
+        assert_eq!(cfg.incoming_slot(37), None);
 
         // Tom's Terminal Tag::String search S->C and C->S round-trip
         let mut term = State::open("toms_storage:crafting_terminal", &[])
@@ -803,18 +1280,24 @@ mod tests {
         let search_tag = Tag::compound([("s", Tag::String("iron".into()))]);
         let mut pw = Writer::new();
         pw.nbt(&search_tag);
-        assert!(term.payload(TOMS_DATA_CHANNEL, &pw.data).unwrap());
+        assert!(
+            term.payload(TOMS_DATA_CHANNEL, &pw.data, item_name)
+                .unwrap()
+        );
         assert_eq!(term.search, "iron");
         let sr = term.search_rect();
         assert!(matches!(
-            term.click((sr[0] + 2.0, sr[1] + 2.0), 0),
+            term.click((sr[0] + 2.0, sr[1] + 2.0), 0, false, false, false, false),
             Action::Consumed
         ));
         let Action::Send(ch, out_bytes) = term.push_text("_ingot") else {
             panic!("expected toms_storage:data search update");
         };
         assert_eq!(ch, TOMS_DATA_CHANNEL);
-        assert!(term.payload(TOMS_DATA_CHANNEL, &out_bytes).unwrap());
+        assert!(
+            term.payload(TOMS_DATA_CHANNEL, &out_bytes, item_name)
+                .unwrap()
+        );
         assert_eq!(term.search, "iron_ingot");
 
         // Ars storage lectern: 10 own + 36 player
@@ -828,16 +1311,227 @@ mod tests {
         s2c.string("quartz");
         s2c.varint(1);
         s2c.string("Main");
-        assert!(ars.payload(ARS_STORAGE_S2C_CHANNEL, &s2c.data).unwrap());
+        assert!(
+            ars.payload(ARS_STORAGE_S2C_CHANNEL, &s2c.data, item_name)
+                .unwrap()
+        );
         assert_eq!(ars.storage_tabs, vec!["Main".to_owned()]);
 
         // Occultism spirit: player (0..36) before own (36..)
-        let spr = State::open("occultism:spirit", &extra_for(Variant::OccSpirit))
-            .unwrap()
-            .unwrap();
+        let spr = State::open(
+            "occultism:spirit",
+            &fixture_extra("occultism:spirit").unwrap(),
+        )
+        .unwrap()
+        .unwrap();
         assert_eq!(spr.incoming_slot(0), Some(9));
         assert_eq!(spr.incoming_slot(36), Some(300));
 
         assert!(State::open("occultism:satchel", &[1]).unwrap().is_err());
+    }
+
+    fn write_item(w: &mut Writer, item: i32, count: i32) {
+        w.varint(count);
+        w.varint(item);
+        w.varint(0);
+        w.varint(0);
+    }
+
+    fn toms_data(entries: Vec<u8>, count: i16) -> Vec<u8> {
+        let mut w = Writer::new();
+        w.nbt(&Tag::compound([
+            ("d", Tag::ByteArray(entries)),
+            ("l", Tag::Short(count)),
+        ]));
+        w.data
+    }
+
+    #[test]
+    fn toms_storage_keeps_entry_ids_across_deltas_and_echoes_the_selected_entry() {
+        let mut menu = State::open("toms_storage:storage_terminal", &[])
+            .unwrap()
+            .unwrap();
+        let total = 5_000_000_000;
+        let mut initial = Writer::new();
+        initial.u8(0);
+        initial.varint(21);
+        write_item(&mut initial, 7, 1);
+        initial.varlong(total);
+        initial.varint(12);
+        let payload = toms_data(initial.data, 1);
+        assert!(
+            menu.payload(TOMS_DATA_CHANNEL, &payload, item_name)
+                .unwrap()
+        );
+        assert_eq!(
+            menu.visible_entries().next().map(|(_, s, n)| (s.item, n)),
+            Some((7, total))
+        );
+
+        let Action::Send(TOMS_DATA_CHANNEL, bytes) =
+            menu.click((9.0, 23.0), 0, true, false, false, false)
+        else {
+            panic!("expected Tom's Storage shift-click");
+        };
+        let tag = Reader::new(&bytes).nbt().unwrap();
+        let Some(Tag::ByteArray(action)) = tag.get("a") else {
+            panic!("missing Tom's Storage slot action");
+        };
+        let mut r = Reader::new(action);
+        assert_eq!((r.u8().unwrap(), r.varint().unwrap()), (0, 21));
+        assert_eq!(r.varlong().unwrap(), total);
+        assert_eq!(r.varint().unwrap(), 3);
+        assert_eq!(r.remaining(), 0);
+
+        let removal = toms_data(vec![5, 21], 1);
+        assert!(
+            menu.payload(TOMS_DATA_CHANNEL, &removal, item_name)
+                .unwrap()
+        );
+        assert_eq!(menu.visible_entries().count(), 0);
+
+        let readd = toms_data(vec![4, 21, 8, 1], 1);
+        assert!(menu.payload(TOMS_DATA_CHANNEL, &readd, item_name).unwrap());
+        assert_eq!(
+            menu.visible_entries().next().map(|(_, s, n)| (s.item, n)),
+            Some((7, 8))
+        );
+        let malformed = toms_data(vec![5, 21, 4], 2);
+        assert!(
+            menu.payload(TOMS_DATA_CHANNEL, &malformed, item_name)
+                .is_err()
+        );
+        assert_eq!(menu.visible_entries().next().map(|(_, _, n)| n), Some(8));
+    }
+
+    #[test]
+    fn ars_storage_keeps_varlong_quantities_and_serializes_take_and_deposit() {
+        let mut menu = State::open("ars_nouveau:storage_lectern", &[])
+            .unwrap()
+            .unwrap();
+        let total = 5_000_000_000;
+        let mut w = Writer::new();
+        w.varint(1);
+        write_item(&mut w, 7, 1);
+        w.varlong(total);
+        assert!(
+            menu.payload(ARS_UPDATE_STORAGE_CHANNEL, &w.data, item_name)
+                .unwrap()
+        );
+        assert_eq!(
+            menu.visible_entries().next().map(|(_, _, n)| n),
+            Some(total)
+        );
+
+        let Action::Send(ARS_SLOT_CLICK_CHANNEL, take) =
+            menu.click((9.0, 67.0), 1, true, true, false, false)
+        else {
+            panic!("expected Ars Storage single-item transfer");
+        };
+        let mut r = Reader::new(&take);
+        assert!(r.bool().unwrap());
+        assert!(r.bool().unwrap());
+        assert_eq!(decode_slot_767(&mut r).unwrap().unwrap().item, 7);
+        assert_eq!(r.varlong().unwrap(), total);
+        assert_eq!(r.varint().unwrap(), 1);
+        assert_eq!(r.remaining(), 0);
+
+        let Action::Send(ARS_SLOT_CLICK_CHANNEL, deposit) =
+            menu.click((9.0, 67.0), 0, false, false, false, true)
+        else {
+            panic!("expected Ars Storage deposit");
+        };
+        assert_eq!(deposit, [0, 0, 0]);
+        w.data.pop();
+        assert!(
+            menu.payload(ARS_UPDATE_STORAGE_CHANNEL, &w.data, item_name)
+                .is_err()
+        );
+        assert_eq!(
+            menu.visible_entries().next().map(|(_, _, n)| n),
+            Some(total)
+        );
+
+        let mut remove = Writer::new();
+        remove.varint(1);
+        write_item(&mut remove, 7, 1);
+        remove.varlong(0);
+        assert!(
+            menu.payload(ARS_UPDATE_STORAGE_CHANNEL, &remove.data, item_name)
+                .unwrap()
+        );
+        assert_eq!(menu.visible_entries().count(), 0);
+    }
+
+    #[test]
+    fn occultism_catalog_and_cursor_updates_are_atomic_and_use_the_current_menu() {
+        use std::io::Write;
+
+        let mut menu = State::open("occultism:storage_controller", &[])
+            .unwrap()
+            .unwrap();
+        let Action::Send(OCCULTISM_REQUEST_STACKS_CHANNEL, request) = menu.open_action() else {
+            panic!("expected an Occultism catalog request");
+        };
+        assert!(request.is_empty());
+
+        let mut raw = Writer::new();
+        raw.i32(1);
+        write_item(&mut raw, 7, 300);
+        raw.i32(700);
+        let mut deflater = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::fast());
+        deflater.write_all(&raw.data).unwrap();
+        let compressed = deflater.finish().unwrap();
+        let packet = |compressed: &[u8]| {
+            let mut w = Writer::new();
+            w.varint(1);
+            w.varlong(700);
+            w.varint(16);
+            w.varlong(10_000);
+            w.byte_array(compressed);
+            w.data
+        };
+        assert!(
+            menu.payload(
+                OCCULTISM_UPDATE_STACKS_CHANNEL,
+                &packet(&compressed),
+                item_name
+            )
+            .unwrap()
+        );
+        let Action::Send(OCCULTISM_TAKE_ITEM_CHANNEL, take) =
+            menu.click((9.0, 66.0), 1, true, false, false, false)
+        else {
+            panic!("expected Occultism storage item selection");
+        };
+        assert_eq!(take, [1, 7, 0, 0, 0, 0, 2, 188, 1, 1, 0]);
+        let Action::Send(OCCULTISM_INSERT_ITEM_CHANNEL, deposit) =
+            menu.click((9.0, 66.0), 0, false, false, false, true)
+        else {
+            panic!("expected Occultism storage item deposit");
+        };
+        assert_eq!(deposit, [0, 0, 0, 0]);
+
+        let truncated = packet(&compressed[..compressed.len() - 1]);
+        assert!(
+            menu.payload(OCCULTISM_UPDATE_STACKS_CHANNEL, &truncated, item_name)
+                .is_err()
+        );
+        assert_eq!(menu.visible_entries().next().map(|(_, _, n)| n), Some(700));
+
+        assert!(
+            menu.payload(OCCULTISM_MOUSE_HELD_CHANNEL, &[1, 7, 0, 0], item_name)
+                .unwrap()
+        );
+        assert!(
+            menu.payload(OCCULTISM_MOUSE_HELD_CHANNEL, &[0, 1], item_name)
+                .is_err()
+        );
+        assert_eq!(menu.take_cursor_update().flatten().unwrap().item, 7);
+        assert!(
+            menu.payload(OCCULTISM_MOUSE_HELD_CHANNEL, &[0], item_name)
+                .unwrap()
+        );
+        assert!(matches!(menu.take_cursor_update(), Some(None)));
     }
 }
