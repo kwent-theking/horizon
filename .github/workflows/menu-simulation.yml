@@ -1,21 +1,18 @@
-name: Simulate Horizon mod menus
+name: Simulate Horizon mod menus (fast)
 
 on:
   push:
     branches: [ci/menu-simulation]
+  workflow_dispatch:
 
 permissions:
   contents: read
 
 jobs:
   menus:
-    name: Simulation / ${{ matrix.suite }}
+    name: Simulation / fast
     runs-on: ubuntu-latest
     timeout-minutes: 45
-    strategy:
-      fail-fast: false
-      matrix:
-        suite: [menus, protocol, temperature-hud]
     steps:
       - uses: actions/checkout@v4
         with:
@@ -35,31 +32,117 @@ jobs:
         if: steps.compiler-cache.outcome == 'success'
         run: |
           printf '%s\n' 'RUSTC_WRAPPER=sccache' 'CARGO_INCREMENTAL=0' 'SCCACHE_GHA_ENABLED=on' 'SCCACHE_IGNORE_SERVER_IO_ERROR=1' >> "$GITHUB_ENV"
-      - name: Simulate NeoForge menu opening, slot layout and interactions
-        if: matrix.suite == 'menus'
+      - name: Compile and run simulation suites
+        shell: bash
         run: |
-          cargo test --locked --profile fast -p horizon-client --bin horizon-client game::mod_menus:: -- --nocapture
-      - name: Simulate Aeronautics parts and rotated ship collision
-        if: matrix.suite == 'menus'
-        run: |
-          set -o pipefail
-          cargo test --locked --profile fast -p horizon-client --bin horizon-client game::kinetics::aeronautics::
-          cargo test --locked --profile fast -p horizon-client --bin horizon-client game::kinetics::plot_aeronautics:: | tee plot-tests.log
-          grep -F 'mounted_propeller_preserves_phase_across_movement_repeated_tags_and_stop ... ok' plot-tests.log
-          grep -F 'stock_plot_propeller_responds_to_shaft_changes_before_rotation_speed_is_synced ... ok' plot-tests.log
-          grep -F 'mounted_bearing_plate_and_sails_share_the_correct_ship_phase ... ok' plot-tests.log
-          grep -F 'smart_propeller_hinge_levels_with_the_ship_and_stops_at_45_degrees ... ok' plot-tests.log
-          cargo test --locked --profile fast -p horizon-client --lib sublevel::collision:: | tee collision-tests.log
-          grep -F 'a_rotated_ship_wall_blocks_walking_until_the_wall_is_removed ... ok' collision-tests.log
-          cargo test --locked --profile fast -p horizon-client --lib sublevel::tests::
-          cargo test --locked --profile fast -p horizon-client --bin horizon-client game::kinetics::gyro_bearing::
-          cargo test --locked --profile fast -p horizon-client --bin horizon-client game::create_contraption::bearing::
-          cargo test --locked --profile fast -p horizon-port-pack --lib vertical_facing_preserves_mod_bearing_mounts
-      - name: Verify item translation and Iron's spell data
-        if: matrix.suite == 'protocol'
-        run: cargo test --locked --profile fast -p horizon-protocol --lib
-      - name: Verify Mod Menu and temperature HUD controls
-        if: matrix.suite == 'temperature-hud'
-        run: |
-          cargo test --locked --profile fast -p horizon-client-render --lib temperature_
-          cargo test --locked --profile fast -p horizon-client --lib homeostatic
+          python3 - <<'PY'
+          import json
+          import os
+          import re
+          import subprocess
+          import time
+          from concurrent.futures import ThreadPoolExecutor
+
+          client_bin = ("horizon-client", "bin")
+          client_lib = ("horizon_client", "lib")
+          protocol = ("horizon_protocol", "lib")
+          render = ("horizon_client_render", "lib")
+          port_pack = ("horizon_port_pack", "lib")
+          suites = [
+              ("Mod menus", client_bin, "game::mod_menus::", (
+                  "all_157_menus_open_and_round_trip",
+              )),
+              ("Aeronautics", client_bin, "game::kinetics::aeronautics::", ()),
+              ("Plot Aeronautics", client_bin, "game::kinetics::plot_aeronautics::", (
+                  "mounted_propeller_preserves_phase_across_movement_repeated_tags_and_stop",
+                  "stock_plot_propeller_responds_to_shaft_changes_before_rotation_speed_is_synced",
+                  "mounted_bearing_plate_and_sails_share_the_correct_ship_phase",
+                  "smart_propeller_hinge_levels_with_the_ship_and_stops_at_45_degrees",
+              )),
+              ("Ship collision", client_lib, "sublevel::collision::", (
+                  "a_rotated_ship_wall_blocks_walking_until_the_wall_is_removed",
+              )),
+              ("Sublevels", client_lib, "sublevel::tests::", ()),
+              ("Gyro bearing", client_bin, "game::kinetics::gyro_bearing::", ()),
+              ("Contraption bearing", client_bin, "game::create_contraption::bearing::", ()),
+              ("Bearing mounts", port_pack, "vertical_facing_preserves_mod_bearing_mounts", ()),
+              ("Protocol", protocol, "", ()),
+              ("Temperature HUD", render, "temperature_", ()),
+              ("Homeostatic", client_lib, "homeostatic", ()),
+          ]
+          required = {target for _, target, _, _ in suites}
+          executables = {}
+          command = [
+              "cargo", "test", "--locked", "--profile", "fast", "--no-run", "--message-format=json",
+              "-p", "horizon-client", "-p", "horizon-protocol", "-p", "horizon-client-render",
+              "-p", "horizon-port-pack", "--lib", "--bins",
+          ]
+          started = time.monotonic()
+          with subprocess.Popen(command, stdout=subprocess.PIPE, text=True, encoding="utf-8") as cargo:
+              for line in cargo.stdout:
+                  try:
+                      item = json.loads(line)
+                  except json.JSONDecodeError:
+                      continue
+                  if item.get("reason") == "compiler-message":
+                      print(item["message"].get("rendered", item["message"]["message"]), flush=True)
+                  if item.get("reason") != "compiler-artifact" or not item.get("executable"):
+                      continue
+                  if not item["profile"]["test"]:
+                      continue
+                  target = item["target"]
+                  for kind in target["kind"]:
+                      key = (target["name"], kind)
+                      if key in required:
+                          executables[key] = (item["executable"], os.path.dirname(item["manifest_path"]))
+              compile_status = cargo.wait()
+
+          def summary(message: str) -> None:
+              print(message, flush=True)
+              with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as output:
+                  output.write(message + "\n")
+
+          summary(f"Compilation wall time **{time.monotonic() - started:.1f} s** (exit {compile_status})")
+          missing = required - executables.keys()
+          if missing:
+              summary("Missing test executables: " + ", ".join(f"{name} ({kind})" for name, kind in sorted(missing)))
+          if compile_status or missing:
+              raise SystemExit(1)
+
+          def run_suite(suite: tuple[str, tuple[str, str], str, tuple[str, ...]]) -> tuple[str, int, float, str, str]:
+              name, target, test_filter, sentinels = suite
+              executable, package_dir = executables[target]
+              arguments = [executable, "--format", "pretty", "--color", "never"]
+              if test_filter:
+                  arguments.append(test_filter)
+              started = time.monotonic()
+              try:
+                  result = subprocess.run(
+                      arguments, cwd=package_dir, capture_output=True, encoding="utf-8", errors="replace", timeout=180
+                  )
+              except (OSError, subprocess.TimeoutExpired) as error:
+                  return name, 0, time.monotonic() - started, str(error), ""
+              elapsed = time.monotonic() - started
+              match = re.search(r"(?m)^test result: .+?\. (\d+) passed;", result.stdout)
+              passed = int(match[1]) if match else 0
+              successful = set(re.findall(r"(?m)^test (?:\S+::)?([^:\s]+) \.\.\. ok$", result.stdout))
+              absent = [sentinel for sentinel in sentinels if sentinel not in successful]
+              problems = []
+              if result.returncode:
+                  problems.append(f"exit {result.returncode}")
+              if not passed:
+                  problems.append("zero passed tests")
+              if absent:
+                  problems.append("missing passing tests: " + ", ".join(absent))
+              details = result.stdout + result.stderr if problems else "\n".join(sorted(successful))
+              return name, passed, elapsed, ", ".join(problems), details
+
+          summary("\n| Suite | Passed | Wall time | Result |\n| --- | ---: | ---: | --- |")
+          failed = False
+          with ThreadPoolExecutor(max_workers=2) as pool:
+              for name, passed, elapsed, problem, details in pool.map(run_suite, suites):
+                  print(f"::group::{name} test evidence\n{details}\n::endgroup::", flush=True)
+                  summary(f"| {name} | {passed} | {elapsed:.2f} s | {problem or 'Passed'} |")
+                  failed |= bool(problem)
+          raise SystemExit(int(failed))
+          PY

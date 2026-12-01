@@ -1899,6 +1899,12 @@ mod tests {
                 without_toolbox.incoming_slot(id, wire)
             );
         }
+        assert!(!menu.slot_locked(4));
+        assert_eq!(
+            menu.sync_contents_count(count + 9),
+            Some(without_toolbox.slot_count() + 9)
+        );
+        menu.set_toolbox_slot(Some(4));
         assert!(menu.slot_locked(4));
     }
 
