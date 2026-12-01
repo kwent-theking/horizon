@@ -76,7 +76,7 @@ impl Variant {
 }
 
 /// AE2 wraps its host locator with the codec's fully qualified class name.
-fn inventory_locator_slot(extra: &[u8]) -> Option<usize> {
+pub(super) fn inventory_locator_slot(extra: &[u8]) -> Option<usize> {
     let mut reader = Reader::new(extra);
     if reader.string(256).ok()? != "appeng.menu.locator.InventoryItemLocator" {
         return None;

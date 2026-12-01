@@ -1,6 +1,7 @@
 //! Fixed-slot AE2 19.2.18 machine screens and the shared priority submenu.
 
-use super::ae2::Click;
+use super::ae2::{Click, inventory_locator_slot};
+use super::ae2_item_menus::{NAME_FIELD, QuartzKnife};
 use super::ae2_network_machines::{SpatialAnchor, VibrationChamber};
 use super::ae2_processing::{Kind as ProcessingKind, Processing};
 use horizon_client::hud::{HudAtlas, HudBatch};
@@ -38,6 +39,8 @@ pub(super) enum Kind {
     SpatialAnchor,
     VibrationChamber,
     Processing(ProcessingKind),
+    NetworkTool,
+    QuartzKnife,
     Priority,
 }
 
@@ -56,6 +59,8 @@ impl Kind {
             "ae2:inscriber" => Self::Processing(ProcessingKind::Inscriber),
             "ae2:molecular_assembler" => Self::Processing(ProcessingKind::MolecularAssembler),
             "ae2:ioport" => Self::Processing(ProcessingKind::IoPort),
+            "ae2:networktool" => Self::NetworkTool,
+            "ae2:quartzknife" => Self::QuartzKnife,
             PRIORITY_ID => Self::Priority,
             _ => return None,
         })
@@ -73,6 +78,8 @@ impl Kind {
             Self::SpatialAnchor | Self::Priority => 0,
             Self::VibrationChamber => VibrationChamber::OWN_SLOTS,
             Self::Processing(kind) => kind.own_slots(),
+            Self::NetworkTool => 9,
+            Self::QuartzKnife => 2,
         }
     }
 
@@ -122,6 +129,18 @@ impl Kind {
                 168.0,
             ),
             Self::Processing(kind) => kind.assets(),
+            Self::NetworkTool => (
+                "ae2:guis/toolbox",
+                "gui.ae2.NetworkTool",
+                "Network Tool",
+                168.0,
+            ),
+            Self::QuartzKnife => (
+                "ae2:guis/quartzknife",
+                "gui.ae2.QuartzCuttingKnife",
+                "Quartz Cutting Knife",
+                186.0,
+            ),
             Self::Priority => ("ae2:guis/priority", "gui.ae2.Priority", "Priority", 125.0),
         }
     }
@@ -238,12 +257,7 @@ impl Priority {
             return Click::Consumed;
         }
         self.value = value;
-        let mut packet = Writer::new();
-        packet.varint(window);
-        packet.string("setPriority");
-        packet.bool(true);
-        packet.string(&value.to_string());
-        Click::Send("ae2:gui_action", packet.data)
+        gui_action(window, "setPriority", &value.to_string())
     }
 
     fn input(&mut self, input: &str, window: i32) -> Click {
@@ -339,12 +353,15 @@ enum Contents {
     SpatialAnchor(SpatialAnchor),
     VibrationChamber(VibrationChamber),
     Processing(Processing),
+    NetworkTool { facade_mode: bool },
+    QuartzKnife(QuartzKnife),
     Priority(Priority),
 }
 
 pub(in crate::game) struct State {
     kind: Kind,
     contents: Contents,
+    host_slot: Option<usize>,
 }
 
 impl State {
@@ -370,9 +387,20 @@ impl State {
             Kind::SpatialAnchor => Contents::SpatialAnchor(SpatialAnchor::default()),
             Kind::VibrationChamber => Contents::VibrationChamber(VibrationChamber::default()),
             Kind::Processing(kind) => Contents::Processing(Processing::new(kind)),
+            Kind::NetworkTool => Contents::NetworkTool { facade_mode: false },
+            Kind::QuartzKnife => Contents::QuartzKnife(QuartzKnife::default()),
             Kind::Priority => Contents::Priority(Priority::from_open_data(extra).ok()?),
         };
-        Some(Self { kind, contents })
+        let host_slot = if matches!(kind, Kind::NetworkTool | Kind::QuartzKnife) {
+            Some(inventory_locator_slot(extra)?)
+        } else {
+            None
+        };
+        Some(Self {
+            kind,
+            contents,
+            host_slot,
+        })
     }
 
     pub(super) fn kind(&self) -> Kind {
@@ -427,6 +455,9 @@ impl State {
     }
 
     pub(super) fn slot_locked(&self, internal: usize) -> bool {
+        if self.host_slot == Some(if internal == 504 { 40 } else { internal }) {
+            return true;
+        }
         match &self.contents {
             Contents::VibrationChamber(data) => data.slot_locked(internal),
             Contents::Processing(data) => data.slot_locked(internal),
@@ -478,6 +509,11 @@ impl State {
                     Kind::SpatialIo => [(52.0, 48.0), (113.0, 48.0)].get(index).copied(),
                     Kind::VibrationChamber => self.vibration_chamber()?.slot_position(index),
                     Kind::Processing(_) => self.processing()?.slot_position(index),
+                    Kind::NetworkTool if index < self.kind.own_slots() => Some((
+                        62.0 + (index % 3) as f32 * 18.0,
+                        19.0 + (index / 3) as f32 * 18.0,
+                    )),
+                    Kind::QuartzKnife => [(94.0, 44.0), (134.0, 44.0)].get(index).copied(),
                     _ => None,
                 }
             }
@@ -492,7 +528,10 @@ impl State {
         bytes: &[u8],
     ) -> Result<bool> {
         if channel != GUI_SYNC
-            || matches!(&self.contents, Contents::Storage | Contents::Priority(_))
+            || matches!(
+                &self.contents,
+                Contents::Storage | Contents::Priority(_) | Contents::QuartzKnife(_)
+            )
         {
             return Ok(false);
         }
@@ -555,6 +594,18 @@ impl State {
             Contents::SpatialAnchor(data) => data.apply_sync(&mut fields)?,
             Contents::VibrationChamber(data) => data.apply_sync(&mut fields)?,
             Contents::Processing(data) => data.apply_sync(&mut fields)?,
+            Contents::NetworkTool { facade_mode } => {
+                let mut next = *facade_mode;
+                while let Some(field) = sync_field(&mut fields)? {
+                    if field != 1 {
+                        return Err(Error::new(format!(
+                            "unknown AE2 network tool field {field}"
+                        )));
+                    }
+                    next = fields.bool()?;
+                }
+                *facade_mode = next;
+            }
             _ => return Ok(false),
         }
         Ok(true)
@@ -590,16 +641,29 @@ impl State {
             Contents::SpatialAnchor(data) => data.status(),
             Contents::VibrationChamber(data) => data.status(),
             Contents::Processing(data) => data.status(),
+            Contents::NetworkTool { facade_mode } => json!({
+                "host_slot": self.host_slot,
+                "facade_mode": facade_mode,
+            }),
+            Contents::QuartzKnife(data) => json!({
+                "host_slot": self.host_slot,
+                "name": data.name,
+            }),
         }
     }
 
     pub(super) fn focused(&self) -> bool {
-        matches!(&self.contents, Contents::Priority(priority) if priority.focused)
+        match &self.contents {
+            Contents::Priority(data) => data.focused,
+            Contents::QuartzKnife(data) => data.focused,
+            _ => false,
+        }
     }
 
     pub(super) fn input(&mut self, text: &str, window: i32) -> Click {
         match &mut self.contents {
             Contents::Priority(priority) if priority.focused => priority.input(text, window),
+            Contents::QuartzKnife(data) if data.focused => data.input(text, window),
             _ => Click::Ignored,
         }
     }
@@ -607,6 +671,7 @@ impl State {
     pub(super) fn key(&mut self, key: KeyCode, control: bool, window: i32) -> Click {
         match &mut self.contents {
             Contents::Priority(priority) if priority.focused => priority.key(key, control, window),
+            Contents::QuartzKnife(data) if data.focused => data.key(key, control, window),
             _ => Click::Ignored,
         }
     }
@@ -639,6 +704,7 @@ impl State {
             }
             Contents::SpatialAnchor(data) => data.click(point, button),
             Contents::VibrationChamber(data) => data.click(point, button),
+            Contents::QuartzKnife(data) => data.click(point, button),
             Contents::Priority(priority) if button == 0 => {
                 if contains(TAB, point) {
                     return switch(None);
@@ -712,7 +778,15 @@ impl State {
                 WidgetKind::Button,
                 UNIT,
             )],
-            Kind::SkyChest | Kind::QuantumLinkChamber | Kind::Processing(_) => Vec::new(),
+            Kind::SkyChest | Kind::QuantumLinkChamber | Kind::Processing(_) | Kind::NetworkTool => {
+                Vec::new()
+            }
+            Kind::QuartzKnife => vec![node(
+                "ae2-quartz-knife-name",
+                "Name".into(),
+                WidgetKind::Field,
+                NAME_FIELD,
+            )],
             Kind::Priority => {
                 let mut nodes = vec![
                     node("ae2-priority-back", "Back".into(), WidgetKind::Button, TAB),
@@ -893,64 +967,21 @@ impl State {
             }
             Contents::SpatialAnchor(data) => data.draw(batch, atlas, origin, &translate),
             Contents::VibrationChamber(data) => data.draw_panels(batch, atlas, origin),
-            Contents::Processing(_) => {}
+            Contents::Processing(_) | Contents::NetworkTool { .. } => {}
+            Contents::QuartzKnife(data) => data.draw(batch, atlas, origin),
             Contents::Priority(priority) => {
                 button_icon(batch, atlas, origin, TAB, ([96.0, 16.0], "<"));
                 for (rect, delta) in step_buttons(alternate) {
                     button_label(batch, atlas, origin, rect, &format!("{delta:+}"));
                 }
-                let [x, y, w, h] = PRIORITY_FIELD;
-                batch.fill(
+                text_field(
+                    batch,
                     atlas,
-                    ox + x,
-                    oy + y,
-                    w,
-                    h,
-                    if priority.focused {
-                        0xffeeeeee
-                    } else {
-                        0xff777777
-                    },
-                );
-                batch.fill(
-                    atlas,
-                    ox + x + 1.0,
-                    oy + y + 1.0,
-                    w - 2.0,
-                    h - 2.0,
-                    0xff242424,
-                );
-                let text = &priority.text;
-                let visible = batch.vertices.len();
-                if priority.replace {
-                    let width = HudBatch::text_width(atlas, text);
-                    batch.fill(
-                        atlas,
-                        ox + x + 3.0,
-                        oy + y + 2.0,
-                        width,
-                        h - 4.0,
-                        0xff385989,
-                    );
-                }
-                batch.text(atlas, text, ox + x + 3.0, oy + y + 2.0, 0xffeeeeee, false);
-                if priority.focused && !priority.replace {
-                    let cursor = HudBatch::text_width(atlas, &text[..priority.cursor]);
-                    batch.fill(
-                        atlas,
-                        ox + x + 3.0 + cursor,
-                        oy + y + 2.0,
-                        1.0,
-                        h - 4.0,
-                        0xffeeeeee,
-                    );
-                }
-                batch.clip_since(
-                    visible,
-                    ox + x + 1.0,
-                    oy + y + 1.0,
-                    ox + x + w - 1.0,
-                    oy + y + h - 1.0,
+                    origin,
+                    PRIORITY_FIELD,
+                    &priority.text,
+                    priority.focused.then_some(priority.cursor),
+                    priority.replace,
                 );
                 for (key, fallback, y) in [
                     (
@@ -1042,6 +1073,15 @@ pub(super) fn config_button(setting: &str, backwards: bool) -> Click {
     Click::Send("ae2:config_button", packet.data)
 }
 
+pub(super) fn gui_action(window: i32, name: &str, json_value: &str) -> Click {
+    let mut packet = Writer::new();
+    packet.varint(window);
+    packet.string(name);
+    packet.bool(true);
+    packet.string(json_value);
+    Click::Send("ae2:gui_action", packet.data)
+}
+
 fn switch(target: Option<&str>) -> Click {
     let mut packet = Writer::new();
     packet.bool(target.is_some());
@@ -1100,6 +1140,44 @@ pub(super) fn slot_frame(batch: &mut HudBatch, atlas: &HudAtlas, x: f32, y: f32)
     batch.fill(atlas, x - 1.0, y - 1.0, 18.0, 18.0, 0xffeeeeee);
     batch.fill(atlas, x - 1.0, y - 1.0, 17.0, 17.0, 0xff555555);
     batch.fill(atlas, x, y, 16.0, 16.0, 0xff8b8b8b);
+}
+
+pub(super) fn text_field(
+    batch: &mut HudBatch,
+    atlas: &HudAtlas,
+    (ox, oy): (f32, f32),
+    [rx, ry, w, h]: [f32; 4],
+    text: &str,
+    cursor: Option<usize>,
+    select_all: bool,
+) {
+    let (x, y) = (ox + rx, oy + ry);
+    let border = if cursor.is_some() {
+        0xffeeeeee
+    } else {
+        0xff777777
+    };
+    batch.fill(atlas, x, y, w, h, border);
+    batch.fill(atlas, x + 1.0, y + 1.0, w - 2.0, h - 2.0, 0xff242424);
+    let first = batch.vertices.len();
+    let cursor_width = cursor.map_or(0.0, |cursor| HudBatch::text_width(atlas, &text[..cursor]));
+    let text_x = x + 3.0 - (cursor_width - (w - 6.0)).max(0.0);
+    if select_all {
+        let width = HudBatch::text_width(atlas, text);
+        batch.fill(atlas, text_x, y + 2.0, width, h - 4.0, 0xff385989);
+    }
+    batch.text(atlas, text, text_x, y + 2.0, 0xffeeeeee, false);
+    if cursor.is_some() && !select_all {
+        batch.fill(
+            atlas,
+            text_x + cursor_width,
+            y + 2.0,
+            1.0,
+            h - 4.0,
+            0xffeeeeee,
+        );
+    }
+    batch.clip_since(first, x + 1.0, y + 1.0, x + w - 1.0, y + h - 1.0);
 }
 
 pub(super) fn power_button(

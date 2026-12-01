@@ -14,21 +14,42 @@ use serde_json::{Value, json};
 use winit::keyboard::KeyCode;
 
 mod ae2;
+mod ae2_extra;
+mod ae2_item_menus;
 mod ae2_machines;
 mod ae2_network_machines;
 mod ae2_processing;
 mod apotheosis;
 mod arcane_anvil;
+mod cbc_fuzes;
+mod computercraft;
+mod create_menus;
+mod equipment_menus;
 mod farmers_delight;
+mod magic_tech_menus;
+mod standard;
+mod storage_menus;
 mod supplementaries;
+mod waystones;
+
+pub(super) use equipment_menus::{EXTRA_OWN_BASE, own_slot_id};
 
 pub(super) enum Menu {
     Storage(ae2::State),
     Ae2Machine(ae2_machines::State),
+    Ae2Extra(ae2_extra::State),
     Cooking(farmers_delight::State, Option<[i32; 3]>),
     Reforging(apotheosis::State),
     ArcaneAnvil,
+    CbcFuze(cbc_fuzes::State),
     Supplementaries(supplementaries::State),
+    Waystones(waystones::State),
+    Standard(standard::State),
+    Create(create_menus::State),
+    ComputerCraft(computercraft::State),
+    StorageMenu(storage_menus::State),
+    Equipment(equipment_menus::State),
+    MagicTech(magic_tech_menus::State),
 }
 
 impl Menu {
@@ -45,8 +66,37 @@ impl Menu {
             return ae2_machines::State::open(kind, extra)
                 .map(|state| Self::Ae2Machine(state.with_toolbox(toolbox)));
         }
+        if let Some(variant) = ae2_extra::Variant::from_id(id) {
+            return ae2_extra::State::open(variant, extra, toolbox)
+                .ok()
+                .map(Self::Ae2Extra);
+        }
+        if let Some(fuze) = cbc_fuzes::Fuze::from_id(id) {
+            return cbc_fuzes::State::open(fuze, extra).map(Self::CbcFuze);
+        }
         if let Some(state) = supplementaries::State::open(id, extra) {
             return Some(Self::Supplementaries(state));
+        }
+        if waystones::is_menu(id) {
+            return waystones::State::open(id, extra).ok().map(Self::Waystones);
+        }
+        if let Some(res) = standard::State::open(id, extra) {
+            return res.ok().map(Self::Standard);
+        }
+        if let Some(res) = create_menus::State::open(id, extra) {
+            return res.ok().map(Self::Create);
+        }
+        if let Some(res) = computercraft::State::open(id, extra) {
+            return res.ok().map(Self::ComputerCraft);
+        }
+        if let Some(res) = storage_menus::State::open(id, extra) {
+            return res.ok().map(Self::StorageMenu);
+        }
+        if let Some(res) = equipment_menus::State::open(id, extra) {
+            return res.ok().map(Self::Equipment);
+        }
+        if let Some(res) = magic_tech_menus::State::open(id, extra) {
+            return res.ok().map(Self::MagicTech);
         }
         Some(match id {
             farmers_delight::ID => Self::Cooking(Default::default(), target),
@@ -63,6 +113,37 @@ impl Menu {
         if let Some(kind) = ae2_machines::Kind::from_id(id) {
             return Some(kind.own_slots());
         }
+        if let Some(variant) = ae2_extra::Variant::from_id(id) {
+            return Some(
+                ae2_extra::State::open(variant, &[], None)
+                    .ok()?
+                    .slot_count(),
+            );
+        }
+        if cbc_fuzes::Fuze::from_id(id).is_some() {
+            return Some(0);
+        }
+        if let Some(spec) = standard::find_spec(id) {
+            return Some(spec.own_slots);
+        }
+        if let Some(variant) = create_menus::Variant::from_id(id) {
+            return Some(variant.own_slots());
+        }
+        if let Some(variant) = computercraft::Variant::from_id(id) {
+            return Some(variant.own_slots());
+        }
+        if let Some(variant) = storage_menus::Variant::from_id(id) {
+            return Some(variant.own_slots());
+        }
+        if id == waystones::MODIFIERS_ID {
+            return Some(waystones::MODIFIER_SLOTS);
+        }
+        if waystones::is_menu(id) {
+            return Some(0);
+        }
+        if let Some(variant) = magic_tech_menus::Variant::from_id(id) {
+            return Some(variant.base_own_slots());
+        }
         Some(match id {
             farmers_delight::ID => farmers_delight::OWN_SLOTS,
             apotheosis::ID => apotheosis::OWN_SLOTS,
@@ -72,6 +153,9 @@ impl Menu {
     }
 
     pub(super) fn server_slot(id: &str, slot: usize) -> Option<usize> {
+        if cbc_fuzes::Fuze::from_id(id).is_some() {
+            return None;
+        }
         if let Some(kind) = ae2_machines::Kind::from_id(id) {
             return match kind {
                 ae2_machines::Kind::VibrationChamber => {
@@ -94,7 +178,7 @@ impl Menu {
     fn map_slot(own: usize, slot: usize, hotbar_first: bool) -> Option<usize> {
         let player = slot.saturating_sub(own);
         if slot < own {
-            Some(300 + slot)
+            Some(own_slot_id(slot))
         } else if player >= 36 {
             None
         } else if hotbar_first {
@@ -108,10 +192,41 @@ impl Menu {
         match self {
             Self::Storage(state) => state.slot_count(),
             Self::Ae2Machine(state) => state.slot_count(),
+            Self::Ae2Extra(state) => state.slot_count(),
             Self::Cooking(..) => farmers_delight::OWN_SLOTS,
             Self::Reforging(_) => apotheosis::OWN_SLOTS,
             Self::ArcaneAnvil => arcane_anvil::OWN_SLOTS,
+            Self::CbcFuze(_) => 0,
             Self::Supplementaries(state) => state.slot_count(),
+            Self::Waystones(state) => state.slot_count(),
+            Self::Standard(state) => state.slot_count(),
+            Self::Create(state) => state.slot_count(),
+            Self::ComputerCraft(state) => state.slot_count(),
+            Self::StorageMenu(state) => state.slot_count(),
+            Self::Equipment(state) => state.slot_count(),
+            Self::MagicTech(state) => state.slot_count(),
+        }
+    }
+
+    pub(super) fn wire_slot_count(&self) -> usize {
+        match self {
+            Self::Ae2Extra(state) => state.wire_slot_count(),
+            Self::Supplementaries(state) => state.wire_slots() + 36,
+            Self::Waystones(state) => {
+                if state.slot_count() > 0 {
+                    state.slot_count() + 36
+                } else {
+                    0
+                }
+            }
+            Self::Standard(state) => state.wire_slot_count(),
+            Self::Create(state) => state.wire_slot_count(),
+            Self::ComputerCraft(state) => state.wire_slot_count(),
+            Self::StorageMenu(state) => state.wire_slot_count(),
+            Self::Equipment(state) => state.wire_slot_count(),
+            Self::MagicTech(state) => state.wire_slot_count(),
+            Self::CbcFuze(_) => 0,
+            _ => self.slot_count() + 36,
         }
     }
 
@@ -119,6 +234,10 @@ impl Menu {
         match self {
             Self::Storage(state) => state.sync_contents_count(count),
             Self::Ae2Machine(state) => state.sync_contents_count(count),
+            Self::Ae2Extra(state) => state.sync_contents_count(count),
+            Self::Standard(state) => state.sync_contents_count(count),
+            Self::Equipment(state) => state.sync_contents_count(count),
+            Self::MagicTech(state) => state.sync_contents_count(count),
             _ => None,
         }
     }
@@ -127,6 +246,10 @@ impl Menu {
         match self {
             Self::Storage(state) => state.set_toolbox_slot(slot),
             Self::Ae2Machine(state) => state.set_toolbox_slot(slot),
+            Self::Ae2Extra(state) => {
+                state.toolbox_slot = slot;
+                state.toolbox = state.variant.has_toolbox() && slot.is_some();
+            }
             _ => {}
         }
     }
@@ -143,6 +266,7 @@ impl Menu {
                     Self::server_slot(id, wire_slot)
                 }
             }
+            Self::Ae2Extra(state) => state.incoming_slot(wire_slot),
             Self::Supplementaries(state) => {
                 let wire_own = state.wire_slots();
                 if (state.slot_count()..wire_own).contains(&wire_slot) {
@@ -151,22 +275,29 @@ impl Menu {
                     Self::map_slot(wire_own, wire_slot, false)
                 }
             }
+            Self::Waystones(state) => state.incoming_slot(wire_slot),
+            Self::Standard(state) => state.incoming_slot(wire_slot),
+            Self::Create(state) => state.incoming_slot(wire_slot),
+            Self::ComputerCraft(state) => state.incoming_slot(wire_slot),
+            Self::StorageMenu(state) => state.incoming_slot(wire_slot),
+            Self::Equipment(state) => state.incoming_slot(wire_slot),
+            Self::MagicTech(state) => state.incoming_slot(wire_slot),
             _ => Self::server_slot(id, wire_slot),
         }
     }
 
     pub(super) fn outgoing_slot(&self, id: &str, internal: usize) -> Option<usize> {
-        let wire_own = match self {
-            Self::Supplementaries(state) => state.wire_slots(),
-            _ => self.slot_count(),
-        };
-        (0..wire_own + 36).find(|&wire| self.incoming_slot(id, wire) == Some(internal))
+        let total = self.wire_slot_count();
+        (0..total).find(|&wire| self.incoming_slot(id, wire) == Some(internal))
     }
 
     pub(super) fn slot_locked(&self, internal: usize) -> bool {
         match self {
             Self::Storage(state) => state.slot_locked(internal),
             Self::Ae2Machine(state) => state.slot_locked(internal),
+            Self::Ae2Extra(state) => state.slot_locked(internal),
+            Self::StorageMenu(state) => state.slot_locked(internal),
+            Self::Equipment(state) => state.slot_locked(internal),
             _ => false,
         }
     }
@@ -183,10 +314,19 @@ impl Menu {
         match self {
             Self::Storage(_)
             | Self::Ae2Machine(_)
+            | Self::Ae2Extra(_)
             | Self::ArcaneAnvil
-            | Self::Supplementaries(_) => {}
+            | Self::Supplementaries(_)
+            | Self::Waystones(_) => {}
             Self::Cooking(state, _) => state.set_data(index, value),
             Self::Reforging(state) => state.set_data(index, value),
+            Self::CbcFuze(state) => state.set_data(index, value),
+            Self::Standard(state) => state.set_data(index.max(0) as usize, value),
+            Self::Create(state) => state.set_data(index, value),
+            Self::ComputerCraft(state) => state.set_data(index, value),
+            Self::StorageMenu(state) => state.set_data(index, value),
+            Self::Equipment(_) => {}
+            Self::MagicTech(state) => state.set_data(index, value),
         }
     }
 
@@ -194,10 +334,19 @@ impl Menu {
         match self {
             Self::Storage(state) => state.size(),
             Self::Ae2Machine(state) => state.size(),
+            Self::Ae2Extra(state) => state.variant.size(),
             Self::Cooking(..) => farmers_delight::SIZE,
             Self::Reforging(_) => apotheosis::SIZE,
             Self::ArcaneAnvil => arcane_anvil::SIZE,
+            Self::CbcFuze(_) => cbc_fuzes::SIZE,
             Self::Supplementaries(_) => supplementaries::SIZE,
+            Self::Waystones(state) => state.size(),
+            Self::Standard(state) => state.size(),
+            Self::Create(state) => state.variant.size(),
+            Self::ComputerCraft(state) => state.variant.size(),
+            Self::StorageMenu(state) => state.variant.size(),
+            Self::Equipment(state) => state.variant.size(),
+            Self::MagicTech(state) => state.variant.size(),
         }
     }
 
@@ -205,10 +354,19 @@ impl Menu {
         match self {
             Self::Storage(state) => state.slot_position(slot),
             Self::Ae2Machine(state) => state.slot_position(slot),
+            Self::Ae2Extra(state) => state.slot_position(slot),
             Self::Cooking(..) => farmers_delight::slot_position(slot),
             Self::Reforging(_) => apotheosis::slot_position(slot),
             Self::ArcaneAnvil => arcane_anvil::slot_position(slot),
+            Self::CbcFuze(_) => None,
             Self::Supplementaries(state) => state.slot_position(slot),
+            Self::Waystones(state) => state.slot_position(slot),
+            Self::Standard(state) => state.slot_position(slot),
+            Self::Create(state) => state.slot_position(slot),
+            Self::ComputerCraft(state) => state.slot_position(slot),
+            Self::StorageMenu(state) => state.slot_position(slot),
+            Self::Equipment(state) => state.slot_position(slot),
+            Self::MagicTech(state) => state.slot_position(slot),
         }
     }
 }
@@ -325,19 +483,40 @@ impl Game<'_> {
     }
 
     pub(super) fn mod_menu_filter_slots(&self, slots: &mut Vec<usize>) {
-        if let Some(Menu::Ae2Machine(state)) = self.mod_menu()
-            && let Some(data) = state.processing()
-        {
-            let items = self.mod_menu_slots();
-            slots.retain(|&slot| data.slot_active(slot, items));
+        match self.mod_menu() {
+            Some(Menu::Ae2Machine(state)) => {
+                if let Some(data) = state.processing() {
+                    let items = self.mod_menu_slots();
+                    slots.retain(|&slot| data.slot_active(slot, items));
+                }
+            }
+            Some(Menu::ComputerCraft(state)) => state.filter_slots(slots),
+            Some(Menu::StorageMenu(state)) => state.filter_slots(slots),
+            Some(Menu::Equipment(state)) => state.filter_slots(slots),
+            Some(Menu::MagicTech(state)) => state.filter_slots(slots),
+            _ => {}
         }
     }
 
     pub(super) fn mod_menu_hides_inventory(&self) -> bool {
-        matches!(self.mod_menu(), Some(Menu::Ae2Machine(state)) if !state.kind().has_inventory())
+        match self.mod_menu() {
+            Some(Menu::CbcFuze(_)) => true,
+            Some(Menu::Ae2Machine(state)) => !state.kind().has_inventory(),
+            Some(Menu::Ae2Extra(state)) => state.hides_inventory(),
+            Some(Menu::Waystones(state)) => state.hides_inventory(),
+            Some(Menu::Standard(state)) => state.hides_player_inventory(),
+            Some(Menu::Create(state)) => state.hides_inventory(),
+            Some(Menu::ComputerCraft(state)) => state.hides_inventory(),
+            Some(Menu::StorageMenu(state)) => state.hides_inventory(),
+            Some(Menu::Equipment(state)) => state.hides_inventory(),
+            _ => false,
+        }
     }
 
     pub(super) fn mod_menu_contains_extension(&self, point: (f32, f32)) -> bool {
+        if matches!(self.mod_menu(), Some(Menu::CbcFuze(_))) {
+            return cbc_fuzes::State::preview_at(point);
+        }
         let Some(Menu::Ae2Machine(state)) = self.mod_menu() else {
             return false;
         };
@@ -380,12 +559,33 @@ impl Game<'_> {
                 status["heated"] = json!(self.cooking_pot_heated(*target));
             }
             Menu::Reforging(state) => status["reforging_costs"] = json!(state.base_costs()),
+            Menu::CbcFuze(state) => status["cbc_fuze"] = state.status(),
+            Menu::Waystones(state) => status["waystones"] = state.status(),
+            Menu::Standard(_) => status["standard"] = json!(true),
+            Menu::Create(state) => status["create"] = state.status(),
+            Menu::ComputerCraft(state) => status["computercraft"] = state.status(),
+            Menu::StorageMenu(state) => status["storage_menu"] = state.status(),
+            Menu::Equipment(state) => status["equipment"] = state.status(),
+            Menu::MagicTech(state) => status["magic_tech"] = state.status(),
+            Menu::Ae2Extra(state) => status["ae2_extra"] = json!(state.variant.id()),
             Menu::ArcaneAnvil | Menu::Supplementaries(_) => {}
         }
         status
     }
 
     pub(super) fn mod_menu_nodes(&self, (ox, oy): (f32, f32)) -> Vec<Node> {
+        match self.mod_menu() {
+            Some(Menu::CbcFuze(state)) => return state.nodes((ox, oy)),
+            Some(Menu::Waystones(state)) => return state.nodes((ox, oy)),
+            Some(Menu::Ae2Extra(state)) => return state.nodes((ox, oy)),
+            Some(Menu::Standard(state)) => return state.nodes((ox, oy)),
+            Some(Menu::Create(state)) => return state.nodes((ox, oy)),
+            Some(Menu::ComputerCraft(state)) => return state.nodes((ox, oy)),
+            Some(Menu::StorageMenu(state)) => return state.nodes((ox, oy)),
+            Some(Menu::Equipment(state)) => return state.nodes((ox, oy)),
+            Some(Menu::MagicTech(state)) => return state.nodes((ox, oy)),
+            _ => {}
+        }
         if let Some(Menu::Ae2Machine(state)) = self.mod_menu() {
             if let Some(data) = state.processing() {
                 return data.nodes((ox, oy), self.mod_menu_slots(), |key, fallback| {
@@ -538,7 +738,43 @@ impl Game<'_> {
                 );
             }
             Menu::ArcaneAnvil => arcane_anvil::draw(batch, atlas, origin, &title, &inventory),
+            Menu::CbcFuze(state) => {
+                state.draw(batch, atlas, origin, &title);
+                if let Some(stack) = self.to_stack(state.preview()) {
+                    let [left, top, width, height] = cbc_fuzes::PREVIEW;
+                    let (x, y) = (ox + left, oy + top);
+                    let start = batch.vertices.len();
+                    self.draw_item_model(batch, &stack, x, y);
+                    batch.scale_since(start, x, y, width / 16.0, height / 16.0);
+                }
+            }
             Menu::Supplementaries(state) => state.draw(batch, atlas, origin, &title, &inventory),
+            Menu::Waystones(state) => {
+                state.draw(
+                    batch,
+                    atlas,
+                    origin,
+                    &title,
+                    self.cursor,
+                    |key, fallback| self.translate(key, fallback),
+                );
+            }
+            Menu::Ae2Extra(state) => state.draw(batch, atlas, origin, &title, self.cursor),
+            Menu::Standard(state) => {
+                state.draw(
+                    batch,
+                    atlas,
+                    origin,
+                    &title,
+                    self.cursor,
+                    |key, fallback| self.translate(key, fallback),
+                );
+            }
+            Menu::Create(state) => state.draw(batch, atlas, origin, &title, self.cursor),
+            Menu::ComputerCraft(state) => state.draw(batch, atlas, origin, &title, self.cursor),
+            Menu::StorageMenu(state) => state.draw(batch, atlas, origin, &title, self.cursor),
+            Menu::Equipment(state) => state.draw(batch, atlas, origin, &title, self.cursor),
+            Menu::MagicTech(state) => state.draw(batch, atlas, origin, &title, self.cursor),
         }
         if matches!(self.mod_menu(), Some(Menu::Cooking(..))) && self.slot_view(307).is_none() {
             farmers_delight::draw_empty_container_slot(batch, &self.gui.atlas, origin);
@@ -586,15 +822,55 @@ impl Game<'_> {
             .remote
             .as_mut()
             .and_then(|remote| remote.mod_menu.take());
-        if let Some(Menu::Storage(state)) = &mut menu {
-            let result = state.apply_payload(id, channel, bytes, |kind, reader| {
-                self.decode_storage_key(kind, reader)
-            });
-            if let Err(err) = result
-                && state.record_decode_error()
-            {
-                log::warn!("AE2 terminal payload {channel}: {err}");
+        match &mut menu {
+            Some(Menu::Storage(state)) => {
+                let result = state.apply_payload(id, channel, bytes, |kind, reader| {
+                    self.decode_storage_key(kind, reader)
+                });
+                if let Err(err) = result
+                    && state.record_decode_error()
+                {
+                    log::warn!("AE2 terminal payload {channel}: {err}");
+                }
             }
+            Some(Menu::Ae2Extra(state)) => {
+                if let Err(err) = state.payload(channel, bytes, |kind, reader| {
+                    self.decode_storage_key(kind, reader)
+                }) {
+                    log::debug!("AE2 extra payload {channel}: {err}");
+                }
+            }
+            Some(Menu::Waystones(state)) => {
+                if let Err(err) = state.payload(channel, bytes) {
+                    log::debug!("Waystones payload {channel}: {err}");
+                }
+            }
+            Some(Menu::Create(state)) => {
+                if let Err(err) = state.payload(channel, bytes) {
+                    log::debug!("Create menu payload {channel}: {err}");
+                }
+            }
+            Some(Menu::ComputerCraft(state)) => {
+                if let Err(err) = state.payload(channel, bytes) {
+                    log::debug!("ComputerCraft payload {channel}: {err}");
+                }
+            }
+            Some(Menu::StorageMenu(state)) => {
+                if let Err(err) = state.payload(channel, bytes) {
+                    log::debug!("Storage menu payload {channel}: {err}");
+                }
+            }
+            Some(Menu::Equipment(state)) => {
+                if let Err(err) = state.payload(channel, bytes) {
+                    log::debug!("Equipment menu payload {channel}: {err}");
+                }
+            }
+            Some(Menu::MagicTech(state)) => {
+                if let Err(err) = state.payload(channel, bytes) {
+                    log::debug!("Magic/tech menu payload {channel}: {err}");
+                }
+            }
+            _ => {}
         }
         if let Some(remote) = self.remote.as_mut() {
             remote.mod_menu = menu;
@@ -663,6 +939,10 @@ impl Game<'_> {
             && match self.mod_menu() {
                 Some(Menu::Storage(state)) => state.search_focused(),
                 Some(Menu::Ae2Machine(state)) => state.focused(),
+                Some(Menu::Ae2Extra(state)) => state.focused,
+                Some(Menu::Waystones(state)) => state.focused(),
+                Some(Menu::ComputerCraft(state)) => state.focused(),
+                Some(Menu::StorageMenu(state)) => state.focused(),
                 _ => false,
             }
     }
@@ -677,6 +957,16 @@ impl Game<'_> {
                 let action = state.input(text, id);
                 self.send_storage_action(action);
             }
+            Some(Menu::Ae2Extra(state)) => state.push_text(text),
+            Some(Menu::Waystones(state)) => state.push_search(text),
+            Some(Menu::ComputerCraft(state)) => {
+                let action = state.push_text(text, id);
+                self.handle_cc_action(action);
+            }
+            Some(Menu::StorageMenu(state)) => {
+                let action = state.push_text(text);
+                self.handle_storage_menu_action(action);
+            }
             _ => {}
         }
     }
@@ -684,6 +974,23 @@ impl Game<'_> {
     pub(super) fn mod_menu_key(&mut self, key: KeyCode) -> bool {
         if !self.mod_menu_focus() {
             return false;
+        }
+        if let Some(Menu::Waystones(state)) = self.mod_menu_mut() {
+            return state.key(key);
+        }
+        let id = self.remote_menu_id();
+        if let Some(Menu::Ae2Extra(state)) = self.mod_menu_mut() {
+            let action = state.key(key, id);
+            return self.send_storage_action(action);
+        }
+        if let Some(Menu::ComputerCraft(state)) = self.mod_menu_mut() {
+            let action = state.key(key, id);
+            return self.handle_cc_action(action);
+        }
+        if let Some(Menu::StorageMenu(state)) = self.mod_menu_mut() {
+            let (handled, action) = state.key(key);
+            self.handle_storage_menu_action(action);
+            return handled;
         }
         let control = self.has_control_down();
         let id = self.remote_menu_id();
@@ -728,6 +1035,56 @@ impl Game<'_> {
         }
     }
 
+    fn send_container_button(&self, button: i32) -> bool {
+        let container = self.remote_menu_id();
+        self.send(play::Serverbound::ContainerButtonClick(
+            play::ContainerButtonClick { container, button },
+        ));
+        true
+    }
+
+    fn handle_cc_action(&self, action: computercraft::Action) -> bool {
+        match action {
+            computercraft::Action::Ignored => false,
+            computercraft::Action::Consumed => true,
+            computercraft::Action::Send(channel, data) => {
+                self.send_storage_action(ae2::Click::Send(channel, data))
+            }
+            computercraft::Action::Button(button) => self.send_container_button(button),
+        }
+    }
+
+    fn handle_storage_menu_action(&self, action: storage_menus::Action) -> bool {
+        match action {
+            storage_menus::Action::Ignored => false,
+            storage_menus::Action::Consumed => true,
+            storage_menus::Action::Send(channel, data) => {
+                self.send_storage_action(ae2::Click::Send(channel, data))
+            }
+            storage_menus::Action::Button(button) => self.send_container_button(button),
+        }
+    }
+
+    fn handle_equipment_action(&self, action: equipment_menus::Action) -> bool {
+        match action {
+            equipment_menus::Action::Ignored => false,
+            equipment_menus::Action::Send(channel, data) => {
+                self.send_storage_action(ae2::Click::Send(channel, data))
+            }
+            equipment_menus::Action::Button(button) => self.send_container_button(button),
+        }
+    }
+
+    fn handle_magic_tech_action(&self, action: magic_tech_menus::Action) -> bool {
+        match action {
+            magic_tech_menus::Action::Ignored => false,
+            magic_tech_menus::Action::Send(channel, data) => {
+                self.send_storage_action(ae2::Click::Send(channel, data))
+            }
+            magic_tech_menus::Action::Button(button) => self.send_container_button(button),
+        }
+    }
+
     pub(super) fn mod_menu_move_region(&self, slot: usize) -> bool {
         if self.physical_keys.contains(&KeyCode::Space)
             && let Some(menu @ Menu::Ae2Machine(state)) = self.mod_menu()
@@ -743,11 +1100,53 @@ impl Game<'_> {
         let Some(pos) = self.mod_menu_mouse() else {
             return false;
         };
+        if let Some(Menu::CbcFuze(state)) = self.mod_menu_mut() {
+            if button == 0 && cbc_fuzes::State::confirm_at(pos) {
+                self.close_container();
+                self.screen = Screen::Playing;
+                self.capture(true);
+                return true;
+            }
+            return button == 0 && state.select(pos);
+        }
+        if let Some(Menu::Waystones(state)) = self.mod_menu_mut() {
+            let action = state.click(pos, button);
+            return self.send_storage_action(action);
+        }
+        let id = self.remote_menu_id();
+        if let Some(Menu::Ae2Extra(state)) = self.mod_menu_mut() {
+            let action = state.click(pos, button, id);
+            return self.send_storage_action(action);
+        }
+        if let Some(Menu::Standard(state)) = self.mod_menu()
+            && let Some(btn_id) = state.click_button(pos, button)
+        {
+            return self.send_container_button(btn_id);
+        }
+        if let Some(Menu::Create(state)) = self.mod_menu_mut() {
+            let action = state.click(pos, button);
+            return self.send_storage_action(action);
+        }
+        if let Some(Menu::ComputerCraft(state)) = self.mod_menu_mut() {
+            let action = state.click(pos, button, id);
+            return self.handle_cc_action(action);
+        }
+        if let Some(Menu::StorageMenu(state)) = self.mod_menu_mut() {
+            let action = state.click(pos, button);
+            return self.handle_storage_menu_action(action);
+        }
+        if let Some(Menu::Equipment(state)) = self.mod_menu_mut() {
+            let action = state.click(pos, button, id);
+            return self.handle_equipment_action(action);
+        }
+        if let Some(Menu::MagicTech(state)) = self.mod_menu_mut() {
+            let action = state.click(pos, button, id);
+            return self.handle_magic_tech_action(action);
+        }
         let shift = self.has_shift_down();
         let space = self.physical_keys.contains(&KeyCode::Space);
         let carried = self.carried.is_some();
         let creative = self.creative;
-        let id = self.remote_menu_id();
         let alternate = shift || self.has_control_down();
         if let Some(Menu::Ae2Machine(state)) = self.mod_menu()
             && let Some(data) = state.processing()
@@ -783,13 +1182,34 @@ impl Game<'_> {
         let Some(pos) = self.mod_menu_mouse() else {
             return false;
         };
+        if let Some(Menu::Waystones(state)) = self.mod_menu_mut() {
+            return state.wheel(pos, delta);
+        }
         let shift = self.has_shift_down();
+        if let Some(Menu::CbcFuze(state)) = self.mod_menu_mut() {
+            return state.scroll(pos, delta, shift);
+        }
         let id = self.remote_menu_id();
         let Some(Menu::Storage(state)) = self.mod_menu_mut() else {
             return false;
         };
         let action = state.wheel(pos, delta.round().clamp(-8.0, 8.0) as i32, shift, id);
         self.send_storage_action(action)
+    }
+
+    pub(super) fn tick_mod_menu(&mut self) {
+        if let Some(Menu::CbcFuze(state)) = self.mod_menu_mut()
+            && state.tick()
+        {
+            let payload = state.payload();
+            self.send(play::Serverbound::CustomPayload(payload));
+        }
+    }
+
+    pub(super) fn submit_mod_menu(&self) {
+        if let Some(Menu::CbcFuze(state)) = self.mod_menu() {
+            self.send(play::Serverbound::CustomPayload(state.payload()));
+        }
     }
 }
 
@@ -798,6 +1218,207 @@ mod tests {
     use super::*;
     use horizon_protocol::buf::{Writer, pack_block_pos};
     use horizon_world::nbt::Tag;
+
+    fn open_ae2_item_menu(id: &str, registry_id: i32, host_slot: i32) -> Menu {
+        let mut extra = Writer::new();
+        extra.string("appeng.menu.locator.InventoryItemLocator");
+        extra.i32(host_slot);
+        extra.bool(false); // Opening from the held item in midair.
+        extra.bool(false); // Not returning from a submenu.
+        let mut packet = Writer::new();
+        packet.varint(27);
+        packet.varint(registry_id);
+        packet.nbt(&Tag::String(id.into()));
+        packet.byte_array(&extra.data);
+        let (open, extra) = advanced_open(&packet.data).unwrap();
+        assert_eq!((open.container, open.menu), (27, registry_id));
+        Menu::open(id, None, extra, Some(0)).unwrap()
+    }
+
+    #[test]
+    fn ae2_network_tool_opens_its_nine_card_slots_and_syncs_facade_mode() {
+        let id = "ae2:networktool";
+        let mut menu = open_ae2_item_menu(id, 133, 2);
+        assert_eq!(menu.size(), (176.0, 168.0));
+        assert_eq!(menu.slot_count(), 9);
+        assert!(menu.slot_locked(2));
+        assert!(!menu.slot_locked(0));
+        for (wire, local, point) in [
+            (0, 300, (62.0, 19.0)),
+            (8, 308, (98.0, 55.0)),
+            (9, 0, (8.0, 142.0)),
+            (44, 35, (152.0, 120.0)),
+        ] {
+            assert_eq!(menu.incoming_slot(id, wire), Some(local));
+            assert_eq!(menu.outgoing_slot(id, local), Some(wire));
+            assert_eq!(menu.slot_position(local), Some(point));
+        }
+        assert_eq!(menu.incoming_slot(id, 45), None);
+        let Menu::Ae2Machine(state) = &mut menu else {
+            panic!("expected the Network Tool screen");
+        };
+        let payload = ae2_processing_payload(27, |fields| {
+            fields.i16(1);
+            fields.bool(true);
+        });
+        assert!(!state.apply_payload(28, "ae2:", &payload).unwrap());
+        assert_eq!(state.status()["facade_mode"], false);
+        assert!(state.apply_payload(27, "ae2:", &payload).unwrap());
+        assert!(
+            state
+                .apply_payload(27, "ae2:", &payload[..payload.len() - 1])
+                .is_err()
+        );
+        assert_eq!(state.status(), json!({"host_slot": 2, "facade_mode": true}));
+        assert!(matches!(
+            state.click((65.0, 23.0), 0, false, 27),
+            ae2::Click::Ignored
+        ));
+    }
+
+    fn check_quartz_name(action: ae2::Click, name: &str) {
+        let ae2::Click::Send("ae2:gui_action", bytes) = action else {
+            panic!("expected AE2 Quartz Knife name update");
+        };
+        let mut packet = Reader::new(&bytes);
+        assert_eq!(packet.varint().unwrap(), 27);
+        assert_eq!(packet.string(20).unwrap(), "setName");
+        assert!(packet.bool().unwrap());
+        let value = packet.string(256).unwrap();
+        assert_eq!(serde_json::from_str::<String>(&value).unwrap(), name);
+        assert_eq!(packet.remaining(), 0);
+    }
+
+    #[test]
+    fn ae2_quartz_knife_maps_input_and_output_and_sends_json_names() {
+        let id = "ae2:quartzknife";
+        let mut menu = open_ae2_item_menu(id, 130, 40);
+        assert_eq!(menu.size(), (176.0, 186.0));
+        assert_eq!(menu.slot_count(), 2);
+        assert!(menu.slot_locked(504));
+        assert!(!menu.slot_locked(0));
+        assert_eq!(menu.incoming_slot(id, 0), Some(300));
+        assert_eq!(menu.incoming_slot(id, 1), Some(301));
+        assert_eq!(menu.outgoing_slot(id, 301), Some(1));
+        assert_eq!(menu.incoming_slot(id, 2), Some(0));
+        assert_eq!(menu.incoming_slot(id, 37), Some(35));
+        assert_eq!(menu.incoming_slot(id, 38), None);
+        assert_eq!(menu.slot_position(300), Some((94.0, 44.0)));
+        assert_eq!(menu.slot_position(301), Some((134.0, 44.0)));
+        let Menu::Ae2Machine(state) = &mut menu else {
+            panic!("expected the Quartz Cutting Knife screen");
+        };
+        assert!(state.focused());
+        check_quartz_name(
+            state.input("Quartz \"Mk II\" 🧪", 27),
+            "Quartz \"Mk II\" 🧪",
+        );
+        check_quartz_name(
+            state.key(KeyCode::Backspace, false, 27),
+            "Quartz \"Mk II\" ",
+        );
+        assert!(matches!(
+            state.key(KeyCode::KeyA, true, 27),
+            ae2::Click::Consumed
+        ));
+        check_quartz_name(state.input(&"🧪".repeat(17), 27), &"🧪".repeat(16));
+        assert!(matches!(state.input("Overflow", 27), ae2::Click::Consumed));
+        assert!(matches!(
+            state.click((97.0, 45.0), 0, false, 27),
+            ae2::Click::Ignored
+        ));
+        assert!(!state.focused());
+        assert!(matches!(state.input("Ignored", 27), ae2::Click::Ignored));
+        assert!(matches!(
+            state.click((23.0, 28.0), 0, false, 27),
+            ae2::Click::Consumed
+        ));
+        assert!(matches!(
+            state.key(KeyCode::KeyA, true, 27),
+            ae2::Click::Consumed
+        ));
+        check_quartz_name(state.key(KeyCode::Delete, false, 27), "");
+        assert_eq!(state.status()["name"], "");
+    }
+
+    #[test]
+    fn cbc_fuze_advanced_open_and_slotless_layout() {
+        for (wire_id, name, input, normalized) in [
+            (79, "set_timed_fuze", 498, 495),
+            (80, "set_proximity_fuze", 33, 32),
+            (81, "set_delayed_impact_fuze", 101, 100),
+            (82, "set_delayed_inertia_fuze", 42, 42),
+        ] {
+            let id = format!("createbigcannons:{name}");
+            let mut extra = Writer::new();
+            extra.varint(input);
+            extra.varint(1); // Preview ItemStack count.
+            extra.varint(1400); // Preview item registry ID.
+            extra.varint(0); // Added components.
+            extra.varint(0); // Removed components.
+            let mut packet = Writer::new();
+            packet.varint(12);
+            packet.varint(wire_id);
+            packet.nbt(&Tag::String(id.as_str().into()));
+            packet.byte_array(&extra.data);
+
+            let (open, extra) = advanced_open(&packet.data).unwrap();
+            assert_eq!((open.container, open.menu), (12, wire_id));
+            let menu = Menu::open(&id, None, extra, None).unwrap();
+            assert_eq!(menu.size(), (179.0, 83.0));
+            assert_eq!(menu.slot_count(), 0);
+            assert_eq!(menu.slot_position(0), None);
+            assert_eq!(menu.incoming_slot(&id, 0), None);
+            assert_eq!(menu.outgoing_slot(&id, 0), None);
+            let Menu::CbcFuze(state) = menu else {
+                panic!("expected the CBC fuze screen");
+            };
+            assert_eq!(state.status()["value"], normalized);
+            assert_eq!(state.status()["server_value"], input);
+            assert_eq!(state.preview().as_ref().unwrap().item, 1400);
+            let payload = state.payload();
+            let mut value = Reader::new(&payload.data);
+            assert_eq!(value.varint().unwrap(), 7);
+            assert_eq!(value.varint().unwrap(), normalized);
+            assert_eq!(value.remaining(), 0);
+            assert!(Menu::open(&id, None, &extra[..extra.len() - 1], None).is_none());
+            assert!(Menu::open(&id, None, &[1, 0], None).is_none());
+            let mut trailing = extra.to_vec();
+            trailing.push(0);
+            assert!(Menu::open(&id, None, &trailing, None).is_none());
+        }
+    }
+
+    #[test]
+    fn cbc_fuze_scroll_debounces_and_confirm_sends_cbc_value() {
+        let id = "createbigcannons:set_timed_fuze";
+        let Some(Menu::CbcFuze(mut state)) = Menu::open(id, None, &[1, 1, 1, 0, 0], None) else {
+            panic!("expected the CBC timed fuze screen");
+        };
+        assert!(!state.scroll((20.0, 36.0), 1.0, false));
+        assert!(state.scroll((45.0, 36.0), 1.0, false));
+        assert_eq!(state.status()["value"], 5);
+        for _ in 0..10 {
+            assert!(!state.tick());
+        }
+        assert!(state.scroll((45.0, 36.0), 1.0, true));
+        assert_eq!(state.status()["value"], 25);
+        for _ in 0..19 {
+            assert!(!state.tick());
+        }
+        assert!(state.tick());
+        assert!(!state.tick());
+        let payload = state.payload();
+        assert_eq!(payload.channel, "createbigcannons:neoforge_packet");
+        assert_eq!(payload.data, [7, 25]);
+        state.set_data(1, 77);
+        state.set_data(0, 25);
+        assert_eq!(state.status()["server_value"], 25);
+        assert!(state.select((137.0, 36.0)));
+        assert_eq!(state.payload().data, [7, 0xef, 0x03]); // 495 ticks.
+        assert!(cbc_fuzes::State::confirm_at((151.0, 64.0)));
+        assert!(!cbc_fuzes::State::confirm_at((140.0, 64.0)));
+    }
 
     fn open_ae2_processing_menu(id: &str, registry_id: i32, toolbox: Option<usize>) -> Menu {
         let mut extra = Writer::new();
@@ -1259,5 +1880,282 @@ mod tests {
         writer.varint(70123);
         assert_eq!(advanced_data(&writer.data).unwrap(), (7, 2, 70123));
         assert!(advanced_data(&writer.data[..4]).is_err());
+    }
+
+    fn completeness_extra_for(id: &str) -> Vec<u8> {
+        let mut w = Writer::new();
+        match id {
+            "ae2:priority" => {
+                w.string("appeng.menu.locator.BlockEntityLocator");
+                w.i64(pack_block_pos([1, 64, 1]));
+                w.bool(false);
+                w.varint(5);
+            }
+            "ae2:networktool" | "ae2:quartzknife" => {
+                w.string("appeng.menu.locator.InventoryItemLocator");
+                w.i32(2);
+                w.bool(false);
+                w.bool(false);
+            }
+            "createfood:ration_box_item" | "createfood:cloth_sack_item" => {
+                w.i32(2);
+            }
+            "titanium:addon_container" => {
+                w.string("empty");
+            }
+            _ if id.starts_with("ae2:") => {}
+            "createbigcannons:set_timed_fuze"
+            | "createbigcannons:set_proximity_fuze"
+            | "createbigcannons:set_delayed_impact_fuze"
+            | "createbigcannons:set_delayed_inertia_fuze" => {
+                w.varint(10);
+                w.varint(1);
+                w.varint(1);
+                w.varint(0);
+                w.varint(0);
+            }
+            "supplementaries:lunch_basket" => {
+                w.u8(1);
+                w.i64(pack_block_pos([1, 64, 1]));
+                w.i32(6);
+            }
+            "supplementaries:sack" => {
+                w.u8(1);
+                w.i64(pack_block_pos([1, 64, 1]));
+                w.i32(9);
+            }
+            "waystones:waystone" => {
+                w.i64(pack_block_pos([1, 64, 1]));
+                w.uuid(1);
+                w.string("waystones:waystone");
+                w.nbt(&Tag::String("Home".into()));
+                w.varint(0);
+                w.string("minecraft:overworld");
+                w.i64(0);
+                w.varint(0);
+                w.bool(false);
+                w.varint(0);
+                w.bool(false);
+                w.i32(0);
+                w.bool(false);
+                w.varint(1);
+                w.varint(0);
+            }
+            id if id.starts_with("waystones:") && id != "waystones:waystone_modifiers" => {
+                w.bool(false);
+                w.varint(0);
+                w.varint(0);
+                w.bool(false);
+            }
+            _ => {}
+        }
+        w.data
+    }
+
+    #[test]
+    fn all_157_menus_open_and_round_trip() {
+        const ALL_157_MENUS: [&str; 157] = [
+            "accessories:experimental_menu",
+            "accessories:original_menu",
+            "ae2:basic_cell_chest",
+            "ae2:cellworkbench",
+            "ae2:condenser",
+            "ae2:controller_networkstatus",
+            "ae2:craftamount",
+            "ae2:craftconfirm",
+            "ae2:craftingcpu",
+            "ae2:craftingstatus",
+            "ae2:craftingterm",
+            "ae2:drive",
+            "ae2:energy_level_emitter",
+            "ae2:export_bus",
+            "ae2:formationplane",
+            "ae2:import_bus",
+            "ae2:inscriber",
+            "ae2:interface",
+            "ae2:ioport",
+            "ae2:item_terminal",
+            "ae2:me_chest",
+            "ae2:molecular_assembler",
+            "ae2:networkstatus",
+            "ae2:networktool",
+            "ae2:pattern_provider",
+            "ae2:patternaccessterminal",
+            "ae2:patternterm",
+            "ae2:portable_fluid_cell",
+            "ae2:portable_item_cell",
+            "ae2:priority",
+            "ae2:qnb",
+            "ae2:quartzknife",
+            "ae2:set_stock_amount",
+            "ae2:skychest",
+            "ae2:spatialanchor",
+            "ae2:spatialioport",
+            "ae2:storage_level_emitter",
+            "ae2:storagebus",
+            "ae2:vibrationchamber",
+            "ae2:wireless_access_point",
+            "ae2:wirelesscraftingterm",
+            "ae2:wirelessterm",
+            "aether:accessories",
+            "aether:altar",
+            "aether:book_of_lore",
+            "aether:freezer",
+            "aether:incubator",
+            "apotheosis:augmenting",
+            "apotheosis:gem_case",
+            "apotheosis:gem_cutting",
+            "apotheosis:reforging",
+            "apotheosis:salvage",
+            "apothic_enchanting:enchanting_table",
+            "apothic_enchanting:library",
+            "apothic_enchanting:raven_enchanting_table",
+            "ars_nouveau:storage_lectern",
+            "cataclysm:weapon_fusion",
+            "chipped:workbench",
+            "computercraft:computer",
+            "computercraft:disk_drive",
+            "computercraft:pocket_computer_lectern",
+            "computercraft:pocket_computer_no_term",
+            "computercraft:printer",
+            "computercraft:printout",
+            "computercraft:turtle",
+            "create:attribute_filter",
+            "create:crafting_blueprint",
+            "create:factory_panel_set_item",
+            "create:filter",
+            "create:linked_controller",
+            "create:package_filter",
+            "create:package_port",
+            "create:redstone_requester",
+            "create:schedule",
+            "create:schematic_table",
+            "create:schematicannon",
+            "create:stock_keeper_category",
+            "create:stock_keeper_request",
+            "create:toolbox",
+            "createbigcannons:autocannon_ammo_container",
+            "createbigcannons:set_delayed_impact_fuze",
+            "createbigcannons:set_delayed_inertia_fuze",
+            "createbigcannons:set_proximity_fuze",
+            "createbigcannons:set_timed_fuze",
+            "createfood:cloth_sack",
+            "createfood:cloth_sack_item",
+            "createfood:ration_box",
+            "createfood:ration_box_item",
+            "createoreexcavation:vein_atlas",
+            "curios:curios_container",
+            "deep_aether:combiner_menu",
+            "farmersdelight:cooking_pot",
+            "graveyard:ossuary_screen_handler",
+            "industrialforegoing:conveyor",
+            "industrialforegoing:transporter",
+            "irons_lib:transmog_menu",
+            "irons_spellbooks:arcane_anvil_menu",
+            "irons_spellbooks:inscription_table_menu",
+            "irons_spellbooks:scroll_forge_menu",
+            "kubejs:menu",
+            "l2artifacts:augment",
+            "l2artifacts:dissolve",
+            "l2artifacts:filtered",
+            "l2artifacts:recycle",
+            "l2artifacts:shape",
+            "l2artifacts:upgrade",
+            "l2tabs:curios",
+            "mahoutsukai:mystic_code_inventory",
+            "mowziesmobs:sculptor_trade",
+            "mowziesmobs:umvuthana_trade",
+            "mowziesmobs:umvuthi_trade",
+            "naturalist:elephant",
+            "occultism:otherworld_butcher",
+            "occultism:otherworld_miner",
+            "occultism:ritual_satchel_t1",
+            "occultism:ritual_satchel_t2",
+            "occultism:satchel",
+            "occultism:spirit",
+            "occultism:spirit_transporter",
+            "occultism:stable_wormhole",
+            "occultism:storage_controller",
+            "occultism:storage_remote",
+            "pipez:extract",
+            "pipez:filter",
+            "simulated:linked_typewriter",
+            "solsrelicsystem:aster_table",
+            "sophisticatedbackpacks:backpack",
+            "sophisticatedbackpacks:settings",
+            "supplementaries:cannon",
+            "supplementaries:lunch_basket",
+            "supplementaries:notice_board",
+            "supplementaries:present",
+            "supplementaries:pulley_block",
+            "supplementaries:red_merchant",
+            "supplementaries:sack",
+            "supplementaries:safe",
+            "supplementaries:trapped_present",
+            "titanium:addon_container",
+            "toms_storage:crafting_terminal",
+            "toms_storage:filing_cabinet",
+            "toms_storage:inventory_configurator",
+            "toms_storage:inventory_link",
+            "toms_storage:item_filter",
+            "toms_storage:level_emitter",
+            "toms_storage:storage_terminal",
+            "toms_storage:tag_item_filter",
+            "twilightforest:uncrafting",
+            "waystones:admin_selection",
+            "waystones:inventory_selection",
+            "waystones:portal_scroll_selection",
+            "waystones:portstone_selection",
+            "waystones:sharestone_selection",
+            "waystones:warp_scroll_selection",
+            "waystones:warp_stone_selection",
+            "waystones:waystone",
+            "waystones:waystone_modifiers",
+            "waystones:waystone_selection",
+        ];
+        let uniq: std::collections::BTreeSet<&str> = ALL_157_MENUS.into_iter().collect();
+        assert_eq!(uniq.len(), 157);
+        for id in ALL_157_MENUS {
+            let extra = completeness_extra_for(id);
+            let menu = Menu::open(id, Some([1, 64, 1]), &extra, Some(0))
+                .unwrap_or_else(|| panic!("Menu::open returned None for {id}"));
+            let (w, h) = menu.size();
+            assert!(w > 0.0 && h > 0.0, "invalid size for {id}: {w}x{h}");
+            for wire in 0..menu.wire_slot_count() {
+                if let Some(internal) = menu.incoming_slot(id, wire) {
+                    assert_eq!(
+                        menu.outgoing_slot(id, internal),
+                        Some(wire),
+                        "slot round-trip mismatch on {id} wire={wire} internal={internal}"
+                    );
+                }
+            }
+            let _ = menu.status();
+            let _ = menu.nodes((0.0, 0.0));
+        }
+    }
+
+    #[test]
+    fn mod_menu_channels_are_recognized() {
+        for ch in [
+            "ae2:pattern_access_terminal",
+            "ae2:craft_confirm_plan",
+            "waystones:waystone_groups",
+            "create:logistics_stock_response",
+            "createoreexcavation:veins_info",
+            "computercraft:computer_terminal",
+            "toms_storage:data",
+            "ars_nouveau:server_to_client_storage",
+            "occultism:update_stacks",
+            "curios:server_page",
+            "sophisticatedbackpacks:backpack_contents",
+            "apothic_enchanting:stats",
+            "solsrelicsystem:milestone_upgrade",
+            "industrialforegoing:conveyor_splitting_sync_entity",
+            "twilightforest:sync_uncrafting_config",
+        ] {
+            assert!(horizon_client::net::is_mod_menu_channel(ch), "missing {ch}");
+        }
+        assert!(!horizon_client::net::is_mod_menu_channel("minecraft:brand"));
     }
 }

@@ -2673,15 +2673,7 @@ impl Game<'_> {
                     Err(err) => log::debug!("NeoForge menu data payload: {err}"),
                 }
             }
-            C::CustomPayload(p)
-                if matches!(
-                    p.channel.as_str(),
-                    horizon_client::net::AE2_STORAGE_CHANNEL
-                        | horizon_client::net::AE2_GUI_SYNC_CHANNEL
-                        | horizon_client::net::AE2_LINK_STATUS_CHANNEL
-                        | horizon_client::net::AE2_CONFIG_CHANNEL
-                ) =>
-            {
+            C::CustomPayload(p) if horizon_client::net::is_mod_menu_channel(&p.channel) => {
                 self.mod_menu_payload(&p.channel, &p.data);
             }
             C::CustomPayload(p)
@@ -4769,6 +4761,7 @@ impl Game<'_> {
     /// One client tick while connected (Minecraft.tick with a ClientLevel).
     pub(super) fn tick_remote(&mut self) -> Result<()> {
         self.tick_remote_level()?;
+        self.tick_mod_menu();
         // Client mods tick on any server, single player's own included.
         horizon_client::spans::time("r_native", || self.native_tick());
         self.tell_native_now();
@@ -6078,7 +6071,11 @@ impl Game<'_> {
     fn remote_use(&mut self) {
         // Minecraft.startUseItem returns before resetting rightClickDelay
         // while a survival block break is active.
-        if self.remote.as_ref().is_some_and(|r| r.destroying.is_some() || r.wheel.drag.is_some()) {
+        if self
+            .remote
+            .as_ref()
+            .is_some_and(|r| r.destroying.is_some() || r.wheel.drag.is_some())
+        {
             return;
         }
         self.use_delay = 4;
@@ -6242,10 +6239,12 @@ impl Game<'_> {
                 .as_ref()
                 .is_some_and(|s| &*s.item == "minecraft:armor_stand")
                 && self.armor_stand_spawn(&hit).is_some();
-            let wheel = (hand == Hand::Main && !spectator && held.is_none()
+            let wheel = (hand == Hand::Main
+                && !spectator
+                && held.is_none()
                 && !(self.keys.contains(&KeyCode::ShiftLeft) && self.offhand.is_some()))
-                .then(|| self.steering_wheel_at(hit.pos))
-                .flatten();
+            .then(|| self.steering_wheel_at(hit.pos))
+            .flatten();
             if wheel.is_some() && !self.remote.as_ref().unwrap().wheel.clicked {
                 // A held use key repeats ordinary block interactions. A wheel
                 // drag starts once per press, even if its target was lost.
@@ -7483,6 +7482,7 @@ impl Game<'_> {
             .as_ref()
             .and_then(|r| r.menu.as_ref().map(|m| m.0))
             .unwrap_or(0);
+        self.submit_mod_menu();
         self.send(S::ContainerClose(play::ContainerClose { container: id }));
         self.remote_close_local();
     }

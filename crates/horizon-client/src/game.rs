@@ -6907,12 +6907,19 @@ impl Game<'_> {
         if let Some(v) = self.station_slots().or_else(|| self.mount_slots()) {
             return v;
         }
-        if self.mod_menu_hides_inventory() {
+        let hides_inv = self.mod_menu_hides_inventory();
+        if hides_inv && self.container_size() == 0 {
             return Vec::new();
         }
-        let mut v: Vec<usize> = (0..36).collect();
+        let mut v: Vec<usize> = if hides_inv {
+            Vec::new()
+        } else {
+            (0..36).collect()
+        };
         match self.container_kind() {
-            Some(BlockEntity::Chest(_)) => v.extend((0..self.container_size()).map(|i| 300 + i)),
+            Some(BlockEntity::Chest(_)) => {
+                v.extend((0..self.container_size()).map(mod_menus::own_slot_id));
+            }
             Some(BlockEntity::Furnace(_)) => v.extend(300..303),
             Some(BlockEntity::Brewing(_)) => v.extend(300..305),
             Some(BlockEntity::Crafter(_)) => v.extend(300..310),
@@ -7022,6 +7029,9 @@ impl Game<'_> {
         })
     }
     fn slot_mut(&mut self, i: usize) -> &mut Option<ItemStack> {
+        if i >= mod_menus::EXTRA_OWN_BASE {
+            return self.container_slot_mut(200 + (i - mod_menus::EXTRA_OWN_BASE));
+        }
         if i >= mount_menu::SADDLE {
             return self.mount_slot_mut(i);
         }

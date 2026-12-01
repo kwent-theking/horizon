@@ -446,6 +446,7 @@ fn skip_ae2_component(
         "ae2:entangled_singularity_id" => {
             r.varlong()?;
         }
+        "ae2:name_press_name" => skip::nbt(r)?,
         "ae2:stored_energy" | "ae2:energy_capacity" => {
             r.f64()?;
         }
@@ -466,6 +467,38 @@ fn skip_ae2_component(
             r.bool()?; // Substitute items.
             r.bool()?; // Substitute fluids.
         }
+        "ae2:encoded_processing_pattern" => {
+            // GenericStack.STREAM_CODEC.apply(ByteBufCodecs.list()) * 2
+            for _ in 0..2 {
+                for _ in 0..r.count(r.remaining())? {
+                    if !r.bool()? {
+                        continue;
+                    }
+                    let key_type = r.varint()?;
+                    let name = key_name(key_type);
+                    match name.as_deref().or(match key_type {
+                        0 => Some("ae2:i"),
+                        1 => Some("ae2:f"),
+                        _ => None,
+                    }) {
+                        Some("ae2:i") => skip_slot(r, depth)?,
+                        Some("ae2:f") => {
+                            if r.varint()? <= 0 {
+                                return Err(Error::new("empty AE2 fluid storage key"));
+                            }
+                            r.varint()?; // Fluid id.
+                            skip_patch(r, depth)?;
+                        }
+                        _ => {
+                            return Err(Error::new(format!(
+                                "unknown AE2 storage key type {key_type}"
+                            )));
+                        }
+                    }
+                    r.varlong()?;
+                }
+            }
+        }
         "ae2:encoded_stonecutting_pattern" | "ae2:encoded_smithing_table_pattern" => {
             let stacks = if name == "ae2:encoded_stonecutting_pattern" {
                 2 // Input and output.
@@ -478,7 +511,7 @@ fn skip_ae2_component(
             r.bool()?; // Substitute items.
             skip::ident(r)?; // Recipe id.
         }
-        "ae2:storage_cell_inv" | "ae2:storage_cell_config_inv" => {
+        "ae2:storage_cell_inv" | "ae2:storage_cell_config_inv" | "ae2:exported_config_inv" => {
             for _ in 0..r.count(r.remaining())? {
                 if !r.bool()? {
                     continue;
@@ -507,6 +540,75 @@ fn skip_ae2_component(
                 r.varlong()?;
             }
         }
+        "ae2:wrapped_stack" => {
+            if r.bool()? {
+                let key_type = r.varint()?;
+                let name = key_name(key_type);
+                match name.as_deref().or(match key_type {
+                    0 => Some("ae2:i"),
+                    1 => Some("ae2:f"),
+                    _ => None,
+                }) {
+                    Some("ae2:i") => skip_slot(r, depth)?,
+                    Some("ae2:f") => {
+                        if r.varint()? <= 0 {
+                            return Err(Error::new("empty AE2 fluid storage key"));
+                        }
+                        r.varint()?;
+                        skip_patch(r, depth)?;
+                    }
+                    _ => {
+                        return Err(Error::new(format!(
+                            "unknown AE2 storage key type {key_type}"
+                        )));
+                    }
+                }
+                r.varlong()?;
+            }
+        }
+        "ae2:exported_settings_source" | "ae2:exported_custom_name" => skip::nbt(r)?,
+        "ae2:exported_upgrades" | "ae2:exported_patterns" | "ae2:crafting_inv" => {
+            for _ in 0..r.count(r.remaining())? {
+                skip_slot(r, depth)?;
+            }
+        }
+        "ae2:exported_settings" => {
+            for _ in 0..r.count(r.remaining())? {
+                skip::string(r)?;
+                skip::string(r)?;
+            }
+        }
+        "ae2:exported_priority"
+        | "ae2:exported_p2p_type"
+        | "ae2:selected_color"
+        | "ae2:facade_item" => {
+            r.varint()?;
+        }
+        "ae2:exported_p2p_frequency" => {
+            r.i16()?;
+        }
+        "ae2:memory_card_colors" => {
+            for _ in 0..8 {
+                r.varint()?;
+            }
+        }
+        "ae2:exported_level_emitter_value" => {
+            r.varlong()?;
+        }
+        "ae2:exported_push_direction" => {
+            r.varint()?;
+        }
+        "ae2:enabled_key_types" => {
+            for _ in 0..r.count(r.remaining())? {
+                r.varint()?;
+            }
+        }
+        "ae2:facade_cycle_property" | "ae2:missing_content_error" => skip::string(r)?,
+        "ae2:spatial_plot_info" => {
+            r.varint()?;
+            r.i64()?;
+        }
+        "ae2:missing_content_itemstack_data" | "ae2:missing_content_aekey_data" => skip::nbt(r)?,
         _ => return Ok(false),
     }
     Ok(true)
@@ -1413,6 +1515,20 @@ mod tests {
     }
 
     #[test]
+    fn ae2_name_press_component_leaves_the_next_slot_aligned() {
+        let mut wire = nbt_string("Sapphire \"Mk II\"");
+        let end = wire.len();
+        let next = stack_767(1, 9, &[], &[]);
+        wire.extend_from_slice(&next);
+        let mut reader = Reader::new(&wire);
+        assert!(skip_ae2_component("ae2:name_press_name", &mut reader, 1, |_| None).unwrap());
+        assert_eq!(reader.bytes(next.len()).unwrap(), next.as_slice());
+        assert_eq!(reader.remaining(), 0);
+        let mut truncated = Reader::new(&wire[..end - 1]);
+        assert!(skip_ae2_component("ae2:name_press_name", &mut truncated, 1, |_| None).is_err());
+    }
+
+    #[test]
     fn ae2_assembler_pattern_components_leave_the_next_slot_aligned() {
         let input = stack_767(1, 4, &[(5, nbt_string("Ingredient"))], &[]);
         let base = stack_767(1, 6, &[], &[]);
@@ -1518,5 +1634,62 @@ mod tests {
         let mut expected = vec![1, 6];
         expected.extend_from_slice(&name);
         assert_eq!(w.data, expected);
+    }
+
+    #[test]
+    fn skips_remaining_ae2_components_without_losing_alignment() {
+        let mut w = Writer::new();
+        w.bool(true);
+        w.varint(0); // ae2:i
+        w.varint(1); // count
+        w.varint(5); // item id
+        w.varint(0);
+        w.varint(0);
+        w.varlong(12); // amount
+        w.nbt(&Tag::String("CustomName".into()));
+        w.varint(2); // exported_settings len
+        w.string("a");
+        w.string("b");
+        w.string("c");
+        w.string("d");
+        w.varint(7); // exported_priority
+        w.i16(42); // exported_p2p_frequency
+        for c in 0..8 {
+            w.varint(c); // memory_card_colors
+        }
+        w.varlong(999); // exported_level_emitter_value
+        w.varint(3); // exported_push_direction
+        w.varint(1); // enabled_key_types count
+        w.varint(0);
+        w.string("facade"); // facade_cycle_property
+        w.varint(5); // spatial_plot_info
+        w.i64(-1);
+        w.u8(0x5A); // trailing sentinel
+
+        let mut r = Reader::new(&w.data);
+        for name in [
+            "ae2:wrapped_stack",
+            "ae2:exported_custom_name",
+            "ae2:exported_settings",
+            "ae2:exported_priority",
+            "ae2:exported_p2p_frequency",
+            "ae2:memory_card_colors",
+            "ae2:exported_level_emitter_value",
+            "ae2:exported_push_direction",
+            "ae2:enabled_key_types",
+            "ae2:facade_cycle_property",
+            "ae2:spatial_plot_info",
+        ] {
+            assert!(
+                skip_ae2_component(name, &mut r, 1, |_| None).unwrap(),
+                "failed to skip {name}"
+            );
+        }
+        assert_eq!(r.u8().unwrap(), 0x5A);
+        assert_eq!(r.remaining(), 0);
+
+        // Truncated wrapped_stack rejects cleanly
+        let mut bad = Reader::new(&w.data[..4]);
+        assert!(skip_ae2_component("ae2:wrapped_stack", &mut bad, 1, |_| None).is_err());
     }
 }

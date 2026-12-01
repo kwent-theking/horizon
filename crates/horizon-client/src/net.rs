@@ -1224,23 +1224,20 @@ fn receive_play(
                     ADVANCED_ENTITY_SPAWN_CHANNEL
                         | ADVANCED_OPEN_SCREEN_CHANNEL
                         | ADVANCED_CONTAINER_DATA_CHANNEL
-                        | AE2_STORAGE_CHANNEL
-                        | AE2_GUI_SYNC_CHANNEL
-                        | AE2_LINK_STATUS_CHANNEL
-                        | AE2_CONFIG_CHANNEL
                         | CONTRAPTION_STALL_CHANNEL
-                ) || (p.channel == CBC_ANIMATE_CHANNEL
-                    && matches!(
-                        p.data.first(),
-                        Some(
-                            &CBC_ANIMATE_PACKET
-                                | &CBC_EXPLODE_PACKET
-                                | &CBC_FLUID_EXPLODE_PACKET
-                                | &CBC_BLOCK_HIT_PACKET
-                                | &CBC_BREAK_PROGRESS_PACKET
-                                | &CBC_BLAST_SOUND_PACKET
-                        )
-                    ))
+                ) || is_mod_menu_channel(&p.channel)
+                    || (p.channel == CBC_ANIMATE_CHANNEL
+                        && matches!(
+                            p.data.first(),
+                            Some(
+                                &CBC_ANIMATE_PACKET
+                                    | &CBC_EXPLODE_PACKET
+                                    | &CBC_FLUID_EXPLODE_PACKET
+                                    | &CBC_BLOCK_HIT_PACKET
+                                    | &CBC_BREAK_PROGRESS_PACKET
+                                    | &CBC_BLAST_SOUND_PACKET
+                            )
+                        ))
                     || (p.channel == RPL_PRECISE_MOTION_CHANNEL
                         && matches!(p.data.first(), Some(&1 | &RPL_BURST_SYNC_PACKET))) =>
             {
@@ -2533,6 +2530,78 @@ mod buf_ext {
     pub fn write_varint_out(value: i32, out: &mut Vec<u8>) {
         write_varint(value, out);
     }
+}
+
+/// Channels dispatched to active `mod_menus` handlers on clientbound play packets.
+pub fn is_mod_menu_channel(channel: &str) -> bool {
+    matches!(
+        channel,
+        AE2_STORAGE_CHANNEL
+            | AE2_GUI_SYNC_CHANNEL
+            | AE2_LINK_STATUS_CHANNEL
+            | AE2_CONFIG_CHANNEL
+            | "ae2:pattern_access_terminal"
+            | "ae2:clear_pattern_access_terminal"
+            | "ae2:craft_confirm_plan"
+            | "ae2:crafting_status"
+            | "ae2:crafting_job_status"
+            | "ae2:network_status"
+            | "waystones:known_waystones"
+            | "waystones:update_waystone"
+            | "waystones:waystone_removed"
+            | "waystones:waystone_groups"
+            | "waystones:sorting_index"
+            | "waystones:player_waystone_cooldowns"
+            | "waystones:clientbound_set_preferences"
+            | "waystones:sync_config"
+            | "create:logistics_stock_response"
+            | "create:redstone_requester_effect"
+            | "createoreexcavation:veins_info"
+            | "computercraft:computer_terminal"
+            | "computercraft:upload_result"
+            | "toms_storage:data"
+            | "ars_nouveau:server_to_client_storage"
+            | "ars_nouveau:update_storage_packet"
+            | "ars_nouveau:terminal_settings"
+            | "occultism:update_stacks"
+            | "occultism:update_linked_machines"
+            | "occultism:update_mouse_held_item"
+            | "accessories:main"
+            | "curios:sync_stack"
+            | "curios:grabbed_item"
+            | "curios:sync_curios"
+            | "curios:sync_data"
+            | "curios:sync_modifiers"
+            | "curios:sync_render"
+            | "curios:sync_active"
+            | "curios:break"
+            | "curios:server_page"
+            | "curios:set_icons"
+            | "curios:quick_move"
+            | "aether:grab_from_accessories_inventory"
+            | "sophisticatedbackpacks:backpack_contents"
+            | "sophisticatedbackpacks:sync_client_info"
+            | "apotheosis:reroll_result"
+            | "apothic_enchanting:stats"
+            | "apothic_enchanting:clue"
+            | "apothic_enchanting:enchantment_info"
+            | "solsrelicsystem:milestone_upgrade"
+            | "solsrelicsystem:aster_core_preview"
+            | "solsrelicsystem:dust_reroll_preview"
+            | "solsrelicsystem:dust_reroll_result"
+            | "solsrelicsystem:recycle_preview"
+            | "solsrelicsystem:resonance_ascension_preview"
+            | "solsrelicsystem:resonance_ascension_result"
+            | "solsrelicsystem:phantom_slot_sync"
+            | "solsrelicsystem:relic_config_sync"
+            | "supplementaries:s2c_control_cannon"
+            | "supplementaries:sync_cannon"
+            | "supplementaries:s2c_sync_trades"
+            | "industrialforegoing:conveyor_splitting_sync_entity"
+            | "industrialforegoing:transporter_sync"
+            | "titanium:tile_field"
+            | "twilightforest:sync_uncrafting_config"
+    )
 }
 
 /// Length of the leading VarInt of an encoded packet.
