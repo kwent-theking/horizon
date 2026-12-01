@@ -9,7 +9,7 @@ use horizon_client::{
 use horizon_protocol::{
     Error, Result,
     buf::{Reader, Writer, unpack_block_pos},
-    item::{Slot, Stack, decode_slot_767},
+    item::{Stack, decode_slot_767},
 };
 use horizon_world::nbt::Tag;
 use serde_json::{Value, json};
@@ -271,7 +271,7 @@ pub(super) struct State {
     catalog: BTreeMap<CatalogKey, CatalogEntry>,
     catalog_row: usize,
     matching_catalog_count: usize,
-    cursor_update: Option<Slot>,
+    cursor_update: Option<Option<Stack>>,
 }
 
 impl State {
@@ -550,7 +550,7 @@ impl State {
         }
     }
 
-    pub(super) fn take_cursor_update(&mut self) -> Option<Slot> {
+    pub(super) fn take_cursor_update(&mut self) -> Option<Option<Stack>> {
         self.cursor_update.take()
     }
 
