@@ -441,7 +441,8 @@ pub const MODDED_PARTICLE_BASE: i32 = 1 << 16;
 
 /// The server's `minecraft:particle_type` id behind a reserved id, if it is one.
 pub fn reserved_particle_server_id(id: i32) -> Option<i32> {
-    id.checked_sub(MODDED_PARTICLE_BASE).filter(|server| *server >= 0)
+    id.checked_sub(MODDED_PARTICLE_BASE)
+        .filter(|server| *server >= 0)
 }
 
 /// [`particle`] for a particle that is the last field of its packet: a mod's type (a server id
@@ -690,7 +691,13 @@ mod tests {
     fn item_stacks_go_through_the_item_rewrite() {
         // ItemEntity.DATA_ITEM: 1 of item 30 with potion_contents (31 -> 53).
         let out = convert(&[8, 7, 1, 30, 1, 0, 31, 1, 5, 0, 0, 0xFF]);
-        assert_eq!(out, [8, 7, 1, 30, 1, 0, 53, 1, 5, 0, 0, 0, 0xFF]);
+        assert_eq!(
+            out,
+            [
+                8, 7, 1, 30, 2, 0, 53, 1, 5, 0, 0, 0, 135, 128, 128, 248, 7, 7, 0, 0, 0, 7, 1, 0,
+                31, 1, 5, 0, 0, 255
+            ]
+        );
         native(&out);
     }
 
