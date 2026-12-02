@@ -85,7 +85,7 @@ pub(super) fn inventory_locator_slot(extra: &[u8]) -> Option<usize> {
     (slot < 36 || slot == 40).then_some(slot)
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub(super) struct Key {
     pub(super) name: String,
     pub(super) resource: String,

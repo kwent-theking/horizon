@@ -8,7 +8,7 @@ use horizon_client::{
 };
 use horizon_protocol::{
     Error, Result,
-    buf::{Reader, Writer, unpack_block_pos},
+    buf::{Reader, Writer, pack_block_pos, unpack_block_pos},
     item::{Stack, decode_slot_767},
 };
 use horizon_world::nbt::Tag;
@@ -31,6 +31,8 @@ const OCCULTISM_TAKE_ITEM_CHANNEL: &str = "occultism:take_item";
 const OCCULTISM_INSERT_ITEM_CHANNEL: &str = "occultism:insert_mouse_held_item";
 const MAX_OCCULTISM_CATALOG_BYTES: u64 = 16 * 1024 * 1024;
 const CATALOG_CELL: f32 = 18.0;
+const OCCULTISM_REQUEST_ORDER_CHANNEL: &str = "occultism:request_order";
+const OCCULTISM_CLEAR_CRAFTING_CHANNEL: &str = "occultism:clear_crafting_matrix";
 const OCCULTISM_FILTER_MODE_CHANNEL: &str = "occultism:set_filter_mode";
 
 pub(super) const IDS: [&str; 19] = [
@@ -167,10 +169,15 @@ impl Variant {
         match self {
             Self::TomsStorageTerminal => (196.0, 202.0),
             Self::TomsCraftingTerminal => (196.0, 256.0),
-            Self::TomsFilingCabinet => (176.0, 203.0),
-            Self::ArsStorageLectern => (202.0, 244.0),
+            Self::TomsFilingCabinet => (250.0, 203.0),
+            Self::TomsInventoryLink
+            | Self::TomsInventoryConfigurator
+            | Self::TomsItemFilter
+            | Self::TomsTagItemFilter
+            | Self::TomsLevelEmitter => (278.0, 166.0),
+            Self::ArsStorageLectern => (310.0, 244.0),
             Self::OccStorageController | Self::OccStableWormhole | Self::OccStorageRemote => {
-                (224.0, 270.0)
+                (332.0, 270.0)
             }
             Self::OccSpiritTransporter => (176.0, 222.0),
             Self::OccOtherworldButcher => (176.0, 193.0),
@@ -254,6 +261,97 @@ impl CatalogLayout {
     }
 }
 
+#[derive(Clone, Debug, Default)]
+struct TerminalSettings {
+    control: i32,
+    reverse: bool,
+    sort: i32,
+    search: i32,
+    expanded: bool,
+}
+
+impl TerminalSettings {
+    fn read(reader: &mut Reader<'_>) -> Result<Self> {
+        let settings = Self {
+            control: reader.i32()?,
+            reverse: reader.bool()?,
+            sort: reader.i32()?,
+            search: reader.i32()?,
+            expanded: reader.bool()?,
+        };
+        if !(0..=1).contains(&settings.control)
+            || !(0..=1).contains(&settings.sort)
+            || !(0..=1).contains(&settings.search)
+        {
+            return Err(Error::new("invalid Ars terminal settings"));
+        }
+        Ok(settings)
+    }
+
+    fn write(&self, writer: &mut Writer) {
+        writer.i32(self.control);
+        writer.bool(self.reverse);
+        writer.i32(self.sort);
+        writer.i32(self.search);
+        writer.bool(self.expanded);
+    }
+}
+
+#[derive(Clone, Debug)]
+struct Machine {
+    extract: Option<(i64, String)>,
+    insert: Option<(i64, String)>,
+    extract_id: Option<String>,
+    insert_id: Option<String>,
+    extract_loaded: bool,
+    insert_loaded: bool,
+    extract_side: i32,
+    insert_side: i32,
+    name: String,
+}
+
+fn read_global_pos(reader: &mut Reader<'_>) -> Result<Option<(i64, String)>> {
+    if reader.bool()? {
+        Ok(Some((reader.i64()?, reader.string(32767)?)))
+    } else {
+        Ok(None)
+    }
+}
+
+fn read_machine(reader: &mut Reader<'_>) -> Result<Machine> {
+    let extract = read_global_pos(reader)?;
+    let extract_id = if reader.bool()? {
+        Some(reader.string(32767)?)
+    } else {
+        None
+    };
+    let extract_loaded = reader.bool()?;
+    let extract_side = reader.varint()?;
+    let insert = read_global_pos(reader)?;
+    let insert_id = if reader.bool()? {
+        Some(reader.string(32767)?)
+    } else {
+        None
+    };
+    let insert_loaded = reader.bool()?;
+    let insert_side = reader.varint()?;
+    let name = reader.string(32767)?;
+    if !(0..6).contains(&extract_side) || !(0..6).contains(&insert_side) {
+        return Err(Error::new("invalid Occultism machine facing"));
+    }
+    Ok(Machine {
+        extract,
+        insert,
+        extract_id,
+        insert_id,
+        extract_loaded,
+        insert_loaded,
+        extract_side,
+        insert_side,
+        name,
+    })
+}
+
 #[derive(Clone, Debug)]
 pub(super) struct State {
     pub(super) variant: Variant,
@@ -266,6 +364,18 @@ pub(super) struct State {
     blacklist: bool,
     scroll_row: i32,
     storage_tabs: Vec<String>,
+    selected_tab: Option<String>,
+    link_channels: Vec<Tag>,
+    selected_link: Option<Tag>,
+    link_row: usize,
+    new_link_public: bool,
+    settings: TerminalSettings,
+    tab_row: usize,
+    autocrafting: bool,
+    machines: Vec<Machine>,
+    order_context: Option<(String, Vec<u8>)>,
+    linked_controller: Option<([i32; 3], String)>,
+    remote_host_slot: Option<usize>,
     stored_total: i64,
     used_types: i32,
     catalog: BTreeMap<CatalogKey, CatalogEntry>,
@@ -275,6 +385,10 @@ pub(super) struct State {
 }
 
 impl State {
+    pub(super) fn context_target(&self) -> Option<[i32; 3]> {
+        self.pos
+    }
+
     pub(super) fn open(id: &str, extra: &[u8]) -> Option<Result<Self>> {
         let variant = Variant::from_id(id)?;
         Some(Self::decode(variant, extra))
@@ -285,6 +399,7 @@ impl State {
         let mut pos = None;
         let mut entity_id = None;
         let mut locked_player_slot = None;
+        let mut remote_host_slot = None;
 
         match variant {
             Variant::TomsStorageTerminal
@@ -314,6 +429,11 @@ impl State {
             Variant::OccStorageRemote => {
                 if !extra.is_empty() {
                     let s = r.varint()?;
+                    remote_host_slot = match s {
+                        -1 => Some(504),
+                        0..=35 => Some(s as usize),
+                        _ => None,
+                    };
                     if r.remaining() != 0 {
                         return Err(Error::new("trailing storage_remote extra data"));
                     }
@@ -359,6 +479,18 @@ impl State {
             blacklist: false,
             scroll_row: 0,
             storage_tabs: Vec::new(),
+            selected_tab: None,
+            link_channels: Vec::new(),
+            selected_link: None,
+            link_row: 0,
+            new_link_public: false,
+            settings: TerminalSettings::default(),
+            tab_row: 0,
+            autocrafting: false,
+            machines: Vec::new(),
+            order_context: None,
+            linked_controller: None,
+            remote_host_slot,
             stored_total: 0,
             used_types: 0,
             catalog: BTreeMap::new(),
@@ -427,6 +559,9 @@ impl State {
                 self.data.resize(idx + 1, 0);
             }
             self.data[idx] = value;
+            if self.variant == Variant::TomsLevelEmitter && idx == 0 && !self.focused {
+                self.search = value.to_string();
+            }
         }
     }
 
@@ -555,6 +690,9 @@ impl State {
     }
 
     fn catalog_layout(&self) -> Option<CatalogLayout> {
+        if self.variant.occultism_terminal() && self.autocrafting {
+            return None;
+        }
         let (x, y, columns, rows) = match self.variant {
             Variant::TomsStorageTerminal => (8.0, 22.0, 10, 5),
             Variant::TomsCraftingTerminal => (8.0, 22.0, 6, 5),
@@ -572,9 +710,29 @@ impl State {
 
     fn matching_entries(&self) -> impl Iterator<Item = (&CatalogKey, &CatalogEntry)> {
         let search = self.search.to_lowercase();
-        self.catalog.iter().filter(move |(_, entry)| {
-            entry.count > 0 && (search.is_empty() || entry.search_name.contains(&search))
-        })
+        let mut entries = self
+            .catalog
+            .iter()
+            .filter(move |(_, entry)| {
+                entry.count > 0 && (search.is_empty() || entry.search_name.contains(&search))
+            })
+            .collect::<Vec<_>>();
+        if self.variant == Variant::ArsStorageLectern {
+            entries.sort_by(|(ka, a), (kb, b)| {
+                let order = if self.settings.sort == 0 {
+                    b.count.cmp(&a.count)
+                } else {
+                    a.search_name.cmp(&b.search_name)
+                }
+                .then_with(|| ka.cmp(kb));
+                if self.settings.reverse {
+                    order.reverse()
+                } else {
+                    order
+                }
+            });
+        }
+        entries.into_iter()
     }
 
     fn max_catalog_row(&self, layout: CatalogLayout) -> usize {
@@ -647,6 +805,52 @@ impl State {
                     }
                     self.refresh_catalog_view();
                 }
+                if self.variant == Variant::TomsInventoryLink {
+                    let channels = match tag.get("list") {
+                        Some(Tag::List(channels)) if channels.len() <= 4096 => channels.clone(),
+                        None => self.link_channels.clone(),
+                        _ => return Err(Error::new("invalid Tom's link channel list")),
+                    };
+                    if channels.iter().any(|channel| {
+                        !matches!(channel.get("id"),Some(Tag::IntArray(id)) if id.len()==4)
+                            || !matches!(channel.get("d"), Some(Tag::String(_)))
+                            || !matches!(channel.get("p"), Some(Tag::Byte(_)))
+                    }) {
+                        return Err(Error::new("invalid Tom's link channel"));
+                    }
+                    let selected = tag.get("selected").cloned();
+                    if selected
+                        .as_ref()
+                        .is_some_and(|id| !matches!(id,Tag::IntArray(id) if id.len()==4))
+                    {
+                        return Err(Error::new("invalid selected Tom's link UUID"));
+                    }
+                    self.link_channels = channels;
+                    self.selected_link = selected;
+                    self.link_row = self
+                        .link_row
+                        .min(self.link_channels.len().saturating_sub(1) / 5 * 5);
+                }
+                if self.variant == Variant::TomsTagItemFilter {
+                    if let Some(Tag::List(tags)) = tag.get("l") {
+                        if tags.len() > 4096
+                            || tags.iter().any(|tag| !matches!(tag, Tag::String(_)))
+                        {
+                            return Err(Error::new("invalid Tom's tag filter list"));
+                        }
+                        self.search = tags
+                            .iter()
+                            .filter_map(|tag| {
+                                if let Tag::String(tag) = tag {
+                                    Some(tag.to_string_lossy())
+                                } else {
+                                    None
+                                }
+                            })
+                            .collect::<Vec<_>>()
+                            .join(",");
+                    }
+                }
                 Ok(true)
             }
             ARS_STORAGE_S2C_CHANNEL if self.variant == Variant::ArsStorageLectern => {
@@ -660,7 +864,12 @@ impl State {
                     return Err(Error::new("trailing ars server_to_client_storage bytes"));
                 }
                 self.search = search;
+                storage_tabs.sort();
+                storage_tabs.dedup();
                 self.storage_tabs = storage_tabs;
+                self.tab_row = self
+                    .tab_row
+                    .min(self.storage_tabs.len().saturating_sub(1) / 5 * 5);
                 self.catalog_row = 0;
                 self.refresh_catalog_view();
                 Ok(true)
@@ -688,20 +897,26 @@ impl State {
                 self.refresh_catalog_view();
                 Ok(true)
             }
-            ARS_TERMINAL_SETTINGS_CHANNEL => {
-                if r.bool()? {
-                    let _ctrl = r.i32()?;
-                    let _rev = r.bool()?;
-                    let _sort = r.i32()?;
-                    let _search = r.i32()?;
-                    let _exp = r.bool()?;
-                }
-                if r.bool()? {
-                    let _tab = r.string(32767)?;
-                }
+            ARS_TERMINAL_SETTINGS_CHANNEL if self.variant == Variant::ArsStorageLectern => {
+                let settings = if r.bool()? {
+                    Some(TerminalSettings::read(&mut r)?)
+                } else {
+                    None
+                };
+                let tab = if r.bool()? {
+                    Some(r.string(32767)?)
+                } else {
+                    None
+                };
                 if r.remaining() != 0 {
                     return Err(Error::new("trailing ars terminal_settings bytes"));
                 }
+                if let Some(settings) = settings {
+                    self.settings = settings;
+                }
+                self.selected_tab = tab;
+                self.catalog_row = 0;
+                self.refresh_catalog_view();
                 Ok(true)
             }
             OCCULTISM_UPDATE_STACKS_CHANNEL if self.variant.occultism_terminal() => {
@@ -739,9 +954,21 @@ impl State {
                 self.refresh_catalog_view();
                 Ok(true)
             }
-            OCCULTISM_LINKED_MACHINES_CHANNEL => {
-                let _count = r.i32()?;
-                let _ = r.rest();
+            OCCULTISM_LINKED_MACHINES_CHANNEL if self.variant.occultism_terminal() => {
+                let count = usize::try_from(r.i32()?)
+                    .map_err(|_| Error::new("negative linked machine count"))?;
+                if count > 4096 || count > r.remaining() / 9 {
+                    return Err(Error::new("invalid linked machine count"));
+                }
+                let mut machines = Vec::with_capacity(count);
+                for _ in 0..count {
+                    machines.push(read_machine(&mut r)?);
+                }
+                if r.remaining() != 0 {
+                    return Err(Error::new("trailing linked machine bytes"));
+                }
+                self.machines = machines;
+                self.catalog_row = 0;
                 Ok(true)
             }
             OCCULTISM_MOUSE_HELD_CHANNEL if self.variant.occultism_terminal() => {
@@ -815,11 +1042,328 @@ impl State {
 
     fn has_search_field(&self) -> bool {
         self.catalog_layout().is_some()
+            || self.variant.occultism_terminal()
+            || matches!(
+                self.variant,
+                Variant::TomsTagItemFilter | Variant::TomsLevelEmitter | Variant::TomsInventoryLink
+            )
+    }
+
+    pub(super) fn clear_linked_controller(&mut self) {
+        self.linked_controller = None;
+    }
+
+    pub(super) fn controller_host_slot(&self) -> Option<usize> {
+        self.remote_host_slot
+    }
+
+    pub(super) fn set_linked_controller(&mut self, position: [i32; 3], dimension: &str) {
+        if matches!(
+            self.variant,
+            Variant::OccStorageRemote | Variant::OccStableWormhole
+        ) {
+            self.linked_controller = Some((position, dimension.to_owned()));
+        }
+    }
+
+    pub(super) fn set_order_context(&mut self, dimension: &str, order_wire: Option<Vec<u8>>) {
+        self.order_context = order_wire.map(|wire| (dimension.to_owned(), wire));
+    }
+
+    fn send_settings(&self) -> Action {
+        let mut writer = Writer::new();
+        writer.bool(true);
+        self.settings.write(&mut writer);
+        writer.bool(self.selected_tab.is_some());
+        if let Some(tab) = &self.selected_tab {
+            writer.string(tab);
+        }
+        Action::Send(ARS_TERMINAL_SETTINGS_CHANNEL, writer.data)
+    }
+
+    fn extra_controls(&self) -> Vec<(String, String, [f32; 4])> {
+        let mut controls = Vec::new();
+        if self.variant == Variant::TomsInventoryLink {
+            for (i, (id, label)) in [
+                ("link-public", format!("Public: {}", self.new_link_public)),
+                ("link-create", "Create channel".into()),
+                ("link-prev", "Previous".into()),
+                ("link-next", "Next".into()),
+                ("link-privacy", "Change access".into()),
+                ("link-remove", "Remove channel".into()),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                controls.push((
+                    id.to_owned(),
+                    label,
+                    [178.0, 18.0 + i as f32 * 18.0, 96.0, 15.0],
+                ));
+            }
+            for (index, channel) in self
+                .link_channels
+                .iter()
+                .enumerate()
+                .skip(self.link_row)
+                .take(5)
+            {
+                let Some(Tag::String(label)) = channel.get("d") else {
+                    continue;
+                };
+                controls.push((
+                    format!("link-{index}"),
+                    label.to_string_lossy(),
+                    [
+                        8.0,
+                        26.0 + (index - self.link_row) as f32 * 24.0,
+                        160.0,
+                        22.0,
+                    ],
+                ));
+            }
+        } else if self.variant == Variant::ArsStorageLectern {
+            for (i, (id, label)) in [
+                (
+                    "sort",
+                    format!(
+                        "Sort: {}",
+                        if self.settings.sort == 0 {
+                            "Amount"
+                        } else {
+                            "Name"
+                        }
+                    ),
+                ),
+                ("reverse", format!("Reverse: {}", self.settings.reverse)),
+                ("control", format!("Controls: {}", self.settings.control)),
+                (
+                    "search-sync",
+                    format!("Search sync: {}", self.settings.search),
+                ),
+                ("expanded", format!("Expanded: {}", self.settings.expanded)),
+                ("all", "All storage".to_owned()),
+                ("tabs-prev", "Previous tabs".to_owned()),
+                ("tabs-next", "Next tabs".to_owned()),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                controls.push((
+                    id.to_owned(),
+                    label,
+                    [204.0, 18.0 + i as f32 * 17.0, 102.0, 15.0],
+                ));
+            }
+            for (i, tab) in self
+                .storage_tabs
+                .iter()
+                .enumerate()
+                .skip(self.tab_row)
+                .take(5)
+            {
+                controls.push((
+                    format!("tab-{i}"),
+                    tab.clone(),
+                    [204.0, 157.0 + (i - self.tab_row) as f32 * 16.0, 102.0, 15.0],
+                ));
+            }
+        } else if self.variant.occultism_terminal() {
+            controls.push((
+                "machines".into(),
+                if self.autocrafting {
+                    "Inventory"
+                } else {
+                    "Autocrafting"
+                }
+                .into(),
+                [226.0, 18.0, 102.0, 15.0],
+            ));
+            controls.push((
+                "clear-crafting".into(),
+                "Clear crafting".into(),
+                [226.0, 36.0, 102.0, 15.0],
+            ));
+            if self.autocrafting {
+                controls.push((
+                    "machines-prev".into(),
+                    "Previous".into(),
+                    [226.0, 55.0, 102.0, 15.0],
+                ));
+                controls.push((
+                    "machines-next".into(),
+                    "Next".into(),
+                    [226.0, 73.0, 102.0, 15.0],
+                ));
+                for (i, machine) in self
+                    .matching_machines()
+                    .skip(self.catalog_row * 6)
+                    .take(6)
+                    .enumerate()
+                {
+                    let label = if machine.1.name.is_empty() {
+                        machine.1.insert_id.clone().unwrap_or_default()
+                    } else {
+                        machine.1.name.clone()
+                    };
+                    controls.push((
+                        format!("machine-{}", machine.0),
+                        label,
+                        [8.0, 65.0 + i as f32 * 18.0, 196.0, 16.0],
+                    ));
+                }
+            }
+        }
+        controls
+    }
+
+    fn matching_machines(&self) -> impl Iterator<Item = (usize, &Machine)> {
+        let search = self.search.to_lowercase();
+        self.machines.iter().enumerate().filter(move |(_, m)| {
+            search.is_empty()
+                || m.name.to_lowercase().contains(&search)
+                || m.insert_id
+                    .as_ref()
+                    .is_some_and(|id| id.to_lowercase().contains(&search))
+        })
+    }
+
+    fn extra_click(&mut self, point: (f32, f32), shift: bool) -> Option<Action> {
+        let (id, _, _) = self
+            .extra_controls()
+            .into_iter()
+            .find(|(_, _, rect)| contains(*rect, point))?;
+        if self.variant == Variant::TomsInventoryLink {
+            let tag = match id.as_str() {
+                "link-public" => {
+                    self.new_link_public = !self.new_link_public;
+                    return Some(Action::Consumed);
+                }
+                "link-create" => {
+                    if self.search.trim().is_empty() {
+                        return Some(Action::Consumed);
+                    }
+                    Tag::compound([
+                        ("d", Tag::String(self.search.as_str().into())),
+                        ("p", Tag::Byte(i8::from(self.new_link_public))),
+                    ])
+                }
+                "link-prev" => {
+                    self.link_row = self.link_row.saturating_sub(5);
+                    return Some(Action::Consumed);
+                }
+                "link-next" => {
+                    self.link_row =
+                        (self.link_row + 5).min(self.link_channels.len().saturating_sub(1) / 5 * 5);
+                    return Some(Action::Consumed);
+                }
+                "link-remove" => Tag::compound([("id", self.selected_link.clone()?)]),
+                "link-privacy" => {
+                    let selected = self.selected_link.clone()?;
+                    let channel = self
+                        .link_channels
+                        .iter()
+                        .find(|channel| channel.get("id") == Some(&selected))?;
+                    let public = matches!(channel.get("p"), Some(Tag::Byte(0)));
+                    Tag::compound([("id", selected), ("p", Tag::Byte(i8::from(public)))])
+                }
+                _ => {
+                    let index = id.strip_prefix("link-")?.parse::<usize>().ok()?;
+                    Tag::compound([
+                        ("id", self.link_channels.get(index)?.get("id")?.clone()),
+                        ("select", Tag::Byte(1)),
+                    ])
+                }
+            };
+            let mut writer = Writer::new();
+            writer.nbt(&tag);
+            return Some(Action::Send(TOMS_DATA_CHANNEL, writer.data));
+        }
+        if self.variant == Variant::ArsStorageLectern {
+            match id.as_str() {
+                "sort" => self.settings.sort = 1 - self.settings.sort,
+                "reverse" => self.settings.reverse = !self.settings.reverse,
+                "control" => self.settings.control = 1 - self.settings.control,
+                "search-sync" => self.settings.search = 1 - self.settings.search,
+                "expanded" => self.settings.expanded = !self.settings.expanded,
+                "all" => self.selected_tab = None,
+                "tabs-prev" => {
+                    self.tab_row = self.tab_row.saturating_sub(5);
+                    return Some(Action::Consumed);
+                }
+                "tabs-next" => {
+                    self.tab_row =
+                        (self.tab_row + 5).min(self.storage_tabs.len().saturating_sub(1) / 5 * 5);
+                    return Some(Action::Consumed);
+                }
+                _ => {
+                    let index = id.strip_prefix("tab-")?.parse::<usize>().ok()?;
+                    self.selected_tab = self.storage_tabs.get(index).cloned();
+                }
+            }
+            self.catalog_row = 0;
+            return Some(self.send_settings());
+        }
+        match id.as_str() {
+            "machines" => {
+                self.autocrafting = !self.autocrafting;
+                self.catalog_row = 0;
+            }
+            "clear-crafting" => {
+                return Some(Action::Send(OCCULTISM_CLEAR_CRAFTING_CHANNEL, Vec::new()));
+            }
+            "machines-prev" => self.catalog_row = self.catalog_row.saturating_sub(1),
+            "machines-next" => {
+                self.catalog_row = (self.catalog_row + 1)
+                    .min(self.matching_machines().count().saturating_sub(1) / 6)
+            }
+            _ => {
+                if shift {
+                    return Some(Action::Consumed);
+                }
+                let machine = &self.machines[id.strip_prefix("machine-")?.parse::<usize>().ok()?];
+                let Some((target, target_dimension)) = &machine.insert else {
+                    return Some(Action::Consumed);
+                };
+                let Some((dimension, order)) = &self.order_context else {
+                    return Some(Action::Consumed);
+                };
+                let mut reader = Reader::new(order);
+                if !matches!(decode_slot_767(&mut reader), Ok(Some(_))) || reader.remaining() != 0 {
+                    return Some(Action::Consumed);
+                }
+                let mut writer = Writer::new();
+                let controller = if self.variant == Variant::OccStorageController {
+                    self.pos.map(|pos| (pos, dimension.as_str()))
+                } else {
+                    self.linked_controller
+                        .as_ref()
+                        .map(|(pos, dimension)| (*pos, dimension.as_str()))
+                };
+                let Some((pos, controller_dimension)) = controller else {
+                    return Some(Action::Consumed);
+                };
+                writer.i64(pack_block_pos(pos));
+                writer.string(controller_dimension);
+                writer.i64(*target);
+                writer.string(target_dimension);
+                writer.bytes(order);
+                return Some(Action::Send(OCCULTISM_REQUEST_ORDER_CHANNEL, writer.data));
+            }
+        }
+        Some(Action::Consumed)
     }
 
     fn search_rect(&self) -> [f32; 4] {
         if self.variant.occultism_terminal() {
             [8.0, 46.0, 74.0, 12.0]
+        } else if self.variant == Variant::TomsInventoryLink {
+            [8.0, 10.0, 160.0, 12.0]
+        } else if matches!(
+            self.variant,
+            Variant::TomsTagItemFilter | Variant::TomsLevelEmitter
+        ) {
+            [8.0, 64.0, 160.0, 12.0]
         } else {
             [80.0, 4.0, 100.0, 12.0]
         }
@@ -830,7 +1374,16 @@ impl State {
             Variant::TomsCraftingTerminal => &[("clear", "Clear"), ("poly", "Polymorph")],
             Variant::TomsItemFilter => &[("nbt", "NBT"), ("allow", "Allow/Deny")],
             Variant::TomsTagItemFilter => &[("allow", "Allow/Deny")],
-            Variant::TomsInventoryConfigurator => &[("priority", "Priority"), ("side", "Side")],
+            Variant::TomsInventoryConfigurator => &[
+                ("priority", "Priority"),
+                ("side", "Side"),
+                ("skip", "Skip"),
+                ("keep-last", "Keep last"),
+                ("filter", "Edit filter"),
+                ("select-blocks", "Select blocks"),
+                ("reset-blocks", "Reset blocks"),
+            ],
+            Variant::TomsLevelEmitter => &[("less-than", "Less than")],
             Variant::TomsFilingCabinet => &[("up", "Up"), ("down", "Down")],
             Variant::ArsStorageLectern => &[("clear", "Clear")],
             Variant::OccSpiritTransporter => &[("mode", "Mode")],
@@ -840,7 +1393,25 @@ impl State {
 
     fn button_rect(&self, idx: usize) -> [f32; 4] {
         let (w, _) = self.variant.size();
-        [w - 72.0, 20.0 + idx as f32 * 18.0, 64.0, 15.0]
+        if self.variant == Variant::ArsStorageLectern {
+            [130.0, 17.0, 64.0, 15.0]
+        } else if matches!(
+            self.variant,
+            Variant::TomsInventoryConfigurator
+                | Variant::TomsItemFilter
+                | Variant::TomsTagItemFilter
+                | Variant::TomsLevelEmitter
+                | Variant::TomsFilingCabinet
+        ) {
+            [
+                178.0,
+                18.0 + idx as f32 * 18.0,
+                96.0_f32.min(w - 180.0),
+                15.0,
+            ]
+        } else {
+            [w - 72.0, 20.0 + idx as f32 * 18.0, 64.0, 15.0]
+        }
     }
 
     pub(super) fn click(
@@ -852,6 +1423,11 @@ impl State {
         space: bool,
         carried: bool,
     ) -> Action {
+        if button == 0
+            && let Some(action) = self.extra_click(point, shift)
+        {
+            return action;
+        }
         if button == 0 && self.has_search_field() && contains(self.search_rect(), point) {
             self.focused = true;
             return Action::Consumed;
@@ -903,14 +1479,31 @@ impl State {
                     (Variant::TomsTagItemFilter, "allow") => {
                         Action::Button(i32::from(self.data[0] == 0))
                     }
-                    (Variant::TomsInventoryConfigurator, "priority") => Action::Button(0),
-                    (Variant::TomsInventoryConfigurator, "side") => Action::Button(3),
+                    (Variant::TomsInventoryConfigurator, "priority") => {
+                        Action::Button(((self.data[0] + 1).rem_euclid(5)) << 3)
+                    }
+                    (Variant::TomsInventoryConfigurator, "side") => {
+                        Action::Button(3 | ((self.data[1] + 1).rem_euclid(6) << 3))
+                    }
+                    (Variant::TomsInventoryConfigurator, "skip") => {
+                        Action::Button(4 | (i32::from(self.data[2] == 0) << 3))
+                    }
+                    (Variant::TomsInventoryConfigurator, "keep-last") => {
+                        Action::Button(5 | (i32::from(self.data[3] == 0) << 3))
+                    }
+                    (Variant::TomsInventoryConfigurator, "filter") => Action::Button(6),
+                    (Variant::TomsInventoryConfigurator, "select-blocks") => Action::Button(1),
+                    (Variant::TomsInventoryConfigurator, "reset-blocks") => Action::Button(2),
+                    (Variant::TomsLevelEmitter, "less-than") => {
+                        self.data[1] = i32::from(self.data[1] == 0);
+                        self.send_search()
+                    }
                     (Variant::TomsFilingCabinet, "up") => {
                         self.scroll_row = (self.scroll_row - 1).max(0);
                         Action::Button(self.scroll_row)
                     }
                     (Variant::TomsFilingCabinet, "down") => {
-                        self.scroll_row += 1;
+                        self.scroll_row = (self.scroll_row + 1).min(52);
                         Action::Button(self.scroll_row)
                     }
                     (Variant::ArsStorageLectern, "clear") => Action::Button(0),
@@ -1037,6 +1630,38 @@ impl State {
     }
 
     fn send_search(&self) -> Action {
+        if self.variant == Variant::TomsInventoryLink {
+            return Action::Consumed;
+        }
+        if matches!(
+            self.variant,
+            Variant::TomsTagItemFilter | Variant::TomsLevelEmitter
+        ) {
+            let tag = if self.variant == Variant::TomsTagItemFilter {
+                Tag::compound([(
+                    "l",
+                    Tag::List(
+                        self.search
+                            .split(',')
+                            .map(str::trim)
+                            .filter(|tag| !tag.is_empty())
+                            .map(|tag| Tag::String(tag.into()))
+                            .collect(),
+                    ),
+                )])
+            } else {
+                let Ok(count) = self.search.parse::<i32>() else {
+                    return Action::Consumed;
+                };
+                Tag::compound([
+                    ("count", Tag::Int(count)),
+                    ("lessThan", Tag::Byte(i8::from(self.data[1] != 0))),
+                ])
+            };
+            let mut writer = Writer::new();
+            writer.nbt(&tag);
+            return Action::Send(TOMS_DATA_CHANNEL, writer.data);
+        }
         if self.variant.occultism_terminal() {
             return Action::Consumed;
         }
@@ -1060,7 +1685,16 @@ impl State {
             "used_types": self.used_types,
             "stored_total": self.stored_total,
             "tabs": self.storage_tabs,
+            "data":self.data,"link_count":self.link_channels.len(),"new_link_public":self.new_link_public,
             "catalog_row": self.catalog_row,
+            "selected_tab": self.selected_tab,
+            "terminal_settings": { "control": self.settings.control, "reverse": self.settings.reverse,
+                "sort": self.settings.sort, "search": self.settings.search, "expanded": self.settings.expanded },
+            "autocrafting": self.autocrafting,
+            "machines": self.machines.iter().map(|m| json!({"name":m.name,"extract":m.extract,
+                "insert":m.insert,"extract_id":m.extract_id,"insert_id":m.insert_id,
+                "extract_loaded":m.extract_loaded,"insert_loaded":m.insert_loaded,
+                "extract_side":m.extract_side,"insert_side":m.insert_side})).collect::<Vec<_>>(),
         })
     }
 
@@ -1082,6 +1716,15 @@ impl State {
                 id: format!("{}-{id}", self.variant.id()),
                 kind: Kind::Button,
                 label: Some((*label).to_owned()),
+                rect: [ox + x, oy + y, w, h],
+                enabled: true,
+            });
+        }
+        for (id, label, [x, y, w, h]) in self.extra_controls() {
+            out.push(Node {
+                id: format!("{}-{id}", self.variant.id()),
+                kind: Kind::Button,
+                label: Some(label),
                 rect: [ox + x, oy + y, w, h],
                 enabled: true,
             });
@@ -1159,6 +1802,19 @@ impl State {
                 8.0,
                 0xffc6c6c6,
             );
+        }
+        for (_, label, rect @ [x, y, bw, bh]) in self.extra_controls() {
+            recessed_panel(
+                batch,
+                atlas,
+                [ox + x, oy + y, bw, bh],
+                if contains(rect, point) {
+                    0xffeeeeee
+                } else {
+                    0xffaaaaaa
+                },
+            );
+            batch.text(atlas, &label, ox + x + 2.0, oy + y + 3.0, 0xff202020, false);
         }
         for (idx, (_, label)) in self.buttons().iter().enumerate() {
             let rect @ [x, y, bw, bh] = self.button_rect(idx);
@@ -1533,5 +2189,187 @@ mod tests {
                 .unwrap()
         );
         assert!(matches!(menu.take_cursor_update(), Some(None)));
+    }
+
+    #[test]
+    fn ars_settings_tabs_are_retained_and_serialize_selected_server_names() {
+        let mut menu = State::open("ars_nouveau:storage_lectern", &[])
+            .unwrap()
+            .unwrap();
+        let mut settings = Writer::new();
+        settings.bool(true);
+        settings.i32(1);
+        settings.bool(false);
+        settings.i32(1);
+        settings.i32(1);
+        settings.bool(true);
+        settings.bool(true);
+        settings.string("Metals");
+        menu.payload(ARS_TERMINAL_SETTINGS_CHANNEL, &settings.data, item_name)
+            .unwrap();
+        let mut tabs = Writer::new();
+        tabs.string("");
+        tabs.varint(3);
+        tabs.string("Wood");
+        tabs.string("Metals");
+        tabs.string("Wood");
+        menu.payload(ARS_STORAGE_S2C_CHANNEL, &tabs.data, item_name)
+            .unwrap();
+        assert_eq!(menu.storage_tabs, ["Metals", "Wood"]);
+        let (_, _, [x, y, _, _]) = menu
+            .extra_controls()
+            .into_iter()
+            .find(|(id, _, _)| id == "tab-1")
+            .unwrap();
+        let Action::Send(ARS_TERMINAL_SETTINGS_CHANNEL, bytes) =
+            menu.click((x + 1.0, y + 1.0), 0, false, false, false, false)
+        else {
+            panic!("missing tab settings");
+        };
+        let mut reader = Reader::new(&bytes);
+        assert!(reader.bool().unwrap());
+        assert_eq!(reader.i32().unwrap(), 1);
+        assert!(!reader.bool().unwrap());
+        assert_eq!(reader.i32().unwrap(), 1);
+        assert_eq!(reader.i32().unwrap(), 1);
+        assert!(reader.bool().unwrap());
+        assert!(reader.bool().unwrap());
+        assert_eq!(reader.string(32767).unwrap(), "Wood");
+        assert_eq!(reader.remaining(), 0);
+        let mut trailing = settings.data;
+        trailing.push(9);
+        assert!(
+            menu.payload(ARS_TERMINAL_SETTINGS_CHANNEL, &trailing, item_name)
+                .is_err()
+        );
+        assert_eq!(menu.selected_tab.as_deref(), Some("Wood"));
+    }
+
+    #[test]
+    fn occultism_machine_order_echoes_insert_target_and_order_slot_with_atomic_bounds() {
+        let mut menu = State::open(
+            "occultism:storage_controller",
+            &fixture_extra("occultism:storage_controller").unwrap(),
+        )
+        .unwrap()
+        .unwrap();
+        let mut machines = Writer::new();
+        machines.i32(1);
+        machines.bool(false);
+        machines.bool(true);
+        machines.string("minecraft:chest");
+        machines.bool(true);
+        machines.varint(0);
+        machines.bool(true);
+        machines.i64(pack_block_pos([30, 64, 31]));
+        machines.string("minecraft:overworld");
+        machines.bool(true);
+        machines.string("minecraft:furnace");
+        machines.bool(true);
+        machines.varint(1);
+        machines.string("Smelter");
+        menu.payload(OCCULTISM_LINKED_MACHINES_CHANNEL, &machines.data, item_name)
+            .unwrap();
+        let mut bad = machines.data.clone();
+        bad.push(7);
+        assert!(
+            menu.payload(OCCULTISM_LINKED_MACHINES_CHANNEL, &bad, item_name)
+                .is_err()
+        );
+        assert_eq!(menu.machines.len(), 1);
+        assert!(
+            menu.payload(
+                OCCULTISM_LINKED_MACHINES_CHANNEL,
+                &(-1_i32).to_be_bytes(),
+                item_name
+            )
+            .is_err()
+        );
+        menu.autocrafting = true;
+        let mut order = Writer::new();
+        write_item(&mut order, 42, 12);
+        menu.set_order_context("minecraft:the_nether", Some(order.data.clone()));
+        let Action::Send(OCCULTISM_REQUEST_ORDER_CHANNEL, bytes) =
+            menu.click((9.0, 66.0), 0, false, false, false, false)
+        else {
+            panic!("missing order");
+        };
+        let mut reader = Reader::new(&bytes);
+        assert_eq!(unpack_block_pos(reader.i64().unwrap()), [8, 64, 8]);
+        assert_eq!(reader.string(32767).unwrap(), "minecraft:the_nether");
+        assert_eq!(unpack_block_pos(reader.i64().unwrap()), [30, 64, 31]);
+        assert_eq!(reader.string(32767).unwrap(), "minecraft:overworld");
+        let stack = decode_slot_767(&mut reader).unwrap().unwrap();
+        assert_eq!((stack.item, stack.count), (42, 12));
+        assert_eq!(reader.remaining(), 0);
+        menu.set_order_context("minecraft:overworld", Some(vec![0]));
+        assert!(matches!(
+            menu.click((9.0, 66.0), 0, false, false, false, false),
+            Action::Consumed
+        ));
+    }
+
+    #[test]
+    fn toms_configurator_uses_selected_values_and_tag_filter_sends_full_list() {
+        let mut menu = State::open("toms_storage:inventory_configurator", &[])
+            .unwrap()
+            .unwrap();
+        menu.set_data(0, 3);
+        menu.set_data(1, 4);
+        menu.set_data(2, 0);
+        menu.set_data(3, 1);
+        for (index, expected) in [(0, 32), (1, 43), (2, 12), (3, 5), (4, 6), (5, 1), (6, 2)] {
+            let [x, y, _, _] = menu.button_rect(index);
+            assert!(
+                matches!(menu.click((x+1.0,y+1.0),0,false,false,false,false),Action::Button(value) if value==expected)
+            );
+        }
+        let mut tags = State::open("toms_storage:tag_item_filter", &[])
+            .unwrap()
+            .unwrap();
+        tags.search = "c:ingots/iron, minecraft:logs".into();
+        let Action::Send(TOMS_DATA_CHANNEL, bytes) = tags.send_search() else {
+            panic!("missing tag filter");
+        };
+        let tag = Reader::new(&bytes).nbt().unwrap();
+        assert_eq!(
+            tag.get("l"),
+            Some(&Tag::List(vec![
+                Tag::String("c:ingots/iron".into()),
+                Tag::String("minecraft:logs".into())
+            ]))
+        );
+    }
+
+    #[test]
+    fn toms_link_selects_real_server_uuid_and_rejects_malformed_replacement() {
+        let mut menu = State::open("toms_storage:inventory_link", &[])
+            .unwrap()
+            .unwrap();
+        let id = Tag::IntArray(vec![1, 2, 3, 4]);
+        let channel = Tag::compound([
+            ("id", id.clone()),
+            ("d", Tag::String("Workshop".into())),
+            ("p", Tag::Byte(1)),
+        ]);
+        let mut packet = Writer::new();
+        packet.nbt(&Tag::compound([("list", Tag::List(vec![channel]))]));
+        menu.payload(TOMS_DATA_CHANNEL, &packet.data, item_name)
+            .unwrap();
+        let Action::Send(TOMS_DATA_CHANNEL, bytes) =
+            menu.click((9.0, 27.0), 0, false, false, false, false)
+        else {
+            panic!("missing channel selection");
+        };
+        let tag = Reader::new(&bytes).nbt().unwrap();
+        assert_eq!(tag.get("id"), Some(&id));
+        assert_eq!(tag.get("select"), Some(&Tag::Byte(1)));
+        let mut bad = Writer::new();
+        bad.nbt(&Tag::compound([("list", Tag::List(vec![Tag::Int(1)]))]));
+        assert!(
+            menu.payload(TOMS_DATA_CHANNEL, &bad.data, item_name)
+                .is_err()
+        );
+        assert_eq!(menu.link_channels.len(), 1);
     }
 }

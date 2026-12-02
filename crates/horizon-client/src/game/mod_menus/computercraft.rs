@@ -188,6 +188,9 @@ pub(super) struct State {
     pub(super) current_page: i32,
     pub(super) focused: bool,
     pub(super) last_upload_msg: Option<String>,
+    document_title: String,
+    document_lines: Vec<(String, String)>,
+    document_received: bool,
     pressed_keys: HashSet<KeyCode>,
     mouse_press: Option<(u8, [i32; 2])>,
 }
@@ -234,9 +237,44 @@ impl State {
             current_page: 0,
             focused: false,
             last_upload_msg: None,
+            document_title: String::new(),
+            document_lines: Vec::new(),
+            document_received: false,
             pressed_keys: HashSet::new(),
             mouse_press: None,
         })
+    }
+
+    pub(super) fn sync_printout<'a>(
+        &mut self,
+        title: &str,
+        lines: impl IntoIterator<Item = (&'a str, &'a str)>,
+    ) {
+        if self.variant != Variant::Printout {
+            return;
+        }
+        let lines: Vec<_> = lines
+            .into_iter()
+            .take(337)
+            .map(|(text, colors)| (text.to_owned(), colors.to_owned()))
+            .collect();
+        self.document_received = true;
+        self.document_title = title.to_owned();
+        self.document_lines = if lines.len() <= 336
+            && lines.len() % 21 == 0
+            && lines.iter().all(|(text, colors)| {
+                text.encode_utf16().count() == 25 && colors.encode_utf16().count() == 25
+            }) {
+            lines
+        } else {
+            Vec::new()
+        };
+        self.current_page = self
+            .current_page
+            .min(self.page_count().saturating_sub(1) as i32);
+    }
+    fn page_count(&self) -> usize {
+        self.document_lines.len().div_ceil(21).max(1)
     }
 
     pub(super) fn slot_count(&self) -> usize {
@@ -412,7 +450,11 @@ impl State {
 
     fn button_rect(&self, idx: usize) -> [f32; 4] {
         let (w, _) = self.variant.size();
-        [w - 64.0, 18.0 + idx as f32 * 18.0, 56.0, 15.0]
+        if self.variant == Variant::Printout {
+            [8.0 + idx as f32 * (w - 72.0), 198.0, 56.0, 15.0]
+        } else {
+            [w - 64.0, 18.0 + idx as f32 * 18.0, 56.0, 15.0]
+        }
     }
 
     pub(super) fn click(&mut self, point: (f32, f32), button: u8, container_id: i32) -> Action {
@@ -425,6 +467,9 @@ impl State {
                 return Action::Button(100 + target);
             }
             if contains(self.button_rect(1), point) {
+                if self.document_received && self.current_page as usize + 1 >= self.page_count() {
+                    return Action::Consumed;
+                }
                 return Action::Button(100 + self.current_page + 1);
             }
             return Action::Ignored;
@@ -524,15 +569,7 @@ impl State {
         if !self.focused || !self.variant.has_terminal() || text.is_empty() {
             return Action::Ignored;
         }
-        let typed: Vec<u8> = text
-            .chars()
-            .map_while(|ch| (!matches!(ch, '\r' | '\n' | '\t' | '\0')).then_some(ch))
-            .filter_map(|ch| match ch {
-                ' '..='~' | '\u{00a0}'..='\u{00ff}' => Some(ch as u8),
-                _ => None,
-            })
-            .take(512)
-            .collect();
+        let typed = clipboard_bytes(text);
         if typed.is_empty() {
             return Action::Consumed;
         }
@@ -547,6 +584,19 @@ impl State {
         Action::Send(PASTE_EVENT_CHANNEL, w.data)
     }
 
+    pub(super) fn paste(&self, text: &str, container_id: i32) -> Action {
+        if !self.focused || !self.variant.has_terminal() {
+            return Action::Ignored;
+        }
+        let typed = clipboard_bytes(text);
+        if typed.is_empty() {
+            return Action::Consumed;
+        }
+        let mut w = Writer::new();
+        w.varint(container_id);
+        w.byte_array(&typed);
+        Action::Send(PASTE_EVENT_CHANNEL, w.data)
+    }
     fn glfw_key(key: KeyCode) -> Option<i32> {
         use KeyCode::*;
 
@@ -700,6 +750,9 @@ impl State {
             "is_printing": self.is_printing,
             "current_page": self.current_page,
             "upload_max_size": self.upload_max_size,
+            "document_title": self.document_title,
+            "document_pages": self.page_count(),
+            "document_lines": self.document_lines.len(),
             "lectern": self.lectern_pos,
             "terminal": self.terminal.as_ref().map(|t| json!({
                 "width": t.width,
@@ -722,7 +775,16 @@ impl State {
                     kind: Kind::Button,
                     label: Some((*label).to_owned()),
                     rect: [ox + x, oy + y, w, h],
-                    enabled: true,
+                    enabled: if self.variant == Variant::Printout {
+                        if idx == 0 {
+                            self.current_page > 0
+                        } else {
+                            !self.document_received
+                                || (self.current_page as usize + 1 < self.page_count())
+                        }
+                    } else {
+                        true
+                    },
                 }
             })
             .collect();
@@ -787,7 +849,9 @@ impl State {
     ) {
         let (w, h) = self.variant.size();
         recessed_panel(batch, atlas, [ox, oy, w, h], 0xffc6c6c6);
-        let heading = if title.is_empty() {
+        let heading = if self.variant == Variant::Printout && !self.document_title.is_empty() {
+            &self.document_title
+        } else if title.is_empty() {
             self.variant.id()
         } else {
             title
@@ -811,8 +875,39 @@ impl State {
                 );
             }
         } else if self.variant == Variant::Printout {
-            let line = format!("Page {}", self.current_page + 1);
-            batch.text(atlas, &line, ox + 40.0, oy + 20.0, 0xff202020, false);
+            recessed_panel(
+                batch,
+                atlas,
+                [ox + 24.0, oy + 22.0, 158.0, 174.0],
+                0xfffff7dc,
+            );
+            for (row, (text, colors)) in self
+                .document_lines
+                .iter()
+                .skip(self.current_page as usize * 21)
+                .take(21)
+                .enumerate()
+            {
+                for (column, (ch, color)) in text.chars().zip(colors.chars()).enumerate() {
+                    let index = color.to_digit(16).unwrap_or(15) as usize;
+                    let palette = [
+                        0xfff0f0f0, 0xfff2b233, 0xffe57fd8, 0xff99b2f2, 0xffdede6c, 0xff7fcc19,
+                        0xfff2b2cc, 0xff4c4c4c, 0xff999999, 0xff4c99b2, 0xffb266e5, 0xff3366cc,
+                        0xff7f664c, 0xff57a64e, 0xffcc4c4c, 0xff111111,
+                    ];
+                    let mut glyph = [0; 4];
+                    batch.text(
+                        atlas,
+                        ch.encode_utf8(&mut glyph),
+                        ox + 28.0 + column as f32 * 6.0,
+                        oy + 25.0 + row as f32 * 8.0,
+                        palette[index],
+                        false,
+                    );
+                }
+            }
+            let line = format!("{}/{}", self.current_page + 1, self.page_count());
+            batch.text(atlas, &line, ox + 86.0, oy + 202.0, 0xff202020, false);
         }
         let point = (cursor.0 - ox, cursor.1 - oy);
         for (idx, (_, label)) in self.buttons().iter().enumerate() {
@@ -826,6 +921,57 @@ impl State {
             batch.text(atlas, label, ox + x + 4.0, oy + y + 3.0, 0xff202020, false);
         }
     }
+}
+
+fn clipboard_bytes(text: &str) -> Vec<u8> {
+    text.chars()
+        .filter_map(terminal_char)
+        .take_while(|c| !matches!(*c, 0 | 10 | 13))
+        .take(512)
+        .collect()
+}
+fn terminal_char(ch: char) -> Option<u8> {
+    let n = ch as u32;
+    if matches!(n,0|9|10|13|32..=126|160..=255) {
+        return Some(n as u8);
+    }
+    if (0x1fb00..=0x1fb13).contains(&n) {
+        return Some((n + 129 - 0x1fb00) as u8);
+    }
+    if (0x1fb14..=0x1fb1d).contains(&n) {
+        return Some((n + 150 - 0x1fb14) as u8);
+    }
+    Some(match n {
+        0x263a => 1,
+        0x263b => 2,
+        0x2665 => 3,
+        0x2666 => 4,
+        0x2663 => 5,
+        0x2660 => 6,
+        0x2022 => 7,
+        0x25d8 => 8,
+        0x2642 => 11,
+        0x2640 => 12,
+        0x266a => 14,
+        0x266b => 15,
+        0x25ba => 16,
+        0x25c4 => 17,
+        0x2195 => 18,
+        0x203c => 19,
+        0x25ac => 22,
+        0x21a8 => 23,
+        0x2191 => 24,
+        0x2193 => 25,
+        0x2192 => 26,
+        0x2190 => 27,
+        0x221f => 28,
+        0x2194 => 29,
+        0x25b2 => 30,
+        0x25bc => 31,
+        0x1fb99 => 127,
+        0x258c => 149,
+        _ => return None,
+    })
 }
 
 #[cfg(test)]
@@ -963,5 +1109,59 @@ mod tests {
 
         // Malformed extra rejection
         assert!(State::open("computercraft:printer", &[1]).unwrap().is_err());
+    }
+    #[test]
+    fn printout_retains_colored_document_and_bounds_page_buttons() {
+        let mut state = State::open("computercraft:printout", &[]).unwrap().unwrap();
+        let text = "First page               ";
+        let next = "Second page              ";
+        let colors = "0123456789abcdef012345678";
+        let lines: Vec<_> = (0..42)
+            .map(|i| (if i < 21 { text } else { next }, colors))
+            .collect();
+        state.sync_printout("Manual", lines.iter().copied());
+        assert_eq!(state.document_title, "Manual");
+        assert_eq!(state.page_count(), 2);
+        assert_eq!(state.document_lines[21].0, next);
+        let [x, y, _, _] = state.button_rect(1);
+        assert!(matches!(
+            state.click((x + 1.0, y + 1.0), 0, 8),
+            Action::Button(101)
+        ));
+        state.set_data(0, 1);
+        assert!(matches!(
+            state.click((x + 1.0, y + 1.0), 0, 8),
+            Action::Consumed
+        ));
+        state.sync_printout("", std::iter::empty());
+        assert_eq!(state.page_count(), 1);
+        assert_eq!(state.current_page, 0);
+        state.sync_printout("Bad", [("short", "f")]);
+        assert!(state.document_lines.is_empty());
+    }
+    #[test]
+    fn clipboard_uses_craftos_charset_and_always_emits_paste_even_one_byte() {
+        let mut state = State::open("computercraft:computer", &terminal_extra(false))
+            .unwrap()
+            .unwrap();
+        state.focused = true;
+        let Action::Send(channel, bytes) = state.paste("A", 8) else {
+            panic!("missing clipboard packet")
+        };
+        assert_eq!(channel, PASTE_EVENT_CHANNEL);
+        assert_eq!(bytes, [8, 1, 65]);
+        let Action::Send(_, bytes) = state.paste("\u{2665}\t\u{1fb00}\u{7121}\nignored", 8) else {
+            panic!("missing craftos clipboard")
+        };
+        assert_eq!(bytes, [8, 3, 3, 9, 129]);
+        let Action::Send(_, bytes) = state.paste(&"a".repeat(600), 8) else {
+            panic!("missing bounded paste")
+        };
+        let mut r = Reader::new(&bytes);
+        assert_eq!(r.varint().unwrap(), 8);
+        assert_eq!(r.byte_array(512).unwrap().len(), 512);
+        assert_eq!(r.remaining(), 0);
+        state.focused = false;
+        assert!(matches!(state.paste("A", 8), Action::Ignored));
     }
 }

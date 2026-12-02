@@ -51,6 +51,15 @@ jobs:
           suites = [
               ("Mod menus", client_bin, "game::mod_menus::", (
                   "all_157_menus_open_and_round_trip",
+                  "pattern_access_keeps_nonzero_slots_and_addresses_selected_provider",
+                  "schedule_editor_selects_real_waits_and_bounds_source_configuration_fields",
+                  "printout_retains_colored_document_and_bounds_page_buttons",
+                  "global_preferences_received_before_open_sort_rows_and_pin_exact_uuid",
+                  "pipez_upgrade_components_select_actual_type_and_catalogue_identity",
+                  "titanium_provider_names_geometry_and_reserved_actions_follow_source",
+                  "cannon_apply_and_fire_preserve_the_current_controller",
+                  "accessories_sync_data_uses_descriptor_lists_and_keeps_failed_replacements_atomic",
+                  "backpack_contents_apply_only_to_the_matching_host_uuid",
               )),
               ("Aeronautics", client_bin, "game::kinetics::aeronautics::", ()),
               ("Plot Aeronautics", client_bin, "game::kinetics::plot_aeronautics::", (
@@ -69,6 +78,9 @@ jobs:
               ("Protocol", protocol, "", ()),
               ("Temperature HUD", render, "temperature_", ()),
               ("Homeostatic", client_lib, "homeostatic", ()),
+              ("Item menu bridge", client_lib, "item_sync::tests::", (
+                  "mod_payload_items_keep_the_original_767_patch_and_reject_edited_components",
+              )),
           ]
           required = {target for _, target, _, _ in suites}
           executables = {}

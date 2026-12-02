@@ -260,6 +260,30 @@ pub(crate) fn skip_patch(r: &mut Reader, depth: u32) -> Result<()> {
     patch(r, &mut Writer::new(), depth)
 }
 
+pub(crate) fn component_bytes(bytes: &[u8], wanted: &str) -> Result<Option<Vec<u8>>> {
+    let mut reader = Reader::new(bytes);
+    let positive = reader.count(65536)?;
+    let negative = reader.count(65536)?;
+    let mut found = None;
+    for _ in 0..positive {
+        let mut header = Reader::new(&bytes[reader.position()..]);
+        let kind = header.varint()?;
+        let start = reader.position() + header.position();
+        typed(&mut reader, &mut Writer::new(), 1)?;
+        let name = crate::translation::server_name(COMPONENT_REGISTRY, kind);
+        if name.as_deref() == Some(wanted) || name_767(kind) == Some(wanted) {
+            found = Some(bytes[start..reader.position()].to_vec());
+        }
+    }
+    for _ in 0..negative {
+        reader.varint()?;
+    }
+    if reader.remaining() != 0 {
+        return Err(Error::new("trailing retained component patch"));
+    }
+    Ok(found)
+}
+
 /// `ItemStack.STREAM_CODEC` (a stack that may not be empty, count first) to
 /// 26.3's `ItemStackTemplate` (the item first).
 pub(crate) fn template(r: &mut Reader, w: &mut Writer) -> Result<()> {
@@ -287,6 +311,7 @@ fn patch(r: &mut Reader, w: &mut Writer, depth: u32) -> Result<()> {
     if depth >= MAX_DEPTH {
         return Err(Error::new("1.21.1 item stacks nested too deep"));
     }
+    let original_start = r.position();
     let positive = r.count(65536)?;
     let negative = r.count(65536)?;
     let mut added = Writer::new();
@@ -308,6 +333,13 @@ fn patch(r: &mut Reader, w: &mut Writer, depth: u32) -> Result<()> {
             }
             None => {}
         }
+    }
+    if depth == 0 && positive + negative > 0 {
+        added.varint(super::component::ORIGINAL_PATCH_767);
+        added.nbt(&horizon_world::nbt::Tag::ByteArray(
+            r.since(original_start).to_vec(),
+        ));
+        kept += 1;
     }
     w.varint(kept);
     w.varint(gone);
@@ -359,8 +391,8 @@ fn ported_mod_component(
     r: &mut Reader<'_>,
 ) -> Result<Option<(i32, horizon_world::nbt::Tag)>> {
     use super::component::{
-        APOTHEOSIS_AFFIX_NAME, APOTHEOSIS_AFFIXES, APOTHEOSIS_RARITY, IRON_AFFINITY_DATA,
-        IRON_SPELL_CONTAINER,
+        APOTHEOSIS_AFFIX_NAME, APOTHEOSIS_AFFIXES, APOTHEOSIS_RARITY, COMPUTERCRAFT_PRINTOUT,
+        IRON_AFFINITY_DATA, IRON_SPELL_CONTAINER,
     };
     use horizon_world::nbt::Tag;
     Ok(Some(match name {
@@ -381,8 +413,61 @@ fn ported_mod_component(
         "apotheosis:affix_name" => (APOTHEOSIS_AFFIX_NAME, r.nbt()?),
         "irons_spellbooks:affinity_data" => (IRON_AFFINITY_DATA, r.nbt()?),
         "irons_spellbooks:spell_container" => (IRON_SPELL_CONTAINER, iron_spell_container(r)?),
+        "computercraft:printout" => (COMPUTERCRAFT_PRINTOUT, computer_printout(r)?),
+        "create:attribute_filter_whitelist_mode" => (
+            super::component::CREATE_ATTRIBUTE_MODE,
+            Tag::Int(r.varint()?),
+        ),
+        "occultism:linked_storage_controller" => {
+            let pos = crate::buf::unpack_block_pos(r.i64()?);
+            (
+                super::component::OCCULTISM_LINKED_CONTROLLER,
+                Tag::compound([
+                    ("pos", Tag::IntArray(pos.to_vec())),
+                    ("dimension", Tag::String(r.string(32767)?.as_str().into())),
+                ]),
+            )
+        }
+        "create:train_schedule" => (super::component::CREATE_TRAIN_SCHEDULE, r.nbt()?),
+        "create:filter_items_respect_nbt" => (
+            super::component::CREATE_FILTER_RESPECT_NBT,
+            Tag::Byte(i8::from(r.bool()?)),
+        ),
+        "create:filter_items_blacklist" => (
+            super::component::CREATE_FILTER_BLACKLIST,
+            Tag::Byte(i8::from(r.bool()?)),
+        ),
+        "create:package_address" => (
+            super::component::CREATE_PACKAGE_ADDRESS,
+            Tag::String(r.string(32767)?.as_str().into()),
+        ),
         _ => return Ok(None),
     }))
+}
+
+fn computer_printout(r: &mut Reader<'_>) -> Result<horizon_world::nbt::Tag> {
+    use horizon_world::nbt::Tag;
+    let title = r.string(32767)?;
+    let count = r.count(336)?;
+    if count == 0 || count % 21 != 0 {
+        return Err(Error::new("invalid ComputerCraft printout page count"));
+    }
+    let mut lines = Vec::with_capacity(count);
+    for _ in 0..count {
+        let text = r.string(25)?;
+        let foreground = r.string(25)?;
+        if text.encode_utf16().count() != 25 || foreground.encode_utf16().count() != 25 {
+            return Err(Error::new("invalid ComputerCraft printout line width"));
+        }
+        lines.push(Tag::compound([
+            ("text", Tag::String(text.as_str().into())),
+            ("foreground", Tag::String(foreground.as_str().into())),
+        ]));
+    }
+    Ok(Tag::compound([
+        ("title", Tag::String(title.as_str().into())),
+        ("lines", Tag::List(lines)),
+    ]))
 }
 
 fn iron_spell_container(r: &mut Reader<'_>) -> Result<horizon_world::nbt::Tag> {
@@ -1007,6 +1092,41 @@ fn jukebox_song(r: &mut Reader) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn printout_preserves_java_pages_and_rejects_invalid_widths() {
+        use crate::buf::{Reader, Writer};
+        use horizon_world::nbt::Tag;
+        for (count, text, valid) in [
+            (21, " ".repeat(25), true),
+            (42, "🧭".repeat(12) + "a", true),
+            (22, " ".repeat(25), false),
+            (21, "🧭".repeat(13), false),
+        ] {
+            let mut w = Writer::new();
+            w.string("Printed document");
+            w.varint(count);
+            for _ in 0..count {
+                w.string(&text);
+                w.string(&"f".repeat(25));
+            }
+            let mut r = Reader::new(&w.data);
+            let parsed = super::ported_mod_component("computercraft:printout", &mut r);
+            assert_eq!(parsed.is_ok(), valid);
+            if valid {
+                let (id, tag) = parsed.unwrap().unwrap();
+                assert_eq!(id, crate::item::component::COMPUTERCRAFT_PRINTOUT);
+                assert_eq!(
+                    tag.get("title"),
+                    Some(&Tag::String("Printed document".into()))
+                );
+                assert!(
+                    matches!(tag.get("lines"), Some(Tag::List(lines)) if lines.len() == count as usize)
+                );
+                assert_eq!(r.remaining(), 0);
+            }
+        }
+    }
+
     use super::*;
     use crate::{
         buf::Codec,
@@ -1069,6 +1189,35 @@ mod tests {
         let mut w = Writer::new();
         slot(&mut r, &mut w).unwrap();
         assert_eq!(r.remaining(), 0, "the whole 1.21.1 stack is read");
+        let mut source = Reader::new(input);
+        if source.varint().unwrap() > 0 {
+            source.varint().unwrap();
+            let original_start = source.position();
+            let positive = source.varint().unwrap();
+            let negative = source.varint().unwrap();
+            let mut stack = native(&w.data);
+            let markers = stack
+                .added
+                .iter()
+                .filter(|(kind, _)| *kind == component::ORIGINAL_PATCH_767)
+                .count();
+            if positive + negative > 0 {
+                assert_eq!(markers, 1, "one retained source patch");
+                assert_eq!(
+                    stack.component(component::ORIGINAL_PATCH_767),
+                    Some(&Component::Nbt(horizon_world::nbt::Tag::ByteArray(
+                        input[original_start..].to_vec(),
+                    )))
+                );
+            } else {
+                assert_eq!(markers, 0, "empty patches need no retained marker");
+            }
+            stack
+                .added
+                .retain(|(kind, _)| *kind != component::ORIGINAL_PATCH_767);
+            w = Writer::new();
+            Slot::write(&Some(stack), &mut w);
+        }
         w.data
     }
 

@@ -11,8 +11,9 @@ use horizon_client::{
 use horizon_protocol::{
     Error, Result,
     buf::{Reader, Writer, unpack_block_pos},
-    item::decode_slot_767,
+    item::{Stack, decode_slot_767},
 };
+use std::collections::BTreeMap;
 use winit::keyboard::KeyCode;
 
 const TOOLBOX_SLOTS: usize = 9;
@@ -240,14 +241,74 @@ pub(super) struct PatternGroupEntry {
     pub(super) id: i64,
     pub(super) size: i32,
     pub(super) name: String,
+    sort_by: i64,
+    icon: Option<Key>,
+    tooltip: Vec<String>,
+    slots: Vec<Option<Stack>>,
 }
 
 #[derive(Clone, Debug, Default)]
 pub(super) struct NetworkGroupSummary {
+    display: Option<Key>,
     pub(super) missing_channel: bool,
     pub(super) idle_power: f64,
     pub(super) generation: f64,
     pub(super) count: i32,
+}
+
+#[derive(Default)]
+struct Details {
+    plan: Vec<PlanEntry>,
+    plan_received: bool,
+    craft_missing: bool,
+    auto_start: bool,
+    show_cpu_items: bool,
+    limited: bool,
+    crafting: BTreeMap<i64, CraftingEntry>,
+    elapsed: i64,
+    remaining: i64,
+    total: i64,
+    suspended: bool,
+    cpus: Vec<CpuEntry>,
+    selected_cpu: i32,
+    cpu_bytes: i64,
+    coprocessors: i32,
+    cpu_name: Option<String>,
+    no_cpu: bool,
+    submit_error: Option<String>,
+    scheduling: i16,
+    cant_store: bool,
+    power_in: f64,
+    power_usage: f64,
+    channel_power: f64,
+    channels: i32,
+    jobs: BTreeMap<u128, (i32, Key, i64, i64)>,
+    settings: BTreeMap<String, String>,
+    offset: usize,
+    pattern_group: usize,
+    pattern_offset: usize,
+}
+struct PlanEntry {
+    key: Key,
+    missing: i64,
+    stored: i64,
+    craft: i64,
+}
+struct CraftingEntry {
+    key: Option<Key>,
+    active: i64,
+    stored: i64,
+    pending: i64,
+}
+struct CpuEntry {
+    serial: i32,
+    storage: i64,
+    coprocessors: i32,
+    name: Option<String>,
+    mode: i32,
+    job: Option<(Key, i64)>,
+    progress: f32,
+    elapsed: i64,
 }
 
 pub(super) struct State {
@@ -267,6 +328,7 @@ pub(super) struct State {
     pub(super) stored_power: f64,
     pub(super) max_power: f64,
     pub(super) link_connected: bool,
+    details: Details,
 }
 
 impl State {
@@ -358,6 +420,10 @@ impl State {
                 stored_power: 0.0,
                 max_power: 0.0,
                 link_connected: true,
+                details: Details {
+                    no_cpu: true,
+                    ..Details::default()
+                },
             });
         } else {
             None
@@ -380,6 +446,10 @@ impl State {
             stored_power: 0.0,
             max_power: 0.0,
             link_connected: true,
+            details: Details {
+                no_cpu: true,
+                ..Details::default()
+            },
         })
     }
 
@@ -523,9 +593,19 @@ impl State {
                 ("replan", "Replan"),
                 ("back", "Back"),
             ],
-            Variant::CraftingCpu | Variant::CraftingStatus => &[
+            Variant::PatternAccessTerm => &[
+                ("providers", "Providers"),
+                ("previous", "Previous"),
+                ("next", "Next"),
+            ],
+            Variant::CraftingCpu => &[
                 ("cancelCrafting", "Cancel"),
-                ("toggleScheduling", "SchedMode"),
+                ("toggleScheduling", "Suspend"),
+            ],
+            Variant::CraftingStatus => &[
+                ("cancelCrafting", "Cancel"),
+                ("toggleScheduling", "Suspend"),
+                ("showDetails", "Items/CPUs"),
             ],
             Variant::NetworkStatus | Variant::ControllerNetworkStatus => {
                 &[("export_grid", "Export")]
@@ -533,7 +613,11 @@ impl State {
             Variant::StorageLevelEmitter | Variant::EnergyLevelEmitter => {
                 &[("setReportingValue", "Apply")]
             }
-            Variant::CraftAmount => &[("confirm", "Next")],
+            Variant::CraftAmount => &[
+                ("confirm", "Next"),
+                ("missing", "Missing"),
+                ("autoStart", "Auto start"),
+            ],
             Variant::SetStockAmount => &[("setStockAmount", "Confirm")],
             _ => &[],
         }
@@ -541,7 +625,11 @@ impl State {
 
     fn button_rect(&self, index: usize) -> [f32; 4] {
         let (w, _) = self.variant.size();
-        [w - 78.0, 20.0 + index as f32 * 18.0, 70.0, 15.0]
+        if self.variant == Variant::PatternAccessTerm {
+            [174.0, 20.0 + index as f32 * 18.0, 34.0, 15.0]
+        } else {
+            [w - 78.0, 20.0 + index as f32 * 18.0, 70.0, 15.0]
+        }
     }
 
     fn has_amount_field(&self) -> bool {
@@ -554,9 +642,94 @@ impl State {
         )
     }
 
+    pub(super) fn pattern_click(
+        &self,
+        point: (f32, f32),
+        button: u8,
+        shift: bool,
+        _control: bool,
+        _container_id: i32,
+    ) -> Click {
+        if self.variant != Variant::PatternAccessTerm || !contains([8.0, 36.0, 162.0, 90.0], point)
+        {
+            return Click::Ignored;
+        }
+        if !self.link_connected {
+            return Click::Consumed;
+        }
+        let Some(group) = self.pattern_groups.get(self.details.pattern_group) else {
+            return Click::Consumed;
+        };
+        let slot = self.details.pattern_offset * 9
+            + ((point.1 - 36.0) / 18.0) as usize * 9
+            + ((point.0 - 8.0) / 18.0) as usize;
+        if slot >= group.slots.len() {
+            return Click::Consumed;
+        }
+        let action = match (button, shift) {
+            (0, false) => 0,
+            (1, false) => 1,
+            (0, true) => 3,
+            (1, true) => 15,
+            (2, _) => 2,
+            _ => return Click::Consumed,
+        };
+        let mut w = Writer::new();
+        w.varint(action);
+        w.i32(slot as i32);
+        w.i64(group.id);
+        w.varint(0);
+        Click::Send("ae2:inventory_action", w.data)
+    }
+    pub(super) fn quick_move_player_pattern(&self, container_id: i32, wire_slot: i32) -> Click {
+        let Some(group) = self.pattern_groups.get(self.details.pattern_group) else {
+            return Click::Consumed;
+        };
+        Self::quick_move_pattern_payload(container_id, wire_slot, &[group.id])
+    }
+
     pub(super) fn click(&mut self, point: (f32, f32), button: u8, container_id: i32) -> Click {
+        if self.variant == Variant::PatternAccessTerm {
+            if point.1 >= 36.0 && point.1 < 126.0 && point.0 >= 8.0 && point.0 < 170.0 {
+                if let Some(group) = self.pattern_groups.get(self.details.pattern_group) {
+                    let slot = self.details.pattern_offset * 9
+                        + ((point.1 - 36.0) / 18.0) as usize * 9
+                        + ((point.0 - 8.0) / 18.0) as usize;
+                    if slot < group.slots.len() {
+                        let mut w = Writer::new();
+                        w.varint(match button {
+                            0 => 0,
+                            1 => 1,
+                            2 => 2,
+                            _ => return Click::Consumed,
+                        });
+                        w.i32(slot as i32);
+                        w.i64(group.id);
+                        w.varint(0);
+                        return Click::Send("ae2:inventory_action", w.data);
+                    }
+                }
+                return Click::Consumed;
+            }
+            if button == 0 && contains([8.0, 18.0, 162.0, 15.0], point) {
+                if !self.pattern_groups.is_empty() {
+                    self.details.pattern_group =
+                        (self.details.pattern_group + 1) % self.pattern_groups.len();
+                    self.details.pattern_offset = 0;
+                }
+                return Click::Consumed;
+            }
+        }
         if button != 0 {
             return Click::Ignored;
+        }
+        if self.variant == Variant::CraftingStatus && !self.details.show_cpu_items {
+            let index = self.details.offset + ((point.1 - 64.0) / 20.0).max(0.0) as usize;
+            if contains([8.0, 64.0, 126.0, 100.0], point)
+                && let Some(cpu) = self.details.cpus.get(index)
+            {
+                return gui_action_opt(container_id, "selectCpu", Some(&cpu.serial.to_string()));
+            }
         }
         if self.has_amount_field() && contains(AMOUNT_FIELD, point) {
             self.focused = true;
@@ -566,9 +739,60 @@ impl State {
         let buttons = self.action_buttons();
         for (idx, &(action, _)) in buttons.iter().enumerate() {
             if contains(self.button_rect(idx), point) {
+                if action == "startJob"
+                    && (!self.details.plan_received || self.details.limited || self.details.no_cpu)
+                {
+                    return Click::Consumed;
+                }
+                if action == "showDetails" {
+                    self.details.show_cpu_items = !self.details.show_cpu_items;
+                    self.details.offset = 0;
+                    return Click::Consumed;
+                }
+                if action == "missing" {
+                    self.details.craft_missing = !self.details.craft_missing;
+                    return Click::Consumed;
+                }
+                if action == "autoStart" {
+                    self.details.auto_start = !self.details.auto_start;
+                    return Click::Consumed;
+                }
+                if action == "previous" || action == "next" {
+                    let max = self
+                        .pattern_groups
+                        .get(self.details.pattern_group)
+                        .map_or(0, |g| g.slots.len().div_ceil(9).saturating_sub(5));
+                    self.details.pattern_offset = if action == "next" {
+                        (self.details.pattern_offset + 5).min(max)
+                    } else {
+                        self.details.pattern_offset.saturating_sub(5)
+                    };
+                    return Click::Consumed;
+                }
+                if action == "providers" {
+                    let current = self
+                        .details
+                        .settings
+                        .get("terminal_show_pattern_providers")
+                        .map(String::as_str)
+                        .unwrap_or("VISIBLE");
+                    let next = match current {
+                        "VISIBLE" => "NOT_FULL",
+                        "NOT_FULL" => "ALL",
+                        _ => "VISIBLE",
+                    };
+                    let mut w = Writer::new();
+                    w.string("terminal_show_pattern_providers");
+                    w.string(next);
+                    return Click::Send(AE2_CONFIG_VALUE, w.data);
+                }
                 if self.variant == Variant::CraftAmount && action == "confirm" {
                     let amt = self.amount_input.parse::<i32>().unwrap_or(1).max(1);
-                    return Self::confirm_auto_craft_payload(amt, false, false);
+                    return Self::confirm_auto_craft_payload(
+                        amt,
+                        self.details.craft_missing,
+                        self.details.auto_start,
+                    );
                 }
                 let json_arg = match action {
                     "setReportingValue" | "setStockAmount" => Some(self.amount_input.as_str()),
@@ -605,55 +829,85 @@ impl State {
                 let mut r = Reader::new(bytes);
                 let id = r.varlong()?;
                 let full = r.bool()?;
-                let mut size = 0;
-                let mut name = String::new();
-                if full {
-                    size = r.varint()?;
-                    let _sort_by = r.varlong()?;
-                    if r.bool()? {
-                        let _icon = decode_key(0, &mut r)?;
+                let mut group = if full {
+                    let size = r.varint()?;
+                    if !(0..=128).contains(&size) {
+                        return Err(Error::new("invalid pattern inventory size"));
                     }
-                    name = comp_text(&tag_to_json(&r.nbt()?)).resolve_legacy().plain();
-                    let lines = r.count(r.remaining())?;
-                    for _ in 0..lines {
-                        let _ = r.nbt()?;
-                    }
-                }
-                let slot_count = r.count(r.remaining())?;
-                for _ in 0..slot_count {
-                    let _slot = r.i16()?;
-                    decode_slot_767(&mut r)?;
-                }
-                if r.remaining() != 0 {
-                    return Err(Error::new("trailing pattern_access_terminal bytes"));
-                }
-                if full {
-                    if let Some(existing) = self.pattern_groups.iter_mut().find(|g| g.id == id) {
-                        existing.size = size;
-                        existing.name = name;
+                    let sort_by = r.varlong()?;
+                    let icon = if r.bool()? {
+                        Some(decode_key(0, &mut r)?)
                     } else {
-                        self.pattern_groups
-                            .push(PatternGroupEntry { id, size, name });
+                        None
+                    };
+                    let name = read_component(&mut r)?;
+                    let count = r.count(128)?;
+                    let mut tooltip = Vec::with_capacity(count);
+                    for _ in 0..count {
+                        tooltip.push(read_component(&mut r)?);
                     }
+                    Some(PatternGroupEntry {
+                        id,
+                        size,
+                        name,
+                        sort_by,
+                        icon,
+                        tooltip,
+                        slots: vec![None; size as usize],
+                    })
+                } else {
+                    self.pattern_groups.iter().find(|g| g.id == id).cloned()
+                };
+                let count = r.count(128)?;
+                for _ in 0..count {
+                    let slot = usize::try_from(r.i16()?)
+                        .map_err(|_| Error::new("negative pattern slot"))?;
+                    let stack = decode_slot_767(&mut r)?;
+                    if let Some(group) = group.as_mut() {
+                        let target = group
+                            .slots
+                            .get_mut(slot)
+                            .ok_or_else(|| Error::new("pattern slot out of bounds"))?;
+                        *target = stack;
+                    }
+                }
+                end(&r)?;
+                if let Some(group) = group {
+                    if let Some(old) = self.pattern_groups.iter_mut().find(|g| g.id == id) {
+                        *old = group;
+                    } else {
+                        self.pattern_groups.push(group);
+                    }
+                    self.pattern_groups.sort_by(|a, b| {
+                        a.name
+                            .cmp(&b.name)
+                            .then(a.sort_by.cmp(&b.sort_by))
+                            .then(a.id.cmp(&b.id))
+                    });
                 }
                 Ok(true)
             }
             CRAFT_CONFIRM_PLAN_CHANNEL => {
                 let mut r = Reader::new(bytes);
                 let plan_bytes = r.varlong()?;
-                let _limited = r.bool()?;
-                let entries = r.count(r.remaining())?;
-                for _ in 0..entries {
+                let limited = r.bool()?;
+                let count = r.count(16384)?;
+                let mut plan = Vec::with_capacity(count);
+                for _ in 0..count {
                     let kind = r.varint()?;
-                    let _what = decode_key(kind, &mut r)?;
-                    let _missing = r.varlong()?;
-                    let _stored = r.varlong()?;
-                    let _craft = r.varlong()?;
+                    plan.push(PlanEntry {
+                        key: decode_key(kind, &mut r)?,
+                        missing: r.varlong()?,
+                        stored: r.varlong()?,
+                        craft: r.varlong()?,
+                    });
                 }
-                if r.remaining() != 0 {
-                    return Err(Error::new("trailing craft_confirm_plan bytes"));
-                }
+                end(&r)?;
                 self.plan_bytes = plan_bytes;
+                self.details.plan_received = true;
+                self.details.plan = plan;
+                self.details.limited = limited;
+                self.details.offset = 0;
                 Ok(true)
             }
             CRAFTING_STATUS_CHANNEL => {
@@ -661,70 +915,105 @@ impl State {
                 if r.i32()? != window {
                     return Ok(false);
                 }
-                let _full = r.bool()?;
-                let _elapsed = r.varlong()?;
-                let _remaining_items = r.varlong()?;
-                let _start_items = r.varlong()?;
-                let entries = r.count(r.remaining())?;
-                for _ in 0..entries {
-                    let _serial = r.varlong()?;
-                    let _active = r.varlong()?;
-                    let _stored = r.varlong()?;
-                    let _pending = r.varlong()?;
-                    if r.bool()? {
+                let full = r.bool()?;
+                let elapsed = r.varlong()?;
+                let remaining = r.varlong()?;
+                let total = r.varlong()?;
+                let count = r.count(16384)?;
+                let mut entries = Vec::with_capacity(count);
+                for _ in 0..count {
+                    let serial = r.varlong()?;
+                    let active = r.varlong()?;
+                    let stored = r.varlong()?;
+                    let pending = r.varlong()?;
+                    let key = if r.bool()? {
                         let kind = r.varint()?;
-                        let _what = decode_key(kind, &mut r)?;
+                        Some(decode_key(kind, &mut r)?)
+                    } else {
+                        None
+                    };
+                    entries.push((
+                        serial,
+                        CraftingEntry {
+                            key,
+                            active,
+                            stored,
+                            pending,
+                        },
+                    ));
+                }
+                let suspended = r.bool()?;
+                end(&r)?;
+                if full {
+                    self.details.crafting.clear();
+                }
+                for (serial, mut entry) in entries {
+                    if entry.active == 0 && entry.stored == 0 && entry.pending == 0 {
+                        self.details.crafting.remove(&serial);
+                        continue;
                     }
+                    if entry.key.is_none() {
+                        entry.key = self
+                            .details
+                            .crafting
+                            .get(&serial)
+                            .and_then(|old| old.key.clone());
+                    }
+                    self.details.crafting.insert(serial, entry);
                 }
-                let _suspended = r.bool()?;
-                if r.remaining() != 0 {
-                    return Err(Error::new("trailing crafting_status bytes"));
-                }
-                self.status_entries = entries;
+                self.status_entries = self.details.crafting.len();
+                self.details.elapsed = elapsed;
+                self.details.remaining = remaining;
+                self.details.total = total;
+                self.details.suspended = suspended;
                 Ok(true)
             }
             CRAFTING_JOB_STATUS_CHANNEL => {
                 let mut r = Reader::new(bytes);
-                let _job_id = r.uuid()?;
-                let _status = r.varint()?;
+                let id = r.uuid()?;
+                let status = r.varint()?;
                 let kind = r.varint()?;
-                let _what = decode_key(kind, &mut r)?;
-                let _requested = r.i64()?;
-                let _remaining = r.i64()?;
-                if r.remaining() != 0 {
-                    return Err(Error::new("trailing crafting_job_status bytes"));
-                }
+                let key = decode_key(kind, &mut r)?;
+                let requested = r.i64()?;
+                let remaining = r.i64()?;
+                end(&r)?;
+                self.details
+                    .jobs
+                    .insert(id, (status, key, requested, remaining));
                 Ok(true)
             }
             NETWORK_STATUS_CHANNEL => {
                 let mut r = Reader::new(bytes);
-                let _average_power_injection = r.f64()?;
-                let _power_usage = r.f64()?;
+                let power_in = r.f64()?;
+                let power_usage = r.f64()?;
                 let stored_power = r.f64()?;
                 let max_power = r.f64()?;
-                let _channel_power = r.f64()?;
-                let _channels_used = r.varint()?;
-                let groups = r.count(r.remaining())?;
+                let channel_power = r.f64()?;
+                let channels = r.varint()?;
+                let groups = r.count(16384)?;
                 let mut network_groups = Vec::with_capacity(groups);
                 for _ in 0..groups {
-                    let _display = decode_key(0, &mut r)?;
+                    let display = Some(decode_key(0, &mut r)?);
                     let missing_channel = r.bool()?;
                     let idle_power = r.f64()?;
                     let generation = r.f64()?;
                     let count = r.varint()?;
                     network_groups.push(NetworkGroupSummary {
+                        display,
                         missing_channel,
                         idle_power,
                         generation,
                         count,
                     });
                 }
-                if r.remaining() != 0 {
-                    return Err(Error::new("trailing network_status bytes"));
-                }
+                end(&r)?;
                 self.network_groups = network_groups;
                 self.stored_power = stored_power;
                 self.max_power = max_power;
+                self.details.power_in = power_in;
+                self.details.power_usage = power_usage;
+                self.details.channel_power = channel_power;
+                self.details.channels = channels;
                 Ok(true)
             }
             AE2_LINK_STATUS => {
@@ -741,11 +1030,12 @@ impl State {
             }
             AE2_CONFIG_VALUE => {
                 let mut r = Reader::new(bytes);
-                let _name = r.string(32767)?;
-                let _val = r.string(32767)?;
+                let name = r.string(32767)?;
+                let val = r.string(32767)?;
                 if r.remaining() != 0 {
                     return Err(Error::new("trailing config value bytes"));
                 }
+                self.details.settings.insert(name, val);
                 Ok(true)
             }
             "ae2:" => {
@@ -778,6 +1068,90 @@ impl State {
                     {
                         self.amount_input = amount.to_string();
                     }
+                } else if matches!(
+                    self.variant,
+                    Variant::CraftConfirm
+                        | Variant::CraftingCpu
+                        | Variant::CraftingStatus
+                        | Variant::PatternAccessTerm
+                ) {
+                    // Decode first, commit only after the complete field stream validates.
+                    let mut updates = Vec::new();
+                    loop {
+                        let id = fields.i16()?;
+                        if id == -1 {
+                            break;
+                        }
+                        let value = match (self.variant, id) {
+                            (Variant::CraftConfirm, 1) => Field::Long(fields.i64()?),
+                            (Variant::CraftConfirm, 2) => Field::Int(fields.i32()?),
+                            (Variant::CraftConfirm, 3 | 6) => Field::Bool(fields.bool()?),
+                            (Variant::CraftConfirm, 7) => {
+                                Field::Text(optional_component(&mut fields)?)
+                            }
+                            (Variant::CraftConfirm, 8) => {
+                                Field::Text(read_submit_error(&mut fields, &mut decode_key)?)
+                            }
+                            (Variant::CraftingCpu | Variant::CraftingStatus, 0)
+                            | (Variant::PatternAccessTerm, 1) => Field::Enum(fields.i16()?),
+                            (Variant::CraftingCpu | Variant::CraftingStatus, 1) => {
+                                Field::Bool(fields.bool()?)
+                            }
+                            (Variant::CraftingStatus, 8) => {
+                                let count = usize::try_from(fields.i32()?)
+                                    .ok()
+                                    .filter(|n| *n <= 4096)
+                                    .ok_or_else(|| Error::new("invalid CPU list size"))?;
+                                let mut cpus = Vec::with_capacity(count);
+                                for _ in 0..count {
+                                    cpus.push(CpuEntry {
+                                        serial: fields.i32()?,
+                                        storage: fields.i64()?,
+                                        coprocessors: fields.i32()?,
+                                        name: optional_component(&mut fields)?,
+                                        mode: fields.varint()?,
+                                        job: generic_stack(&mut fields, &mut decode_key)?,
+                                        progress: fields.f32()?,
+                                        elapsed: fields.varlong()?,
+                                    });
+                                }
+                                Field::Cpus(cpus)
+                            }
+                            (Variant::CraftingStatus, 9) => Field::Int(fields.i32()?),
+                            _ => return Err(Error::new(format!("unknown AE2 detail field {id}"))),
+                        };
+                        updates.push((id, value));
+                    }
+                    end(&fields)?;
+                    for (id, value) in updates {
+                        match (self.variant, id, value) {
+                            (Variant::CraftConfirm, 1, Field::Long(v)) => {
+                                self.details.cpu_bytes = v
+                            }
+                            (Variant::CraftConfirm, 2, Field::Int(v)) => {
+                                self.details.coprocessors = v
+                            }
+                            (Variant::CraftConfirm, 6, Field::Bool(v)) => self.details.no_cpu = v,
+                            (Variant::CraftConfirm, 7, Field::Text(v)) => self.details.cpu_name = v,
+                            (Variant::CraftConfirm, 8, Field::Text(v)) => {
+                                self.details.submit_error = v
+                            }
+                            (_, 0, Field::Enum(v)) => self.details.scheduling = v,
+                            (Variant::PatternAccessTerm, 1, Field::Enum(v)) => {
+                                self.details.settings.insert(
+                                    "terminal_show_pattern_providers".into(),
+                                    ["VISIBLE", "NOT_FULL", "ALL"]
+                                        .get(v as usize)
+                                        .unwrap_or(&"VISIBLE")
+                                        .to_string(),
+                                );
+                            }
+                            (_, 1, Field::Bool(v)) => self.details.cant_store = v,
+                            (_, 8, Field::Cpus(v)) => self.details.cpus = v,
+                            (_, 9, Field::Int(v)) => self.details.selected_cpu = v,
+                            _ => {}
+                        }
+                    }
                 }
                 Ok(true)
             }
@@ -798,7 +1172,11 @@ impl State {
                 self.focused = false;
                 if self.variant == Variant::CraftAmount {
                     let amt = self.amount_input.parse::<i32>().unwrap_or(1).max(1);
-                    Self::confirm_auto_craft_payload(amt, false, false)
+                    Self::confirm_auto_craft_payload(
+                        amt,
+                        self.details.craft_missing,
+                        self.details.auto_start,
+                    )
                 } else if self.variant == Variant::SetStockAmount {
                     gui_action_opt(container_id, "setStockAmount", Some(&self.amount_input))
                 } else if matches!(
@@ -834,6 +1212,172 @@ impl State {
         }
     }
 
+    pub(super) fn wheel(&mut self, point: (f32, f32), delta: f32) -> bool {
+        if !contains(
+            [0.0, 0.0, self.variant.size().0, self.variant.size().1],
+            point,
+        ) {
+            return false;
+        }
+        if self.variant == Variant::PatternAccessTerm {
+            let max = self
+                .pattern_groups
+                .get(self.details.pattern_group)
+                .map_or(0, |g| g.slots.len().div_ceil(9).saturating_sub(5));
+            self.details.pattern_offset = self
+                .details
+                .pattern_offset
+                .saturating_add_signed(-delta.signum() as isize)
+                .min(max);
+        } else {
+            self.details.offset = self
+                .details
+                .offset
+                .saturating_add_signed(-delta.signum() as isize)
+                .min(self.detail_rows().len().saturating_sub(5));
+        }
+        true
+    }
+
+    pub(super) fn visible_items(&self) -> Vec<((f32, f32), &Stack)> {
+        if self.variant == Variant::PatternAccessTerm {
+            return self
+                .pattern_groups
+                .get(self.details.pattern_group)
+                .map(|g| {
+                    g.slots
+                        .iter()
+                        .skip(self.details.pattern_offset * 9)
+                        .take(45)
+                        .enumerate()
+                        .filter_map(|(i, s)| {
+                            s.as_ref().map(|s| {
+                                (
+                                    (8.0 + (i % 9) as f32 * 18.0, 36.0 + (i / 9) as f32 * 18.0),
+                                    s,
+                                )
+                            })
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+        }
+        let keys: Vec<Option<&Key>> = match self.variant {
+            Variant::CraftConfirm => self.details.plan.iter().map(|e| Some(&e.key)).collect(),
+            Variant::CraftingStatus if self.details.show_cpu_items => self
+                .details
+                .crafting
+                .values()
+                .map(|e| e.key.as_ref())
+                .collect(),
+            Variant::CraftingStatus => self
+                .details
+                .cpus
+                .iter()
+                .map(|e| e.job.as_ref().map(|(key, _)| key))
+                .collect(),
+            Variant::CraftingCpu => self
+                .details
+                .crafting
+                .values()
+                .map(|e| e.key.as_ref())
+                .collect(),
+            Variant::NetworkStatus | Variant::ControllerNetworkStatus => self
+                .network_groups
+                .iter()
+                .map(|e| e.display.as_ref())
+                .collect(),
+            _ => Vec::new(),
+        };
+        keys.into_iter()
+            .skip(self.details.offset)
+            .take(5)
+            .enumerate()
+            .filter_map(|(i, k)| {
+                k.and_then(|k| k.item.as_ref())
+                    .map(|s| ((8.0, 64.0 + i as f32 * 20.0), s))
+            })
+            .collect()
+    }
+
+    fn detail_rows(&self) -> Vec<String> {
+        match self.variant {
+            Variant::CraftConfirm => self
+                .details
+                .plan
+                .iter()
+                .map(|e| {
+                    format!(
+                        "S:{} C:{} M:{} {}",
+                        e.stored, e.craft, e.missing, e.key.name
+                    )
+                })
+                .collect(),
+            Variant::CraftingStatus if self.details.show_cpu_items => self
+                .details
+                .crafting
+                .values()
+                .map(|e| {
+                    format!(
+                        "S:{} A:{} P:{} {}",
+                        e.stored,
+                        e.active,
+                        e.pending,
+                        e.key.as_ref().map_or("?", |k| k.name.as_str())
+                    )
+                })
+                .collect(),
+            Variant::CraftingStatus => self
+                .details
+                .cpus
+                .iter()
+                .map(|c| {
+                    format!(
+                        "{} {}B {}x {} {:.0}% {}ns mode{}",
+                        c.name
+                            .clone()
+                            .unwrap_or_else(|| format!("CPU {}", c.serial)),
+                        c.storage,
+                        c.coprocessors,
+                        c.job.as_ref().map_or("Idle", |(k, _)| k.name.as_str()),
+                        c.progress * 100.0,
+                        c.elapsed,
+                        c.mode
+                    )
+                })
+                .collect(),
+            Variant::CraftingCpu => self
+                .details
+                .crafting
+                .values()
+                .map(|e| {
+                    format!(
+                        "S:{} A:{} P:{} {}",
+                        e.stored,
+                        e.active,
+                        e.pending,
+                        e.key.as_ref().map_or("?", |k| k.name.as_str())
+                    )
+                })
+                .collect(),
+            Variant::NetworkStatus | Variant::ControllerNetworkStatus => self
+                .network_groups
+                .iter()
+                .map(|g| {
+                    format!(
+                        "{} x{} {} {:.2}/{:.2}AE",
+                        g.display.as_ref().map_or("?", |k| k.name.as_str()),
+                        g.count,
+                        if g.missing_channel { "No channel" } else { "" },
+                        g.idle_power,
+                        g.generation
+                    )
+                })
+                .collect(),
+            _ => Vec::new(),
+        }
+    }
+
     pub(super) fn nodes(&self, (ox, oy): (f32, f32)) -> Vec<Node> {
         let mut nodes: Vec<Node> = self
             .action_buttons()
@@ -846,10 +1390,57 @@ impl State {
                     kind: Kind::Button,
                     label: Some((*label).to_owned()),
                     rect: [ox + x, oy + y, w, h],
-                    enabled: true,
+                    enabled: *action != "startJob"
+                        || self.details.plan_received
+                            && !self.details.limited
+                            && !self.details.no_cpu,
                 }
             })
             .collect();
+        for (i, label) in self
+            .detail_rows()
+            .into_iter()
+            .skip(self.details.offset)
+            .take(5)
+            .enumerate()
+        {
+            nodes.push(Node {
+                id: format!("{}-detail-{}", self.variant.id(), self.details.offset + i),
+                kind: Kind::Row,
+                label: Some(label),
+                rect: [ox + 8.0, oy + 64.0 + i as f32 * 20.0, 126.0, 19.0],
+                enabled: true,
+            });
+        }
+        if self.variant == Variant::PatternAccessTerm
+            && let Some(group) = self.pattern_groups.get(self.details.pattern_group)
+        {
+            nodes.push(Node {
+                id: format!("ae2-pattern-group-{}", group.id),
+                kind: Kind::Button,
+                label: Some(group.name.clone()),
+                rect: [ox + 8.0, oy + 18.0, 162.0, 15.0],
+                enabled: true,
+            });
+            for i in 0..45 {
+                let slot = self.details.pattern_offset * 9 + i;
+                if slot >= group.slots.len() {
+                    break;
+                }
+                nodes.push(Node {
+                    id: format!("ae2-pattern-{}-{slot}", group.id),
+                    kind: Kind::Button,
+                    label: Some(format!("{} slot {}", group.name, slot + 1)),
+                    rect: [
+                        ox + 8.0 + (i % 9) as f32 * 18.0,
+                        oy + 36.0 + (i / 9) as f32 * 18.0,
+                        18.0,
+                        18.0,
+                    ],
+                    enabled: self.link_connected,
+                });
+            }
+        }
         if self.has_amount_field() {
             let [x, y, w, h] = AMOUNT_FIELD;
             nodes.push(Node {
@@ -883,6 +1474,118 @@ impl State {
         } else {
             batch.text(atlas, heading, ox + 8.0, oy + 6.0, 0xff404040, false);
         }
+        if self.variant == Variant::PatternAccessTerm
+            && let Some(group) = self.pattern_groups.get(self.details.pattern_group)
+        {
+            batch.text(atlas, &group.name, ox + 8.0, oy + 21.0, 0xff202020, false);
+            for i in 0..45.min(
+                group
+                    .slots
+                    .len()
+                    .saturating_sub(self.details.pattern_offset * 9),
+            ) {
+                recessed_panel(
+                    batch,
+                    atlas,
+                    [
+                        ox + 8.0 + (i % 9) as f32 * 18.0,
+                        oy + 36.0 + (i / 9) as f32 * 18.0,
+                        18.0,
+                        18.0,
+                    ],
+                    0xff999999,
+                );
+            }
+            if let Some(line) = group.tooltip.first() {
+                batch.text(atlas, line, ox + 8.0, oy + 128.0, 0xff404040, false);
+            }
+        }
+        let summary = match self.variant {
+            Variant::CraftConfirm => format!(
+                "{}B {} {}",
+                self.plan_bytes,
+                if self.details.limited { "Partial" } else { "" },
+                self.details
+                    .cpu_name
+                    .as_deref()
+                    .unwrap_or(if self.details.no_cpu {
+                        "No CPU"
+                    } else {
+                        "Automatic CPU"
+                    })
+            ),
+            Variant::CraftingCpu | Variant::CraftingStatus => format!(
+                "{}/{} {} {}",
+                self.details.remaining,
+                self.details.total,
+                if self.details.suspended {
+                    "Suspended"
+                } else {
+                    "Running"
+                },
+                if self.details.cant_store {
+                    "Storage full"
+                } else {
+                    ""
+                }
+            ),
+            Variant::NetworkStatus | Variant::ControllerNetworkStatus => format!(
+                "{:.1}/{:.1}AE {}ch",
+                self.stored_power, self.max_power, self.details.channels
+            ),
+            _ => String::new(),
+        };
+        if !summary.is_empty() {
+            batch.text(atlas, &summary, ox + 8.0, oy + 44.0, 0xff202020, false);
+        }
+        if self.variant == Variant::CraftAmount {
+            batch.text(
+                atlas,
+                &format!(
+                    "Missing:{} Auto:{}",
+                    self.details.craft_missing, self.details.auto_start
+                ),
+                ox + 8.0,
+                oy + 62.0,
+                0xff404040,
+                false,
+            );
+        }
+        let secondary = match self.variant {
+            Variant::CraftConfirm => format!(
+                "CPU {}B / {} coprocessors",
+                self.details.cpu_bytes, self.details.coprocessors
+            ),
+            Variant::CraftingCpu | Variant::CraftingStatus => format!(
+                "Elapsed {}ns mode {}",
+                self.details.elapsed, self.details.scheduling
+            ),
+            Variant::NetworkStatus | Variant::ControllerNetworkStatus => format!(
+                "In {:.2} Out {:.2} Channels {:.2}AE",
+                self.details.power_in, self.details.power_usage, self.details.channel_power
+            ),
+            _ => String::new(),
+        };
+        if !secondary.is_empty() {
+            let start = batch.vertices.len();
+            batch.text(atlas, &secondary, ox + 8.0, oy + 54.0, 0xff404040, false);
+            batch.clip_since(start, ox + 8.0, oy + 54.0, ox + 134.0, oy + 63.0);
+        }
+        if let Some(error) = &self.details.submit_error {
+            batch.text(atlas, error, ox + 8.0, oy + 178.0, 0xffaa2020, false);
+        }
+        for (i, label) in self
+            .detail_rows()
+            .iter()
+            .skip(self.details.offset)
+            .take(5)
+            .enumerate()
+        {
+            let top = oy + 64.0 + i as f32 * 20.0;
+            let start = batch.vertices.len();
+            batch.text(atlas, label, ox + 27.0, top + 4.0, 0xff202020, false);
+            batch.clip_since(start, ox + 27.0, top, ox + 134.0, top + 19.0);
+        }
         if self.has_amount_field() {
             let [x, y, w, h] = AMOUNT_FIELD;
             recessed_panel(batch, atlas, [ox + x, oy + y, w, h], 0xff242424);
@@ -909,7 +1612,86 @@ impl State {
             recessed_panel(batch, atlas, [ox + x, oy + y, bw, bh], fill);
             batch.text(atlas, label, ox + x + 4.0, oy + y + 3.0, 0xff202020, false);
         }
+        if contains([8.0, 64.0, 126.0, 100.0], point) {
+            let index = self.details.offset + ((point.1 - 64.0) / 20.0) as usize;
+            if let Some(label) = self.detail_rows().get(index) {
+                let width = HudBatch::text_width(atlas, label).min(batch.width - 16.0);
+                let x = (cursor.0 + 8.0).min(batch.width - width - 8.0).max(0.0);
+                let y = (cursor.1 + 12.0).min(batch.height - 18.0).max(0.0);
+                batch.fill(atlas, x, y, width + 8.0, 14.0, 0xff181020);
+                let start = batch.vertices.len();
+                batch.text(atlas, label, x + 4.0, y + 3.0, 0xffffffff, false);
+                batch.clip_since(start, x, y, x + width + 8.0, y + 14.0);
+            }
+        }
     }
+}
+
+enum Field {
+    Int(i32),
+    Long(i64),
+    Bool(bool),
+    Text(Option<String>),
+    Enum(i16),
+    Cpus(Vec<CpuEntry>),
+}
+fn end(r: &Reader<'_>) -> Result<()> {
+    if r.remaining() != 0 {
+        Err(Error::new("trailing AE2 detail bytes"))
+    } else {
+        Ok(())
+    }
+}
+fn read_component(r: &mut Reader<'_>) -> Result<String> {
+    Ok(comp_text(&tag_to_json(&r.nbt()?)).resolve_legacy().plain())
+}
+fn optional_component(r: &mut Reader<'_>) -> Result<Option<String>> {
+    if r.bool()? {
+        Ok(Some(read_component(r)?))
+    } else {
+        Ok(None)
+    }
+}
+fn generic_stack(
+    r: &mut Reader<'_>,
+    decode: &mut impl FnMut(i32, &mut Reader<'_>) -> Result<Key>,
+) -> Result<Option<(Key, i64)>> {
+    if !r.bool()? {
+        return Ok(None);
+    }
+    let kind = r.varint()?;
+    Ok(Some((decode(kind, r)?, r.varlong()?)))
+}
+fn read_submit_error(
+    r: &mut Reader<'_>,
+    decode: &mut impl FnMut(i32, &mut Reader<'_>) -> Result<Key>,
+) -> Result<Option<String>> {
+    if !r.bool()? {
+        return Ok(None);
+    }
+    if r.bool()? {
+        return Ok(None);
+    }
+    let code = r.varint()?;
+    let message = match code {
+        0 => "Incomplete plan".into(),
+        1 => "No CPU".into(),
+        2 => format!(
+            "CPUs offline:{} busy:{} too small:{} excluded:{}",
+            r.i32()?,
+            r.i32()?,
+            r.i32()?,
+            r.i32()?
+        ),
+        3 => "CPU busy".into(),
+        4 => "CPU offline".into(),
+        5 => "CPU too small".into(),
+        6 => generic_stack(r, decode)?.map_or("Missing ingredient".into(), |(key, count)| {
+            format!("Missing {} x{}", key.name, count)
+        }),
+        _ => return Err(Error::new("unknown crafting submit error")),
+    };
+    Ok(Some(message))
 }
 
 fn gui_action_opt(window: i32, name: &str, json_arg: Option<&str>) -> Click {
@@ -1213,6 +1995,249 @@ mod tests {
         assert!(
             st.payload(4, CLEAR_PATTERN_ACCESS_CHANNEL, &[1], |_, _| unreachable!())
                 .is_err()
+        );
+    }
+    fn item_key(kind: i32, r: &mut Reader<'_>) -> Result<Key> {
+        assert_eq!(kind, 0);
+        let item = decode_slot_767(r)?;
+        Ok(Key {
+            name: format!("Item {}", item.as_ref().map_or(0, |s| s.item)),
+            resource: "minecraft:test".into(),
+            item,
+        })
+    }
+    fn item(w: &mut Writer, id: i32) {
+        for v in [1, id, 0, 0] {
+            w.varint(v);
+        }
+    }
+
+    #[test]
+    fn pattern_access_keeps_nonzero_slots_and_addresses_selected_provider() {
+        let mut state = State::open(
+            Variant::PatternAccessTerm,
+            &open_extra(Variant::PatternAccessTerm),
+            None,
+        )
+        .unwrap();
+        let mut w = Writer::new();
+        w.varlong(-123);
+        w.bool(true);
+        w.varint(10);
+        w.varlong(42);
+        w.bool(false);
+        w.nbt(&Tag::String("Assembler".into()));
+        w.varint(1);
+        w.nbt(&Tag::String("Level 2".into()));
+        w.varint(1);
+        w.i16(8);
+        item(&mut w, 4);
+        assert!(
+            state
+                .payload(8, PATTERN_ACCESS_CHANNEL, &w.data, item_key)
+                .unwrap()
+        );
+        assert_eq!(state.pattern_groups[0].slots[8].as_ref().unwrap().item, 4);
+        assert_eq!(state.visible_items()[0].0, (152.0, 36.0));
+        let Click::Send(channel, bytes) = state.pattern_click((153.0, 37.0), 0, true, false, 8)
+        else {
+            panic!("missing pattern action")
+        };
+        assert_eq!(channel, "ae2:inventory_action");
+        let mut r = Reader::new(&bytes);
+        assert_eq!(r.varint().unwrap(), 3);
+        assert_eq!(r.i32().unwrap(), 8);
+        assert_eq!(r.i64().unwrap(), -123);
+        assert_eq!(r.varint().unwrap(), 0);
+        assert_eq!(r.remaining(), 0);
+        let mut bad = Writer::new();
+        bad.varlong(-123);
+        bad.bool(false);
+        bad.varint(1);
+        bad.i16(10);
+        bad.varint(0);
+        assert!(
+            state
+                .payload(8, PATTERN_ACCESS_CHANNEL, &bad.data, item_key)
+                .is_err()
+        );
+        assert!(state.pattern_groups[0].slots[8].is_some());
+        let mut delta = Writer::new();
+        delta.varlong(-123);
+        delta.bool(false);
+        delta.varint(1);
+        delta.i16(8);
+        delta.varint(0);
+        assert!(
+            state
+                .payload(8, PATTERN_ACCESS_CHANNEL, &delta.data, item_key)
+                .unwrap()
+        );
+        assert!(state.pattern_groups[0].slots[8].is_none());
+        let Click::Send(_, bytes) = state.quick_move_player_pattern(8, 17) else {
+            panic!("missing quick move")
+        };
+        let mut r = Reader::new(&bytes);
+        assert_eq!(r.varint().unwrap(), 8);
+        assert_eq!(r.varint().unwrap(), 17);
+        assert_eq!(r.varint().unwrap(), 1);
+        assert_eq!(r.varlong().unwrap(), -123);
+    }
+
+    #[test]
+    fn cpu_lists_select_actual_serial_and_incremental_rows_keep_keys() {
+        let mut state = State::open(
+            Variant::CraftingStatus,
+            &open_extra(Variant::CraftingStatus),
+            None,
+        )
+        .unwrap();
+        let mut fields = Writer::new();
+        fields.i16(0);
+        fields.i16(2);
+        fields.i16(1);
+        fields.bool(true);
+        fields.i16(8);
+        fields.i32(2);
+        for (serial, busy) in [(37, true), (91, false)] {
+            fields.i32(serial);
+            fields.i64(4096);
+            fields.i32(4);
+            fields.bool(true);
+            fields.nbt(&Tag::String(if busy { "First" } else { "Second" }.into()));
+            fields.varint(0);
+            fields.bool(busy);
+            if busy {
+                fields.varint(0);
+                item(&mut fields, 7);
+                fields.varlong(64);
+            }
+            fields.f32(0.5);
+            fields.varlong(500);
+        }
+        fields.i16(9);
+        fields.i32(37);
+        fields.i16(-1);
+        let mut packet = Writer::new();
+        packet.varint(8);
+        packet.byte_array(&fields.data);
+        assert!(!state.payload(9, "ae2:", &packet.data, item_key).unwrap());
+        assert!(state.details.cpus.is_empty());
+        assert!(state.payload(8, "ae2:", &packet.data, item_key).unwrap());
+        assert_eq!(state.details.cpus[1].serial, 91);
+        assert!(state.details.cant_store);
+        assert_eq!(state.visible_items().len(), 1);
+        let Click::Send(channel, bytes) = state.click((20.0, 85.0), 0, 8) else {
+            panic!("CPU row must select")
+        };
+        assert_eq!(channel, "ae2:gui_action");
+        let mut r = Reader::new(&bytes);
+        assert_eq!(r.varint().unwrap(), 8);
+        assert_eq!(r.string(128).unwrap(), "selectCpu");
+        assert!(r.bool().unwrap());
+        assert_eq!(r.string(128).unwrap(), "91");
+        for (full, has_key, active) in [(true, true, 12), (false, false, 3)] {
+            let mut w = Writer::new();
+            w.i32(8);
+            w.bool(full);
+            w.varlong(100);
+            w.varlong(8);
+            w.varlong(16);
+            w.varint(1);
+            w.varlong(55);
+            w.varlong(active);
+            w.varlong(2);
+            w.varlong(1);
+            w.bool(has_key);
+            if has_key {
+                w.varint(0);
+                item(&mut w, 7);
+            }
+            w.bool(true);
+            assert!(
+                state
+                    .payload(8, CRAFTING_STATUS_CHANNEL, &w.data, item_key)
+                    .unwrap()
+            );
+        }
+        assert_eq!(state.details.crafting[&55].active, 3);
+        assert_eq!(
+            state.details.crafting[&55]
+                .key
+                .as_ref()
+                .unwrap()
+                .item
+                .as_ref()
+                .unwrap()
+                .item,
+            7
+        );
+        assert!(state.details.suspended);
+    }
+
+    #[test]
+    fn crafting_plan_is_atomic_and_retains_amounts_and_cpu_error_details() {
+        let mut state = State::open(
+            Variant::CraftConfirm,
+            &open_extra(Variant::CraftConfirm),
+            None,
+        )
+        .unwrap();
+        let mut plan = Writer::new();
+        plan.varlong(400);
+        plan.bool(true);
+        plan.varint(1);
+        plan.varint(0);
+        item(&mut plan, 9);
+        plan.varlong(3);
+        plan.varlong(5);
+        plan.varlong(8);
+        assert!(
+            state
+                .payload(8, CRAFT_CONFIRM_PLAN_CHANNEL, &plan.data, item_key)
+                .unwrap()
+        );
+        assert_eq!(state.details.plan[0].missing, 3);
+        assert_eq!(state.visible_items().len(), 1);
+        plan.u8(1);
+        assert!(
+            state
+                .payload(8, CRAFT_CONFIRM_PLAN_CHANNEL, &plan.data, item_key)
+                .is_err()
+        );
+        assert_eq!(state.plan_bytes, 400);
+        let [x, y, _, _] = state.button_rect(0);
+        assert!(matches!(
+            state.click((x + 1.0, y + 1.0), 0, 8),
+            Click::Consumed
+        ));
+        let mut fields = Writer::new();
+        fields.i16(1);
+        fields.i64(8192);
+        fields.i16(2);
+        fields.i32(4);
+        fields.i16(6);
+        fields.bool(false);
+        fields.i16(8);
+        fields.bool(true);
+        fields.bool(false);
+        fields.varint(2);
+        for v in [1, 2, 3, 4] {
+            fields.i32(v);
+        }
+        fields.i16(-1);
+        let mut packet = Writer::new();
+        packet.varint(8);
+        packet.byte_array(&fields.data);
+        assert!(state.payload(8, "ae2:", &packet.data, item_key).unwrap());
+        assert_eq!(state.details.cpu_bytes, 8192);
+        assert!(
+            state
+                .details
+                .submit_error
+                .as_ref()
+                .unwrap()
+                .contains("excluded:4")
         );
     }
 }

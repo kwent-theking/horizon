@@ -10,9 +10,11 @@ use horizon_client::{
 use horizon_protocol::{
     Error, Result,
     buf::{Reader, Writer, unpack_block_pos},
-    item::decode_slot_767,
+    item::{Component, Stack, WirePatch, component, component_bytes_767, decode_slot_767},
 };
+use horizon_world::nbt::Tag;
 use serde_json::{Value, json};
+use winit::keyboard::KeyCode;
 
 pub(super) const LOGISTICS_STOCK_RESPONSE_CHANNEL: &str = "create:logistics_stock_response";
 pub(super) const VEINS_INFO_CHANNEL: &str = "createoreexcavation:veins_info";
@@ -163,23 +165,48 @@ impl Variant {
     pub(super) fn size(self) -> (f32, f32) {
         match self {
             Self::SchematicTable => (214.0, 212.0),
-            Self::Schematicannon => (214.0, 244.0),
+            Self::Schematicannon => (400.0, 244.0),
             Self::Filter => (214.0, 206.0),
-            Self::AttributeFilter => (224.0, 192.0),
+            Self::AttributeFilter => (284.0, 236.0),
             Self::PackageFilter => (216.0, 186.0),
             Self::CraftingBlueprint | Self::LinkedController => (176.0, 216.0),
             Self::Toolbox => (176.0, 248.0),
-            Self::Schedule => (214.0, 224.0),
+            Self::Schedule => (400.0, 224.0),
             Self::StockKeeperCategory => (196.0, 190.0),
             Self::StockKeeperRequest => (226.0, 200.0),
             Self::PackagePort => (214.0, 192.0),
-            Self::RedstoneRequester => (214.0, 226.0),
+            Self::RedstoneRequester => (400.0, 226.0),
             Self::FactoryPanelSetItem => (188.0, 196.0),
             Self::AutocannonAmmoContainer => (176.0, 188.0),
             Self::LinkedTypewriter => (236.0, 160.0),
             Self::VeinAtlas => (220.0, 176.0),
         }
     }
+}
+
+#[derive(Clone, Debug)]
+struct AttributeEntry {
+    label: String,
+    data: Tag,
+    inverted: bool,
+}
+#[derive(Clone, Debug)]
+struct ScheduleEntry {
+    instruction: Tag,
+    conditions: Vec<Vec<Tag>>,
+}
+#[derive(Clone, Debug)]
+struct StockEntry {
+    name: String,
+    stack: Stack,
+    wire: Vec<u8>,
+    amount: i32,
+}
+#[derive(Clone, Debug)]
+struct OrderEntry {
+    stack: Stack,
+    wire: Vec<u8>,
+    amount: i32,
 }
 
 #[derive(Clone, Debug)]
@@ -196,9 +223,41 @@ pub(super) struct State {
     stock_response_batches: usize,
     stock_item_count: usize,
     stock_response_complete: bool,
+    stock: Vec<StockEntry>,
+    pending_stock: Vec<StockEntry>,
+    orders: Vec<OrderEntry>,
+    offset: usize,
+    search: String,
+    address: String,
+    focused: bool,
+    address_focus: bool,
+    blacklist: bool,
+    respect_data: bool,
+    attribute_mode: i32,
+    pending_attributes: Option<Vec<u8>>,
+    attributes: Vec<AttributeEntry>,
+    attribute_candidates: Vec<AttributeEntry>,
+    candidate_offset: usize,
+    selected_offset: usize,
+    schedule: Vec<ScheduleEntry>,
+    schedule_cyclic: bool,
+    schedule_progress: i32,
+    schedule_selected: usize,
+    schedule_text: String,
+    schedule_condition: Option<(usize, usize)>,
+    requester_amounts: [i32; 9],
+    requester_partial: bool,
+    block_settings_loaded: bool,
+    cannon_replace: i32,
+    cannon_skip_missing: bool,
+    cannon_replace_entities: bool,
 }
 
 impl State {
+    pub(super) fn context_target(&self) -> Option<[i32; 3]> {
+        self.pos
+    }
+
     pub(super) fn open(id: &str, extra: &[u8]) -> Option<Result<Self>> {
         let variant = Variant::from_id(id)?;
         Some(Self::decode(variant, extra))
@@ -213,6 +272,8 @@ impl State {
         let mut is_locked = false;
         let mut is_creative = false;
         let mut tracer_spacing = 1;
+        let mut held_stack = None;
+        let mut block_tag = None;
 
         match variant {
             Variant::SchematicTable
@@ -224,7 +285,7 @@ impl State {
                     pos_raw = Some(raw);
                     pos = Some(unpack_block_pos(raw));
                     if r.remaining() > 0 {
-                        let _ = r.nbt()?;
+                        block_tag = Some(r.nbt()?);
                     }
                     if r.remaining() != 0 {
                         return Err(Error::new("trailing BlockEntity menu extra data"));
@@ -247,7 +308,7 @@ impl State {
             | Variant::LinkedController
             | Variant::Schedule => {
                 if !extra.is_empty() {
-                    let _ = decode_slot_767(&mut r)?;
+                    held_stack = decode_slot_767(&mut r)?;
                     if r.remaining() != 0 {
                         return Err(Error::new("trailing HeldItemGhostItemMenu extra data"));
                     }
@@ -308,7 +369,7 @@ impl State {
             }
         }
 
-        Ok(Self {
+        let mut state = Self {
             variant,
             pos_raw,
             pos,
@@ -321,7 +382,71 @@ impl State {
             stock_response_batches: 0,
             stock_item_count: 0,
             stock_response_complete: false,
-        })
+            stock: Vec::new(),
+            pending_stock: Vec::new(),
+            orders: Vec::new(),
+            offset: 0,
+            search: String::new(),
+            address: String::new(),
+            focused: false,
+            address_focus: false,
+            blacklist: false,
+            respect_data: false,
+            attribute_mode: 0,
+            pending_attributes: None,
+            attributes: Vec::new(),
+            attribute_candidates: Vec::new(),
+            candidate_offset: 0,
+            selected_offset: 0,
+            schedule: Vec::new(),
+            schedule_cyclic: true,
+            schedule_progress: 0,
+            schedule_selected: 0,
+            schedule_text: String::new(),
+            schedule_condition: None,
+            requester_amounts: [1; 9],
+            requester_partial: false,
+            block_settings_loaded: false,
+            cannon_replace: 0,
+            cannon_skip_missing: false,
+            cannon_replace_entities: false,
+        };
+        if let Some(stack) = held_stack {
+            if variant == Variant::AttributeFilter
+                && let Some(patch) = stack.wire.0.as_deref().and_then(WirePatch::original_767)
+            {
+                state.pending_attributes =
+                    component_bytes_767(&patch, "create:attribute_filter_matched_attributes")?;
+            }
+            for (id, value) in stack.added {
+                if let Component::Nbt(tag) = value {
+                    match id {
+                        component::CREATE_TRAIN_SCHEDULE => state.read_schedule(&tag)?,
+                        component::CREATE_ATTRIBUTE_MODE => {
+                            if let Tag::Int(mode) = tag {
+                                state.attribute_mode = mode;
+                            }
+                        }
+                        component::CREATE_FILTER_RESPECT_NBT => {
+                            state.respect_data = matches!(tag,Tag::Byte(v)if v!=0)
+                        }
+                        component::CREATE_FILTER_BLACKLIST => {
+                            state.blacklist = matches!(tag,Tag::Byte(v)if v!=0)
+                        }
+                        component::CREATE_PACKAGE_ADDRESS => {
+                            if let Tag::String(value) = tag {
+                                state.address = value.to_string_lossy();
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+        if let Some(tag) = block_tag {
+            state.sync_block_entity(&tag);
+        }
+        Ok(state)
     }
 
     pub(super) fn slot_count(&self) -> usize {
@@ -382,7 +507,7 @@ impl State {
                 Variant::SchematicTable => (38.0, 107.0, 165.0),
                 Variant::Schematicannon => (37.0, 161.0, 219.0),
                 Variant::Filter => (38.0, 121.0, 179.0),
-                Variant::AttributeFilter => (51.0, 107.0, 165.0),
+                Variant::AttributeFilter => (51.0, 151.0, 209.0),
                 Variant::PackageFilter => (40.0, 101.0, 159.0),
                 Variant::CraftingBlueprint | Variant::LinkedController => (8.0, 131.0, 189.0),
                 Variant::Toolbox => (8.0, 165.0, 223.0),
@@ -465,16 +590,56 @@ impl State {
 
     fn buttons(&self) -> &'static [(&'static str, &'static str)] {
         match self.variant {
-            Variant::Filter
-            | Variant::AttributeFilter
-            | Variant::PackageFilter
-            | Variant::CraftingBlueprint
+            Variant::Filter => &[
+                ("clear", "Clear"),
+                ("whitelist", "Allow"),
+                ("blacklist", "Deny"),
+                ("respect", "Match Data"),
+                ("ignore", "Ignore Data"),
+            ],
+            Variant::AttributeFilter => &[
+                ("clear", "Clear"),
+                ("whitelist", "Any"),
+                ("whitelist2", "All"),
+                ("blacklist", "Deny"),
+            ],
+            Variant::PackageFilter => &[("clear", "Clear"), ("address", "Apply")],
+            Variant::CraftingBlueprint
             | Variant::LinkedController
-            | Variant::Schedule
-            | Variant::RedstoneRequester
             | Variant::FactoryPanelSetItem => &[("clear", "Clear")],
+            Variant::RedstoneRequester => &[
+                ("clear", "Clear"),
+                ("partial", "Partial"),
+                ("requester_save", "Apply"),
+            ],
+            Variant::Schematicannon => &[
+                ("replace_none", "Keep blocks"),
+                ("replace_solid", "Replace solid"),
+                ("replace_any", "Replace all"),
+                ("replace_empty", "Replace air"),
+                ("skip_missing", "Skip missing"),
+                ("replace_entities", "Block entities"),
+                ("play", "Start"),
+                ("pause", "Pause"),
+                ("stop", "Stop"),
+            ],
+            Variant::Schedule => &[
+                ("schedule_add", "Add stop"),
+                ("schedule_remove", "Remove"),
+                ("schedule_up", "Move up"),
+                ("schedule_down", "Move down"),
+                ("schedule_cyclic", "Repeat"),
+                ("schedule_save", "Save"),
+            ],
             Variant::Toolbox => &[("dispose", "Deposit All")],
-            Variant::StockKeeperRequest => &[("refresh", "Refresh"), ("lock", "Toggle Lock")],
+            Variant::StockKeeperRequest => &[
+                ("refresh", "Refresh"),
+                ("lock", "Lock"),
+                ("order", "Order"),
+                ("encode", "Requester"),
+                ("previous", "Previous"),
+                ("next", "Next"),
+            ],
             Variant::AutocannonAmmoContainer => &[("spacing_dec", "-"), ("spacing_inc", "+")],
             Variant::VeinAtlas => &[("toggle", "Toggle Vein")],
             Variant::LinkedTypewriter => &[("disconnect", "Disconnect")],
@@ -483,18 +648,251 @@ impl State {
     }
 
     fn button_rect(&self, idx: usize) -> [f32; 4] {
+        if self.variant == Variant::Schedule {
+            return [138.0, 18.0 + idx as f32 * 18.0, 68.0, 15.0];
+        }
+        if matches!(
+            self.variant,
+            Variant::Schematicannon | Variant::RedstoneRequester
+        ) {
+            return [220.0, 18.0 + idx as f32 * 18.0, 164.0, 15.0];
+        }
         let (w, _) = self.variant.size();
         [w - 76.0, 18.0 + idx as f32 * 18.0, 68.0, 15.0]
     }
 
     pub(super) fn click(&mut self, point: (f32, f32), button: u8) -> Click {
+        if self.variant == Variant::Schedule
+            && let Some(click) = self.schedule_editor_click(point, button)
+        {
+            return click;
+        }
+        if self.variant == Variant::AttributeFilter && contains([40.0, 18.0, 160.0, 72.0], point) {
+            let index = self.candidate_offset + ((point.1 - 18.0) / 18.0) as usize;
+            if let Some(candidate) = self.attribute_candidates.get(index).cloned()
+                && button <= 1
+                && self.attributes.len() < 4096
+            {
+                let inverted = button == 1;
+                let mut w = Writer::new();
+                w.varint(if inverted { 7 } else { 6 });
+                w.bool(true);
+                w.nbt(&Tag::compound([("attribute", candidate.data.clone())]));
+                self.attributes.push(AttributeEntry {
+                    inverted,
+                    ..candidate
+                });
+                return Click::Send("create:configure_filter", w.data);
+            }
+            return Click::Consumed;
+        }
+        if self.variant == Variant::Schedule && button == 0 {
+            if contains([8.0, 112.0, 124.0, 16.0], point) {
+                self.focused = true;
+                return Click::Consumed;
+            }
+            if contains([8.0, 20.0, 124.0, 54.0], point) {
+                let index = self.offset + ((point.1 - 20.0) / 18.0) as usize;
+                if index < self.schedule.len() {
+                    self.commit_schedule_text();
+                    self.schedule_selected = index;
+                    self.schedule_condition = None;
+                    self.load_schedule_text();
+                }
+                return Click::Consumed;
+            }
+        }
+        if self.variant == Variant::StockKeeperRequest {
+            if contains([8.0, 24.0, 132.0, 15.0], point) {
+                self.focused = true;
+                self.address_focus = false;
+                return Click::Consumed;
+            }
+            if contains([8.0, 154.0, 132.0, 15.0], point) {
+                self.focused = true;
+                self.address_focus = true;
+                return Click::Consumed;
+            }
+            self.focused = false;
+            if contains([8.0, 44.0, 132.0, 100.0], point) && button <= 1 {
+                let index = self.offset + ((point.1 - 44.0) / 20.0) as usize;
+                if let Some(entry) = self.matching_stock().get(index).copied() {
+                    let (wire, stack, available) =
+                        (entry.wire.clone(), entry.stack.clone(), entry.amount);
+                    if let Some(order) = self.orders.iter_mut().find(|o| o.wire == wire) {
+                        order.amount = if button == 0 {
+                            order.amount.saturating_add(1).min(available)
+                        } else {
+                            order.amount.saturating_sub(1)
+                        };
+                    } else if button == 0 && available > 0 {
+                        self.orders.push(OrderEntry {
+                            stack,
+                            wire,
+                            amount: 1,
+                        });
+                    }
+                    self.orders.retain(|o| o.amount > 0);
+                }
+                return Click::Consumed;
+            }
+        } else if matches!(
+            self.variant,
+            Variant::PackageFilter | Variant::RedstoneRequester
+        ) && contains([8.0, 70.0, 132.0, 15.0], point)
+        {
+            self.focused = true;
+            self.address_focus = true;
+            return Click::Consumed;
+        }
         if button != 0 {
             return Click::Ignored;
         }
         for (idx, &(action, _)) in self.buttons().iter().enumerate() {
             if contains(self.button_rect(idx), point) {
                 return match action {
-                    "clear" => Click::Send(CLEAR_CONTAINER_CHANNEL, Vec::new()),
+                    "schedule_add" => {
+                        if self.schedule.len() >= 1024 {
+                            return Click::Consumed;
+                        }
+                        self.commit_schedule_text();
+                        self.schedule.push(ScheduleEntry {
+                            instruction: Tag::compound([
+                                ("Id", Tag::String("create:destination".into())),
+                                ("Data", Tag::compound([("Text", Tag::String("*".into()))])),
+                            ]),
+                            conditions: vec![vec![Tag::compound([
+                                ("Id", Tag::String("create:delay".into())),
+                                (
+                                    "Data",
+                                    Tag::compound([
+                                        ("Value", Tag::Int(5)),
+                                        ("TimeUnit", Tag::Int(1)),
+                                    ]),
+                                ),
+                            ])]],
+                        });
+                        self.schedule_selected = self.schedule.len() - 1;
+                        self.schedule_condition = None;
+                        self.offset = self.schedule_selected.saturating_sub(2);
+                        self.load_schedule_text();
+                        Click::Consumed
+                    }
+                    "schedule_remove" => {
+                        if self.schedule_selected < self.schedule.len() {
+                            self.schedule.remove(self.schedule_selected);
+                            self.schedule_condition = None;
+                            self.schedule_selected = self
+                                .schedule_selected
+                                .min(self.schedule.len().saturating_sub(1));
+                            self.load_schedule_text();
+                        }
+                        Click::Consumed
+                    }
+                    "schedule_up" | "schedule_down" => {
+                        self.commit_schedule_text();
+                        let from = self.schedule_selected;
+                        let to = if action == "schedule_up" {
+                            from.saturating_sub(1)
+                        } else {
+                            (from + 1).min(self.schedule.len().saturating_sub(1))
+                        };
+                        if from < self.schedule.len() {
+                            self.schedule.swap(from, to);
+                            self.schedule_selected = to;
+                        }
+                        Click::Consumed
+                    }
+                    "schedule_cyclic" => {
+                        self.schedule_cyclic = !self.schedule_cyclic;
+                        Click::Consumed
+                    }
+                    "schedule_save" => {
+                        self.commit_schedule_text();
+                        self.schedule_packet()
+                    }
+                    "whitelist" | "whitelist2" | "blacklist" | "respect" | "ignore" => {
+                        let option = match action {
+                            "whitelist" => 0,
+                            "whitelist2" => 1,
+                            "blacklist" => 2,
+                            "respect" => 3,
+                            _ => 4,
+                        };
+                        if option <= 2 {
+                            self.blacklist = option == 2;
+                        }
+                        if option == 3 || option == 4 {
+                            self.respect_data = option == 3;
+                        }
+                        self.attribute_mode = option;
+                        let mut w = Writer::new();
+                        w.varint(option);
+                        w.bool(false);
+                        Click::Send("create:configure_filter", w.data)
+                    }
+                    "address" => self.address_packet(),
+                    "partial" => {
+                        if self.block_settings_loaded {
+                            self.requester_partial = !self.requester_partial;
+                        }
+                        Click::Consumed
+                    }
+                    "requester_save" => self.requester_packet(),
+                    "replace_none" | "replace_solid" | "replace_any" | "replace_empty"
+                    | "skip_missing" | "replace_entities" | "play" | "pause" | "stop" => {
+                        let option = match action {
+                            "replace_none" => 0,
+                            "replace_solid" => 1,
+                            "replace_any" => 2,
+                            "replace_empty" => 3,
+                            "skip_missing" => 4,
+                            "replace_entities" => 5,
+                            "play" => 6,
+                            "pause" => 7,
+                            _ => 8,
+                        };
+                        if (option == 4 || option == 5) && !self.block_settings_loaded {
+                            return Click::Consumed;
+                        }
+                        let set = if option == 4 {
+                            self.cannon_skip_missing = !self.cannon_skip_missing;
+                            self.cannon_skip_missing
+                        } else if option == 5 {
+                            self.cannon_replace_entities = !self.cannon_replace_entities;
+                            self.cannon_replace_entities
+                        } else {
+                            if option < 4 {
+                                self.cannon_replace = option;
+                            }
+                            true
+                        };
+                        let mut w = Writer::new();
+                        w.varint(option);
+                        w.bool(set);
+                        Click::Send("create:configure_schematicannon", w.data)
+                    }
+                    "order" | "encode" => self.order_packet(action == "encode"),
+                    "previous" | "next" => {
+                        let max = self.matching_stock().len().saturating_sub(5);
+                        self.offset = if action == "next" {
+                            (self.offset + 5).min(max)
+                        } else {
+                            self.offset.saturating_sub(5)
+                        };
+                        Click::Consumed
+                    }
+                    "clear" => {
+                        if self.variant == Variant::PackageFilter {
+                            self.address.clear();
+                        }
+                        if self.variant == Variant::AttributeFilter {
+                            self.attributes.clear();
+                            self.pending_attributes = None;
+                            self.selected_offset = 0;
+                        }
+                        Click::Send(CLEAR_CONTAINER_CHANNEL, Vec::new())
+                    }
                     "dispose" => {
                         let Some(raw) = self.pos_raw else {
                             return Click::Consumed;
@@ -512,6 +910,9 @@ impl State {
                         Click::Send(LOGISTICS_STOCK_REQUEST_CHANNEL, w.data)
                     }
                     "lock" => {
+                        if !self.is_admin {
+                            return Click::Consumed;
+                        }
                         let Some(raw) = self.pos_raw else {
                             return Click::Consumed;
                         };
@@ -567,10 +968,24 @@ impl State {
                 if self.variant != Variant::StockKeeperRequest || self.pos_raw != Some(pos_raw) {
                     return Ok(false);
                 }
-                let count = r.count(r.remaining())?;
+                let count = r.count(16384)?;
+                let mut entries = Vec::with_capacity(count);
                 for _ in 0..count {
-                    let _ = decode_slot_767(&mut r)?;
-                    let _amt = r.varint()?;
+                    let start = r.position();
+                    let stack = decode_slot_767(&mut r)?;
+                    let wire = r.since(start).to_vec();
+                    let amount = r.varint()?;
+                    if amount < 0 {
+                        return Err(Error::new("negative stock amount"));
+                    }
+                    if let Some(stack) = stack {
+                        entries.push(StockEntry {
+                            name: format!("Item {}", stack.item),
+                            stack,
+                            wire,
+                            amount,
+                        });
+                    }
                 }
                 if r.remaining() != 0 {
                     return Err(Error::new("trailing logistics_stock_response bytes"));
@@ -578,6 +993,17 @@ impl State {
                 if self.stock_response_complete {
                     self.stock_response_batches = 0;
                     self.stock_item_count = 0;
+                    self.pending_stock.clear();
+                }
+                if self.pending_stock.len().saturating_add(entries.len()) > 65536 {
+                    return Err(Error::new("stock response exceeds capacity"));
+                }
+                self.pending_stock.extend(entries);
+                if last {
+                    self.stock = std::mem::take(&mut self.pending_stock);
+                    self.offset = self
+                        .offset
+                        .min(self.matching_stock().len().saturating_sub(5));
                 }
                 self.stock_response_batches += 1;
                 self.stock_item_count += count;
@@ -600,6 +1026,721 @@ impl State {
         }
     }
 
+    pub(super) fn attribute_reference_slot(&self) -> Option<usize> {
+        (self.variant == Variant::AttributeFilter).then_some(300)
+    }
+
+    pub(super) fn resolve_attributes(
+        &mut self,
+        mut lookup: impl FnMut(&str, i32) -> Option<String>,
+    ) -> Result<()> {
+        let Some(bytes) = self.pending_attributes.as_ref() else {
+            return Ok(());
+        };
+        let mut r = Reader::new(bytes);
+        let count = r.count(4096)?;
+        let mut attributes = Vec::with_capacity(count);
+        for _ in 0..count {
+            let kind = r.varint()?;
+            let kind = lookup("create:item_attribute_type", kind)
+                .ok_or_else(|| Error::new("unknown Create item attribute type"))?;
+            let value = match kind.as_str() {
+                "create:added_by" | "create:has_name" | "create:book_author" | "create:in_tag" => {
+                    Tag::String(r.string(32767)?.as_str().into())
+                }
+                "create:book_copy" => {
+                    let generation = r.i32()?;
+                    if generation < 0 {
+                        return Err(Error::new("negative book generation"));
+                    }
+                    Tag::Int(generation)
+                }
+                "create:shulker_fill_level" => {
+                    let level = r.varint()?;
+                    let name = ["empty", "partial", "full"]
+                        .get(level as usize)
+                        .ok_or_else(|| Error::new("invalid shulker level"))?;
+                    Tag::String((*name).into())
+                }
+                "create:has_color" => {
+                    let index = r.varint()?;
+                    let name = DYE_COLORS
+                        .get(index as usize)
+                        .ok_or_else(|| Error::new("invalid dye color"))?;
+                    Tag::String((*name).into())
+                }
+                "create:in_item_group" => {
+                    if !r.bool()? {
+                        return Err(Error::new("null creative tab attribute"));
+                    }
+                    Tag::String(r.string(32767)?.as_str().into())
+                }
+                "create:has_fluid" => {
+                    if !r.bool()? {
+                        return Err(Error::new("null fluid attribute"));
+                    }
+                    let id = r.varint()?;
+                    let name = lookup("minecraft:fluid", id)
+                        .ok_or_else(|| Error::new("unknown fluid attribute"))?;
+                    Tag::String(name.as_str().into())
+                }
+                "create:has_enchant" => {
+                    let holder = r.varint()?;
+                    if holder <= 0 {
+                        return Err(Error::new("direct enchantment attribute unsupported"));
+                    }
+                    let name = lookup("minecraft:enchantment", holder - 1)
+                        .ok_or_else(|| Error::new("unknown enchantment attribute"))?;
+                    Tag::String(name.as_str().into())
+                }
+                name if SINGLETON_ATTRIBUTES.contains(&name) => Tag::Compound(Default::default()),
+                _ => return Err(Error::new(format!("unsupported Create attribute {kind}"))),
+            };
+            let inverted = r.bool()?;
+            let data = attribute_data(&kind, value);
+            let label = attribute_label(&data);
+            attributes.push(AttributeEntry {
+                label,
+                data,
+                inverted,
+            });
+        }
+        if r.remaining() != 0 {
+            return Err(Error::new("trailing Create attribute bytes"));
+        }
+        self.attributes = attributes;
+        self.pending_attributes = None;
+        self.selected_offset = self
+            .selected_offset
+            .min(self.attributes.len().saturating_sub(2));
+        Ok(())
+    }
+
+    pub(super) fn update_attribute_candidates(
+        &mut self,
+        stack: Option<&Stack>,
+        resource: &str,
+        tags: &[String],
+    ) {
+        if self.variant != Variant::AttributeFilter {
+            return;
+        }
+        let mut candidates = Vec::new();
+        let mut add = |kind: &str, value: Tag| {
+            let data = attribute_data(kind, value);
+            let label = attribute_label(&data);
+            if !candidates
+                .iter()
+                .any(|old: &AttributeEntry| old.data == data)
+            {
+                candidates.push(AttributeEntry {
+                    label,
+                    data,
+                    inverted: false,
+                });
+            }
+        };
+        if let Some(stack) = stack {
+            for tag in tags.iter().take(4096) {
+                add("create:in_tag", Tag::String(tag.as_str().into()));
+            }
+            if stack.damage() > 0 {
+                add("create:damaged", Tag::Compound(Default::default()));
+            }
+            if let Some(Component::Int(max)) = stack.component(component::MAX_DAMAGE)
+                && *max > 0
+                && i64::from(stack.damage()) * 4 > i64::from(*max) * 3
+            {
+                add("create:badly_damaged", Tag::Compound(Default::default()));
+            }
+            if stack.component(component::CUSTOM_NAME).is_some() {
+                add("create:renamed", Tag::Compound(Default::default()));
+            }
+            if matches!(
+                stack.component(component::MAX_STACK_SIZE),
+                Some(Component::Int(1))
+            ) {
+                add("create:not_stackable", Tag::Compound(Default::default()));
+            }
+            if let Some(Component::Enchantments(values)) = stack.component(component::ENCHANTMENTS)
+                && !values.is_empty()
+            {
+                add("create:enchanted", Tag::Compound(Default::default()));
+            }
+            let path = resource.split_once(':').map_or(resource, |(_, path)| path);
+            for color in DYE_COLORS {
+                if path.starts_with(&format!("{color}_")) {
+                    add("create:has_color", Tag::String(color.into()));
+                }
+            }
+            if let Some(Component::WrittenBook(book)) =
+                stack.component(component::WRITTEN_BOOK_CONTENT)
+            {
+                if !book.author.is_empty() {
+                    add(
+                        "create:book_author",
+                        Tag::String(book.author.as_str().into()),
+                    );
+                }
+                add("create:book_copy", Tag::Int(book.generation));
+            }
+        }
+        let changed = self
+            .attribute_candidates
+            .iter()
+            .map(|c| &c.data)
+            .ne(candidates.iter().map(|c| &c.data));
+        self.attribute_candidates = candidates;
+        if changed {
+            self.candidate_offset = 0;
+        }
+    }
+
+    fn read_schedule(&mut self, tag: &Tag) -> Result<()> {
+        let Some(Tag::List(entries)) = tag.get("Entries") else {
+            return Err(Error::new("missing schedule entries"));
+        };
+        if entries.len() > 1024 {
+            return Err(Error::new("schedule too large"));
+        }
+        let mut schedule = Vec::with_capacity(entries.len());
+        for entry in entries {
+            let instruction = entry
+                .get("Instruction")
+                .filter(|v| matches!(v, Tag::Compound(_)))
+                .ok_or_else(|| Error::new("missing schedule instruction"))?
+                .clone();
+            let mut conditions = Vec::new();
+            if let Some(Tag::List(columns)) = entry.get("Conditions") {
+                if columns.len() > 256 {
+                    return Err(Error::new("too many schedule alternatives"));
+                }
+                for column in columns {
+                    let Tag::List(column) = column else {
+                        return Err(Error::new("invalid schedule conditions"));
+                    };
+                    if column.len() > 256 || column.iter().any(|v| !matches!(v, Tag::Compound(_))) {
+                        return Err(Error::new("invalid schedule condition list"));
+                    }
+                    conditions.push(column.clone());
+                }
+            }
+            schedule.push(ScheduleEntry {
+                instruction,
+                conditions,
+            });
+        }
+        self.schedule = schedule;
+        self.schedule_selected = self
+            .schedule_selected
+            .min(self.schedule.len().saturating_sub(1));
+        self.schedule_condition = None;
+        self.schedule_cyclic = matches!(tag.get("Cyclic"),Some(Tag::Byte(v))if *v!=0);
+        self.schedule_progress = if let Some(Tag::Int(v)) = tag.get("Progress") {
+            *v
+        } else {
+            0
+        };
+        self.load_schedule_text();
+        Ok(())
+    }
+    fn load_schedule_text(&mut self) {
+        self.schedule_text = self
+            .schedule_target()
+            .and_then(|e| e.get("Data"))
+            .and_then(|d| d.get(self.schedule_text_key()))
+            .and_then(|t| {
+                if let Tag::String(s) = t {
+                    Some(s.to_string_lossy())
+                } else {
+                    None
+                }
+            })
+            .unwrap_or_default();
+    }
+    fn commit_schedule_text(&mut self) {
+        let key = self.schedule_text_key();
+        if key == "Threshold" && self.schedule_text.parse::<i32>().is_err() {
+            return;
+        }
+        let text = self.schedule_text.clone();
+        if let Some(entry) = self.schedule_target_mut()
+            && let Some(Tag::Compound(data)) = entry.get_mut("Data")
+            && (data.contains_key(&key.into()) || key == "Threshold")
+        {
+            data.insert(key.into(), Tag::String(text.as_str().into()));
+        }
+    }
+
+    fn schedule_target(&self) -> Option<&Tag> {
+        let entry = self.schedule.get(self.schedule_selected)?;
+        match self.schedule_condition {
+            Some((column, row)) => entry.conditions.get(column)?.get(row),
+            None => Some(&entry.instruction),
+        }
+    }
+
+    fn schedule_target_mut(&mut self) -> Option<&mut Tag> {
+        let entry = self.schedule.get_mut(self.schedule_selected)?;
+        match self.schedule_condition {
+            Some((column, row)) => entry.conditions.get_mut(column)?.get_mut(row),
+            None => Some(&mut entry.instruction),
+        }
+    }
+
+    fn schedule_text_key(&self) -> &'static str {
+        match self.schedule_target().map(schedule_kind).as_deref() {
+            Some("create:item_threshold" | "create:fluid_threshold") => "Threshold",
+            _ => "Text",
+        }
+    }
+
+    fn schedule_fields(&self) -> &'static [(&'static str, i32, i32, i32)] {
+        match self.schedule_target().map(schedule_kind).as_deref() {
+            Some("create:throttle") => &[("Value", 5, 100, 5)],
+            Some("create:delay" | "create:idle") => &[("Value", 0, 120, 1), ("TimeUnit", 0, 2, 1)],
+            Some("create:time_of_day") => &[
+                ("Hour", 0, 23, 1),
+                ("Minute", 0, 59, 1),
+                ("Rotation", 0, 9, 1),
+            ],
+            Some("create:item_threshold") => &[("Operator", 0, 2, 1), ("Measure", 0, 1, 1)],
+            Some("create:fluid_threshold") => &[("Operator", 0, 2, 1)],
+            Some("create:player_count") => &[("Count", 0, 20, 1), ("Exact", 0, 1, 1)],
+            Some("create:redstone_link") => &[("Inverted", 0, 1, 1)],
+            _ => &[],
+        }
+    }
+
+    fn schedule_editor_controls(&self) -> Vec<(&'static str, String, [f32; 4])> {
+        let target = match self.schedule_condition {
+            Some((column, row)) => format!("Wait {}.{} (next)", column + 1, row + 1),
+            None => "Instruction (next)".into(),
+        };
+        let kind = self
+            .schedule_target()
+            .map(schedule_kind)
+            .unwrap_or_default();
+        let mut controls = vec![
+            ("target", target, [220.0, 18.0, 172.0, 17.0]),
+            (
+                "type",
+                kind.strip_prefix("create:")
+                    .unwrap_or(&kind)
+                    .replace('_', " "),
+                [220.0, 38.0, 172.0, 17.0],
+            ),
+            ("and", "Add AND wait".into(), [220.0, 120.0, 172.0, 17.0]),
+            ("or", "Add OR group".into(), [220.0, 140.0, 172.0, 17.0]),
+            ("remove", "Remove wait".into(), [220.0, 160.0, 172.0, 17.0]),
+        ];
+        for (index, &(key, _, _, _)) in self.schedule_fields().iter().enumerate() {
+            let value = self
+                .schedule_target()
+                .and_then(|t| t.get("Data"))
+                .and_then(|d| d.get(key));
+            let value = match value {
+                Some(Tag::Int(v)) => *v,
+                _ => 0,
+            };
+            let shown = match key {
+                "TimeUnit" => ["ticks", "seconds", "minutes"]
+                    .get(value as usize)
+                    .unwrap_or(&"? ")
+                    .to_string(),
+                "Operator" => [">", "<", "="]
+                    .get(value as usize)
+                    .unwrap_or(&"?")
+                    .to_string(),
+                "Exact" => if value == 0 { "exactly" } else { "or above" }.into(),
+                "Inverted" => if value == 0 { "powered" } else { "unpowered" }.into(),
+                "Measure" => if value == 0 { "items" } else { "stacks" }.into(),
+                _ => value.to_string(),
+            };
+            controls.push((
+                key,
+                format!("- {key}: {shown} +"),
+                [220.0, 60.0 + index as f32 * 18.0, 172.0, 17.0],
+            ));
+        }
+        controls
+    }
+
+    fn schedule_editor_click(&mut self, point: (f32, f32), button: u8) -> Option<Click> {
+        if !contains([220.0, 18.0, 172.0, 180.0], point) {
+            return None;
+        }
+        if button > 1 {
+            return Some(Click::Consumed);
+        }
+        if contains([220.0, 18.0, 172.0, 17.0], point) {
+            self.commit_schedule_text();
+            let mut targets = vec![None];
+            if let Some(entry) = self.schedule.get(self.schedule_selected) {
+                for (column, conditions) in entry.conditions.iter().enumerate() {
+                    for row in 0..conditions.len() {
+                        targets.push(Some((column, row)));
+                    }
+                }
+            }
+            let current = targets
+                .iter()
+                .position(|t| *t == self.schedule_condition)
+                .unwrap_or(0);
+            let next = if button == 0 {
+                (current + 1) % targets.len()
+            } else {
+                (current + targets.len() - 1) % targets.len()
+            };
+            self.schedule_condition = targets[next];
+            self.load_schedule_text();
+        } else if contains([220.0, 38.0, 172.0, 17.0], point) {
+            self.commit_schedule_text();
+            let types: &[&str] = if self.schedule_condition.is_some() {
+                &SCHEDULE_CONDITIONS
+            } else {
+                &SCHEDULE_INSTRUCTIONS
+            };
+            let kind = self
+                .schedule_target()
+                .map(schedule_kind)
+                .unwrap_or_default();
+            let current = types.iter().position(|t| *t == kind).unwrap_or(0);
+            let next = if button == 0 {
+                (current + 1) % types.len()
+            } else {
+                (current + types.len() - 1) % types.len()
+            };
+            if let Some(target) = self.schedule_target_mut() {
+                *target = new_schedule_target(types[next]);
+            }
+            self.load_schedule_text();
+        } else if contains([220.0, 60.0, 172.0, 54.0], point) {
+            let index = ((point.1 - 60.0) / 18.0) as usize;
+            if let Some(&(key, min, max, step)) = self.schedule_fields().get(index) {
+                let direction = if button == 1 || point.0 < 306.0 {
+                    -1
+                } else {
+                    1
+                };
+                if let Some(Tag::Compound(data)) =
+                    self.schedule_target_mut().and_then(|t| t.get_mut("Data"))
+                {
+                    let old = match data.get(&key.into()) {
+                        Some(Tag::Int(v)) => *v,
+                        _ => 0,
+                    };
+                    data.insert(
+                        key.into(),
+                        Tag::Int(old.saturating_add(step * direction).clamp(min, max)),
+                    );
+                }
+            }
+        } else if contains([220.0, 120.0, 172.0, 17.0], point) {
+            self.commit_schedule_text();
+            let column = self.schedule_condition.map_or(0, |t| t.0);
+            if let Some(entry) = self.schedule.get_mut(self.schedule_selected) {
+                if entry.conditions.is_empty() {
+                    entry.conditions.push(Vec::new());
+                }
+                if let Some(conditions) = entry.conditions.get_mut(column)
+                    && conditions.len() < 256
+                {
+                    conditions.push(new_schedule_target("create:delay"));
+                    self.schedule_condition = Some((column, conditions.len() - 1));
+                }
+            }
+            self.load_schedule_text();
+        } else if contains([220.0, 140.0, 172.0, 17.0], point) {
+            self.commit_schedule_text();
+            if let Some(entry) = self.schedule.get_mut(self.schedule_selected)
+                && entry.conditions.len() < 256
+            {
+                entry
+                    .conditions
+                    .push(vec![new_schedule_target("create:delay")]);
+                self.schedule_condition = Some((entry.conditions.len() - 1, 0));
+            }
+            self.load_schedule_text();
+        } else if contains([220.0, 160.0, 172.0, 17.0], point) {
+            if let Some((column, row)) = self.schedule_condition
+                && let Some(entry) = self.schedule.get_mut(self.schedule_selected)
+                && let Some(conditions) = entry.conditions.get(column)
+                && row < conditions.len()
+                && (conditions.len() > 1 || entry.conditions.len() > 1)
+            {
+                let conditions = &mut entry.conditions[column];
+                conditions.remove(row);
+                if conditions.is_empty() {
+                    entry.conditions.remove(column);
+                }
+            }
+            self.schedule_condition = None;
+            self.load_schedule_text();
+        }
+        Some(Click::Consumed)
+    }
+
+    pub(super) fn sync_block_entity(&mut self, tag: &Tag) {
+        if self.focused {
+            return;
+        }
+        match self.variant {
+            Variant::Schematicannon => {
+                let Some(options) = tag.get("Options") else {
+                    return;
+                };
+                let Some(Tag::Int(mode)) = options.get("replace_mode") else {
+                    return;
+                };
+                if !(0..=3).contains(mode) {
+                    return;
+                }
+                self.cannon_replace = *mode;
+                self.cannon_skip_missing =
+                    matches!(options.get("skip_missing"), Some(Tag::Byte(v)) if *v != 0);
+                self.cannon_replace_entities =
+                    matches!(options.get("replace_block_entities"), Some(Tag::Byte(v)) if *v != 0);
+                self.block_settings_loaded = true;
+            }
+            Variant::RedstoneRequester if !self.block_settings_loaded => {
+                let Some(Tag::String(address)) = tag.get("EncodedAddress") else {
+                    return;
+                };
+                let Some(request) = tag.get("EncodedRequest") else {
+                    return;
+                };
+                let entries = request
+                    .get("ordered_stacks")
+                    .unwrap_or(request)
+                    .get("entries");
+                let Some(Tag::List(entries)) = entries else {
+                    return;
+                };
+                if entries.len() > 9 {
+                    return;
+                }
+                let mut amounts = [1; 9];
+                for (index, entry) in entries.iter().enumerate() {
+                    let Some(Tag::Int(count)) = entry.get("count") else {
+                        return;
+                    };
+                    amounts[index] = (*count).max(1);
+                }
+                self.requester_amounts = amounts;
+                self.address = address.to_string_lossy();
+                self.requester_partial =
+                    matches!(tag.get("AllowPartial"), Some(Tag::Byte(v)) if *v != 0);
+                self.block_settings_loaded = true;
+            }
+            _ => {}
+        }
+    }
+
+    fn requester_packet(&self) -> Click {
+        let Some(pos) = self.pos_raw.filter(|_| self.block_settings_loaded) else {
+            return Click::Consumed;
+        };
+        let mut w = Writer::new();
+        w.i64(pos);
+        w.string(&self.address);
+        w.bool(self.requester_partial);
+        w.varint(9);
+        for amount in self.requester_amounts {
+            w.i32(amount);
+        }
+        Click::Send("create:configure_redstone_requester", w.data)
+    }
+    fn schedule_packet(&self) -> Click {
+        let mut w = Writer::new();
+        w.varint(self.schedule.len() as i32);
+        for entry in &self.schedule {
+            w.nbt(&entry.instruction);
+            w.varint(entry.conditions.len() as i32);
+            for column in &entry.conditions {
+                w.varint(column.len() as i32);
+                for condition in column {
+                    w.nbt(condition);
+                }
+            }
+        }
+        w.bool(self.schedule_cyclic);
+        w.varint(self.schedule_progress);
+        Click::Send("create:configure_schedule", w.data)
+    }
+
+    pub(super) fn set_item_names(&mut self, mut name: impl FnMut(&Stack) -> String) {
+        for entry in self.stock.iter_mut().chain(&mut self.pending_stock) {
+            entry.name = name(&entry.stack);
+        }
+    }
+
+    fn matching_stock(&self) -> Vec<&StockEntry> {
+        let search = self.search.to_lowercase();
+        self.stock
+            .iter()
+            .filter(|entry| {
+                search.is_empty()
+                    || entry.name.to_lowercase().contains(&search)
+                    || entry.stack.item.to_string().contains(&search)
+            })
+            .collect()
+    }
+
+    pub(super) fn visible_items(&self) -> Vec<((f32, f32), &Stack)> {
+        self.matching_stock()
+            .into_iter()
+            .skip(self.offset)
+            .take(5)
+            .enumerate()
+            .map(|(i, e)| ((8.0, 44.0 + i as f32 * 20.0), &e.stack))
+            .collect()
+    }
+
+    fn order_packet(&self, encode: bool) -> Click {
+        let Some(pos) = self.pos_raw else {
+            return Click::Consumed;
+        };
+        if self.orders.is_empty() || self.is_locked && !self.is_admin {
+            return Click::Consumed;
+        }
+        let mut w = Writer::new();
+        w.i64(pos);
+        w.varint(self.orders.len() as i32);
+        for order in &self.orders {
+            w.bytes(&order.wire);
+            w.varint(order.amount);
+        }
+        w.varint(0); // PackageOrderWithCrafts.orderedCrafts: plain stock orders.
+        w.string(&self.address);
+        w.bool(encode);
+        Click::Send("create:logistics_package_request", w.data)
+    }
+
+    fn address_packet(&self) -> Click {
+        let mut w = Writer::new();
+        w.varint(8);
+        w.bool(true);
+        w.nbt(&Tag::Compound(
+            [("Address".into(), Tag::String(self.address.as_str().into()))]
+                .into_iter()
+                .collect(),
+        ));
+        Click::Send("create:configure_filter", w.data)
+    }
+
+    pub(super) fn focused(&self) -> bool {
+        self.focused
+    }
+
+    pub(super) fn before_close(&mut self) -> Click {
+        match self.variant {
+            Variant::Schedule => {
+                self.commit_schedule_text();
+                self.schedule_packet()
+            }
+            Variant::PackageFilter => self.address_packet(),
+            Variant::RedstoneRequester => self.requester_packet(),
+            _ => Click::Ignored,
+        }
+    }
+    pub(super) fn push_text(&mut self, text: &str) {
+        if !self.focused {
+            return;
+        }
+        let target = if self.variant == Variant::Schedule {
+            &mut self.schedule_text
+        } else if self.address_focus {
+            &mut self.address
+        } else {
+            &mut self.search
+        };
+        let remaining = 256usize.saturating_sub(target.chars().count());
+        target.extend(text.chars().filter(|c| !c.is_control()).take(remaining));
+        if !self.address_focus {
+            self.offset = 0;
+        }
+    }
+    pub(super) fn key(&mut self, key: KeyCode) -> Click {
+        if !self.focused {
+            return Click::Ignored;
+        }
+        match key {
+            KeyCode::Backspace => {
+                if self.variant == Variant::Schedule {
+                    self.schedule_text.pop();
+                } else if self.address_focus {
+                    self.address.pop();
+                } else {
+                    self.search.pop();
+                    self.offset = 0;
+                }
+                Click::Consumed
+            }
+            KeyCode::Enter => {
+                self.focused = false;
+                if self.variant == Variant::Schedule {
+                    self.commit_schedule_text();
+                    self.schedule_packet()
+                } else if self.variant == Variant::PackageFilter {
+                    self.address_packet()
+                } else {
+                    Click::Consumed
+                }
+            }
+            KeyCode::Escape => {
+                self.focused = false;
+                Click::Consumed
+            }
+            _ => Click::Consumed,
+        }
+    }
+    pub(super) fn wheel(&mut self, point: (f32, f32), delta: f32) -> bool {
+        if self.variant == Variant::RedstoneRequester
+            && self.block_settings_loaded
+            && contains([27.0, 28.0, 176.0, 18.0], point)
+        {
+            let slot = ((point.0 - 27.0) / 20.0) as usize;
+            if let Some(amount) = self.requester_amounts.get_mut(slot) {
+                *amount = amount.saturating_add(delta.signum() as i32).clamp(1, 256);
+            }
+            return true;
+        }
+        if self.variant == Variant::AttributeFilter {
+            if contains([40.0, 18.0, 160.0, 72.0], point) {
+                self.candidate_offset = self
+                    .candidate_offset
+                    .saturating_add_signed(-delta.signum() as isize)
+                    .min(self.attribute_candidates.len().saturating_sub(4));
+                return true;
+            }
+            if contains([40.0, 96.0, 160.0, 40.0], point) {
+                self.selected_offset = self
+                    .selected_offset
+                    .saturating_add_signed(-delta.signum() as isize)
+                    .min(self.attributes.len().saturating_sub(2));
+                return true;
+            }
+        }
+        if self.variant == Variant::Schedule && contains([8.0, 20.0, 124.0, 54.0], point) {
+            self.offset = self
+                .offset
+                .saturating_add_signed(-delta.signum() as isize)
+                .min(self.schedule.len().saturating_sub(3));
+            return true;
+        }
+        if self.variant != Variant::StockKeeperRequest
+            || !contains([8.0, 44.0, 132.0, 100.0], point)
+        {
+            return false;
+        }
+        self.offset = self
+            .offset
+            .saturating_add_signed(-delta.signum() as isize)
+            .min(self.matching_stock().len().saturating_sub(5));
+        true
+    }
+
     pub(super) fn status(&self) -> Value {
         json!({
             "id": self.variant.id(),
@@ -610,11 +1751,26 @@ impl State {
             "tracer_spacing": self.tracer_spacing,
             "stock_batches": self.stock_response_batches,
             "stock_items": self.stock_item_count,
+            "catalog_items": self.stock.len(),
+            "orders": self.orders.iter().map(|o|json!({"item":o.stack.item,"amount":o.amount})).collect::<Vec<_>>(),
+            "address": self.address,
+            "search": self.search,
+            "blacklist": self.blacklist,
+            "respect_data": self.respect_data,
+            "settings_loaded": self.block_settings_loaded,
+            "requester_amounts": self.requester_amounts,
+            "requester_partial": self.requester_partial,
+            "cannon_replace": self.cannon_replace,
+            "cannon_skip_missing": self.cannon_skip_missing,
+            "cannon_replace_entities": self.cannon_replace_entities,
+            "schedule_target": self.schedule_target().map(schedule_kind),
+            "schedule_condition": self.schedule_condition,
         })
     }
 
     pub(super) fn nodes(&self, (ox, oy): (f32, f32)) -> Vec<Node> {
-        self.buttons()
+        let mut nodes: Vec<_> = self
+            .buttons()
             .iter()
             .enumerate()
             .map(|(idx, (id, label))| {
@@ -624,10 +1780,148 @@ impl State {
                     kind: Kind::Button,
                     label: Some((*label).to_owned()),
                     rect: [ox + x, oy + y, w, h],
-                    enabled: true,
+                    enabled: match *id {
+                        "lock" => self.is_admin,
+                        "partial" | "requester_save" | "skip_missing" | "replace_entities" => {
+                            self.block_settings_loaded
+                        }
+                        _ => true,
+                    },
                 }
             })
-            .collect()
+            .collect();
+        if self.variant == Variant::AttributeFilter {
+            for (i, entry) in self
+                .attribute_candidates
+                .iter()
+                .skip(self.candidate_offset)
+                .take(4)
+                .enumerate()
+            {
+                nodes.push(Node {
+                    id: format!("create-attribute-candidate-{}", self.candidate_offset + i),
+                    kind: Kind::Row,
+                    label: Some(entry.label.clone()),
+                    rect: [ox + 40.0, oy + 18.0 + i as f32 * 18.0, 160.0, 17.0],
+                    enabled: true,
+                });
+            }
+            for (i, entry) in self
+                .attributes
+                .iter()
+                .skip(self.selected_offset)
+                .take(2)
+                .enumerate()
+            {
+                nodes.push(Node {
+                    id: format!("create-attribute-selected-{}", self.selected_offset + i),
+                    kind: Kind::Row,
+                    label: Some(format!(
+                        "{}{}",
+                        if entry.inverted { "Not " } else { "" },
+                        entry.label
+                    )),
+                    rect: [ox + 40.0, oy + 96.0 + i as f32 * 20.0, 160.0, 19.0],
+                    enabled: false,
+                });
+            }
+        }
+        if self.variant == Variant::Schedule {
+            for (id, label, [x, y, w, h]) in self.schedule_editor_controls() {
+                nodes.push(Node {
+                    id: format!("create-schedule-editor-{id}"),
+                    kind: Kind::Button,
+                    label: Some(label),
+                    rect: [ox + x, oy + y, w, h],
+                    enabled: !self.schedule.is_empty(),
+                });
+            }
+            for (i, entry) in self.schedule.iter().skip(self.offset).take(3).enumerate() {
+                let text = entry
+                    .instruction
+                    .get("Data")
+                    .and_then(|d| d.get("Text"))
+                    .and_then(|t| {
+                        if let Tag::String(s) = t {
+                            Some(s.to_string_lossy())
+                        } else {
+                            None
+                        }
+                    })
+                    .unwrap_or_else(|| "Instruction".into());
+                nodes.push(Node {
+                    id: format!("create-schedule-{}", self.offset + i),
+                    kind: Kind::Row,
+                    label: Some(text),
+                    rect: [ox + 8.0, oy + 20.0 + i as f32 * 18.0, 124.0, 17.0],
+                    enabled: true,
+                });
+            }
+            nodes.push(Node {
+                id: "create-schedule-destination".into(),
+                kind: Kind::Field,
+                label: Some(self.schedule_text_key().into()),
+                rect: [ox + 8.0, oy + 112.0, 124.0, 16.0],
+                enabled: true,
+            });
+        }
+        if self.variant == Variant::StockKeeperRequest {
+            for (i, entry) in self
+                .matching_stock()
+                .into_iter()
+                .skip(self.offset)
+                .take(5)
+                .enumerate()
+            {
+                let amount = self
+                    .orders
+                    .iter()
+                    .find(|o| o.wire == entry.wire)
+                    .map_or(0, |o| o.amount);
+                nodes.push(Node {
+                    id: format!("create-stock-{}", self.offset + i),
+                    kind: Kind::Row,
+                    label: Some(format!(
+                        "{} stock {} order {}",
+                        entry.name, entry.amount, amount
+                    )),
+                    rect: [ox + 8.0, oy + 44.0 + i as f32 * 20.0, 132.0, 19.0],
+                    enabled: !self.is_locked || self.is_admin,
+                });
+            }
+            nodes.push(Node {
+                id: "create-stock-search".into(),
+                kind: Kind::Field,
+                label: Some("Search item ID".into()),
+                rect: [ox + 8.0, oy + 24.0, 132.0, 15.0],
+                enabled: true,
+            });
+        }
+        if matches!(
+            self.variant,
+            Variant::StockKeeperRequest | Variant::PackageFilter | Variant::RedstoneRequester
+        ) {
+            nodes.push(Node {
+                id: "create-address".into(),
+                kind: Kind::Field,
+                label: Some("Package address".into()),
+                rect: [
+                    ox + 8.0,
+                    oy + if matches!(
+                        self.variant,
+                        Variant::PackageFilter | Variant::RedstoneRequester
+                    ) {
+                        70.0
+                    } else {
+                        154.0
+                    },
+                    132.0,
+                    15.0,
+                ],
+                enabled: true,
+            });
+        }
+        nodes
     }
 
     pub(super) fn draw(
@@ -646,12 +1940,187 @@ impl State {
             title
         };
         batch.text(atlas, heading, ox + 8.0, oy + 6.0, 0xff404040, false);
+        if self.variant == Variant::AttributeFilter {
+            for (i, entry) in self
+                .attribute_candidates
+                .iter()
+                .skip(self.candidate_offset)
+                .take(4)
+                .enumerate()
+            {
+                let top = oy + 18.0 + i as f32 * 18.0;
+                recessed_panel(batch, atlas, [ox + 40.0, top, 160.0, 17.0], 0xffaaaaaa);
+                let start = batch.vertices.len();
+                batch.text(atlas, &entry.label, ox + 43.0, top + 4.0, 0xff202020, false);
+                batch.clip_since(start, ox + 40.0, top, ox + 200.0, top + 17.0);
+            }
+            batch.text(
+                atlas,
+                "Selected (right-click: NOT)",
+                ox + 40.0,
+                oy + 88.0,
+                0xff404040,
+                false,
+            );
+            for (i, entry) in self
+                .attributes
+                .iter()
+                .skip(self.selected_offset)
+                .take(2)
+                .enumerate()
+            {
+                let top = oy + 96.0 + i as f32 * 20.0;
+                let label = format!(
+                    "{}{}",
+                    if entry.inverted { "Not " } else { "" },
+                    entry.label
+                );
+                let start = batch.vertices.len();
+                batch.text(atlas, &label, ox + 40.0, top + 4.0, 0xff202020, false);
+                batch.clip_since(start, ox + 40.0, top, ox + 200.0, top + 19.0);
+            }
+        }
         if self.variant == Variant::AutocannonAmmoContainer {
             batch.text(
                 atlas,
                 &format!("Spacing {}", self.tracer_spacing),
                 ox + w - 76.0,
                 oy + 55.0,
+                0xff202020,
+                false,
+            );
+        }
+        if self.variant == Variant::Schedule {
+            for (_, label, [x, y, w, h]) in self.schedule_editor_controls() {
+                recessed_panel(batch, atlas, [ox + x, oy + y, w, h], 0xffaaaaaa);
+                let start = batch.vertices.len();
+                batch.text(atlas, &label, ox + x + 3.0, oy + y + 4.0, 0xff202020, false);
+                batch.clip_since(start, ox + x, oy + y, ox + x + w, oy + y + h);
+            }
+            for (i, entry) in self.schedule.iter().skip(self.offset).take(3).enumerate() {
+                let text = entry
+                    .instruction
+                    .get("Data")
+                    .and_then(|d| d.get("Text"))
+                    .and_then(|t| {
+                        if let Tag::String(s) = t {
+                            Some(s.to_string_lossy())
+                        } else {
+                            None
+                        }
+                    })
+                    .unwrap_or_else(|| "Instruction".into());
+                let y = oy + 20.0 + i as f32 * 18.0;
+                let start = batch.vertices.len();
+                batch.text(
+                    atlas,
+                    &text,
+                    ox + 10.0,
+                    y + 4.0,
+                    if self.offset + i == self.schedule_selected {
+                        0xff006699
+                    } else {
+                        0xff202020
+                    },
+                    false,
+                );
+                batch.clip_since(start, ox + 8.0, y, ox + 132.0, y + 17.0);
+            }
+            recessed_panel(
+                batch,
+                atlas,
+                [ox + 8.0, oy + 112.0, 124.0, 16.0],
+                0xff242424,
+            );
+            let start = batch.vertices.len();
+            batch.text(
+                atlas,
+                &self.schedule_text,
+                ox + 10.0,
+                oy + 116.0,
+                0xffffffff,
+                false,
+            );
+            batch.clip_since(start, ox + 8.0, oy + 112.0, ox + 132.0, oy + 128.0);
+            batch.text(
+                atlas,
+                if self.schedule_cyclic {
+                    "Repeat"
+                } else {
+                    "Once"
+                },
+                ox + 8.0,
+                oy + 78.0,
+                0xff202020,
+                false,
+            );
+        }
+        if self.variant == Variant::StockKeeperRequest {
+            recessed_panel(batch, atlas, [ox + 8.0, oy + 24.0, 132.0, 15.0], 0xff242424);
+            batch.text(atlas, &self.search, ox + 10.0, oy + 27.0, 0xffffffff, false);
+            for (i, entry) in self
+                .matching_stock()
+                .into_iter()
+                .skip(self.offset)
+                .take(5)
+                .enumerate()
+            {
+                let top = oy + 44.0 + i as f32 * 20.0;
+                let amount = self
+                    .orders
+                    .iter()
+                    .find(|o| o.wire == entry.wire)
+                    .map_or(0, |o| o.amount);
+                let label = format!("{} / +{} {}", entry.amount, amount, entry.name);
+                let start = batch.vertices.len();
+                batch.text(atlas, &label, ox + 27.0, top + 4.0, 0xff202020, false);
+                batch.clip_since(start, ox + 27.0, top, ox + 140.0, top + 19.0);
+            }
+        }
+        if matches!(
+            self.variant,
+            Variant::StockKeeperRequest | Variant::PackageFilter | Variant::RedstoneRequester
+        ) {
+            let y = if matches!(
+                self.variant,
+                Variant::PackageFilter | Variant::RedstoneRequester
+            ) {
+                70.0
+            } else {
+                154.0
+            };
+            recessed_panel(batch, atlas, [ox + 8.0, oy + y, 132.0, 15.0], 0xff242424);
+            let start = batch.vertices.len();
+            batch.text(
+                atlas,
+                &self.address,
+                ox + 10.0,
+                oy + y + 3.0,
+                0xffffffff,
+                false,
+            );
+            batch.clip_since(start, ox + 10.0, oy + y, ox + 138.0, oy + y + 15.0);
+        }
+        if self.variant == Variant::RedstoneRequester {
+            for (i, amount) in self.requester_amounts.iter().enumerate() {
+                batch.text(
+                    atlas,
+                    &amount.to_string(),
+                    ox + 27.0 + i as f32 * 20.0,
+                    oy + 48.0,
+                    0xff202020,
+                    false,
+                );
+            }
+            batch.text(
+                atlas,
+                if self.requester_partial {
+                    "Partial allowed"
+                } else {
+                    "Whole request"
+                },
+                ox + 8.0,
+                oy + 92.0,
                 0xff202020,
                 false,
             );
@@ -667,6 +2136,130 @@ impl State {
             recessed_panel(batch, atlas, [ox + x, oy + y, bw, bh], fill);
             batch.text(atlas, label, ox + x + 4.0, oy + y + 3.0, 0xff202020, false);
         }
+    }
+}
+
+const SCHEDULE_INSTRUCTIONS: [&str; 5] = [
+    "create:destination",
+    "create:package_delivery",
+    "create:package_retrieval",
+    "create:rename",
+    "create:throttle",
+];
+const SCHEDULE_CONDITIONS: [&str; 9] = [
+    "create:delay",
+    "create:time_of_day",
+    "create:fluid_threshold",
+    "create:item_threshold",
+    "create:redstone_link",
+    "create:player_count",
+    "create:idle",
+    "create:unloaded",
+    "create:powered",
+];
+
+fn schedule_kind(tag: &Tag) -> String {
+    match tag.get("Id") {
+        Some(Tag::String(id)) => id.to_string_lossy(),
+        _ => String::new(),
+    }
+}
+
+fn new_schedule_target(kind: &str) -> Tag {
+    let mut data = std::collections::BTreeMap::new();
+    match kind {
+        "create:destination" | "create:package_retrieval" | "create:rename" => {
+            data.insert(
+                "Text".into(),
+                Tag::String(
+                    if kind == "create:destination" {
+                        "*"
+                    } else {
+                        ""
+                    }
+                    .into(),
+                ),
+            );
+        }
+        "create:throttle" => {
+            data.insert("Value".into(), Tag::Int(100));
+        }
+        "create:delay" | "create:idle" => {
+            data.insert("Value".into(), Tag::Int(5));
+            data.insert("TimeUnit".into(), Tag::Int(1));
+        }
+        "create:time_of_day" => {
+            data.insert("Hour".into(), Tag::Int(8));
+            data.insert("Minute".into(), Tag::Int(0));
+            data.insert("Rotation".into(), Tag::Int(5));
+        }
+        "create:item_threshold" | "create:fluid_threshold" => {
+            data.insert("Threshold".into(), Tag::String("10".into()));
+            data.insert("Operator".into(), Tag::Int(0));
+            data.insert("Measure".into(), Tag::Int(0));
+        }
+        _ => {}
+    }
+    Tag::compound([
+        ("Id", Tag::String(kind.into())),
+        ("Data", Tag::Compound(data)),
+    ])
+}
+
+const DYE_COLORS: [&str; 16] = [
+    "white",
+    "orange",
+    "magenta",
+    "light_blue",
+    "yellow",
+    "lime",
+    "pink",
+    "gray",
+    "light_gray",
+    "cyan",
+    "purple",
+    "blue",
+    "brown",
+    "green",
+    "red",
+    "black",
+];
+const SINGLETON_ATTRIBUTES: [&str; 18] = [
+    "create:placeable",
+    "create:consumable",
+    "create:fluid_container",
+    "create:enchanted",
+    "create:max_enchanted",
+    "create:renamed",
+    "create:damaged",
+    "create:badly_damaged",
+    "create:not_stackable",
+    "create:equipable",
+    "create:furnace_fuel",
+    "create:washable",
+    "create:hauntable",
+    "create:crushable",
+    "create:smeltable",
+    "create:smokable",
+    "create:blastable",
+    "create:compostable",
+];
+fn attribute_data(kind: &str, value: Tag) -> Tag {
+    Tag::compound([("type", Tag::String(kind.into())), ("value", value)])
+}
+fn attribute_label(data: &Tag) -> String {
+    let kind = match data.get("type") {
+        Some(Tag::String(s)) => s.to_string_lossy(),
+        _ => String::new(),
+    };
+    let kind = kind
+        .strip_prefix("create:")
+        .unwrap_or(&kind)
+        .replace('_', " ");
+    match data.get("value") {
+        Some(Tag::String(value)) => format!("{}: {}", kind, value.to_string_lossy()),
+        Some(Tag::Int(value)) => format!("{kind}: {value}"),
+        _ => kind,
     }
 }
 
@@ -779,5 +2372,422 @@ mod tests {
                 .unwrap()
                 .is_err()
         );
+    }
+    #[test]
+    fn stock_catalog_selects_second_stack_and_orders_original_component_bytes() {
+        let mut state = State::open(
+            Variant::StockKeeperRequest.id(),
+            &extra_for(Variant::StockKeeperRequest),
+        )
+        .unwrap()
+        .unwrap();
+        let mut w = Writer::new();
+        w.bool(true);
+        w.i64(pack_block_pos([2, 65, 2]));
+        w.varint(2);
+        for id in [4, 7] {
+            for v in [1, id, 1, 0, 3, 42] {
+                w.varint(v);
+            }
+            w.varint(64);
+        }
+        assert!(
+            state
+                .payload(LOGISTICS_STOCK_RESPONSE_CHANNEL, &w.data)
+                .unwrap()
+        );
+        state.set_item_names(|s| if s.item == 7 { "Copper" } else { "Iron" }.into());
+        assert_eq!(state.visible_items()[1].1.item, 7);
+        assert!(matches!(state.click((12.0, 65.0), 0), Click::Consumed));
+        state.address = "Depot B".into();
+        let Click::Send(channel, bytes) = state.order_packet(false) else {
+            panic!("missing order")
+        };
+        assert_eq!(channel, "create:logistics_package_request");
+        let mut r = Reader::new(&bytes);
+        assert_eq!(r.i64().unwrap(), pack_block_pos([2, 65, 2]));
+        assert_eq!(r.varint().unwrap(), 1);
+        assert_eq!(r.bytes(6).unwrap(), &[1, 7, 1, 0, 3, 42]);
+        assert_eq!(r.varint().unwrap(), 1);
+        assert_eq!(r.varint().unwrap(), 0);
+        assert_eq!(r.string(128).unwrap(), "Depot B");
+        assert!(!r.bool().unwrap());
+        assert_eq!(r.remaining(), 0);
+        let mut malformed = w.data.clone();
+        malformed.push(1);
+        assert!(
+            state
+                .payload(LOGISTICS_STOCK_RESPONSE_CHANNEL, &malformed)
+                .is_err()
+        );
+        assert_eq!(state.stock.len(), 2);
+        state.click((10.0, 25.0), 0);
+        state.push_text("copper");
+        assert_eq!(state.visible_items().len(), 1);
+        assert_eq!(state.visible_items()[0].1.item, 7);
+        let mut wrong = Writer::new();
+        wrong.bool(true);
+        wrong.i64(0);
+        assert!(
+            !state
+                .payload(LOGISTICS_STOCK_RESPONSE_CHANNEL, &wrong.data)
+                .unwrap()
+        );
+    }
+
+    #[test]
+    fn schedule_edits_preserve_other_condition_data_and_write_nested_java_codec() {
+        let mut state = State::open(Variant::Schedule.id(), &extra_for(Variant::Schedule))
+            .unwrap()
+            .unwrap();
+        let condition = Tag::compound([
+            ("Id", Tag::String("create:powered".into())),
+            ("Data", Tag::compound([("Retained", Tag::Int(37))])),
+        ]);
+        let instruction = Tag::compound([
+            ("Id", Tag::String("create:destination".into())),
+            ("Data", Tag::compound([("Text", Tag::String("Old".into()))])),
+        ]);
+        state
+            .read_schedule(&Tag::compound([
+                (
+                    "Entries",
+                    Tag::List(vec![Tag::compound([
+                        ("Instruction", instruction),
+                        (
+                            "Conditions",
+                            Tag::List(vec![Tag::List(vec![condition.clone()])]),
+                        ),
+                    ])]),
+                ),
+                ("Cyclic", Tag::Byte(0)),
+                ("Progress", Tag::Int(3)),
+            ]))
+            .unwrap();
+        state.schedule_text = "New Station".into();
+        state.commit_schedule_text();
+        let Click::Send(channel, bytes) = state.schedule_packet() else {
+            panic!("missing schedule")
+        };
+        assert_eq!(channel, "create:configure_schedule");
+        let mut r = Reader::new(&bytes);
+        assert_eq!(r.varint().unwrap(), 1);
+        let instruction = r.nbt().unwrap();
+        assert_eq!(
+            instruction.get("Data").unwrap().get("Text"),
+            Some(&Tag::String("New Station".into()))
+        );
+        assert_eq!(r.varint().unwrap(), 1);
+        assert_eq!(r.varint().unwrap(), 1);
+        assert_eq!(r.nbt().unwrap(), condition);
+        assert!(!r.bool().unwrap());
+        assert_eq!(r.varint().unwrap(), 3);
+        assert_eq!(r.remaining(), 0);
+        let [x, y, _, _] = state.button_rect(0);
+        state.click((x + 1.0, y + 1.0), 0);
+        assert_eq!(state.schedule.len(), 2);
+        assert_eq!(state.schedule_selected, 1);
+    }
+
+    #[test]
+    fn filter_settings_use_exact_options_and_package_address_nbt() {
+        let mut state = State::open(Variant::Filter.id(), &extra_for(Variant::Filter))
+            .unwrap()
+            .unwrap();
+        let [x, y, _, _] = state.button_rect(3);
+        assert!(
+            matches!(state.click((x+1.0,y+1.0),0),Click::Send("create:configure_filter",data)if data==[3,0])
+        );
+        let mut package = State::open(
+            Variant::PackageFilter.id(),
+            &extra_for(Variant::PackageFilter),
+        )
+        .unwrap()
+        .unwrap();
+        package.address = "Workshop".into();
+        let Click::Send(channel, bytes) = package.address_packet() else {
+            panic!("missing address")
+        };
+        assert_eq!(channel, "create:configure_filter");
+        let mut r = Reader::new(&bytes);
+        assert_eq!(r.varint().unwrap(), 8);
+        assert!(r.bool().unwrap());
+        assert_eq!(
+            r.nbt().unwrap().get("Address"),
+            Some(&Tag::String("Workshop".into()))
+        );
+        assert_eq!(r.remaining(), 0);
+    }
+    #[test]
+    fn attribute_component_resolves_nonzero_registry_ids_and_commits_atomically() {
+        let mut state = State::open(
+            Variant::AttributeFilter.id(),
+            &extra_for(Variant::AttributeFilter),
+        )
+        .unwrap()
+        .unwrap();
+        let mut bytes = Writer::new();
+        bytes.varint(3);
+        bytes.varint(100);
+        bytes.bool(false);
+        bytes.varint(200);
+        bytes.string("c:ores");
+        bytes.bool(true);
+        bytes.varint(300);
+        bytes.i32(2);
+        bytes.bool(false);
+        state.pending_attributes = Some(bytes.data);
+        state
+            .resolve_attributes(|registry, id| {
+                assert_eq!(registry, "create:item_attribute_type");
+                match id {
+                    100 => Some("create:damaged".into()),
+                    200 => Some("create:in_tag".into()),
+                    300 => Some("create:book_copy".into()),
+                    _ => None,
+                }
+            })
+            .unwrap();
+        assert_eq!(state.attributes.len(), 3);
+        assert!(state.attributes[1].inverted);
+        assert_eq!(
+            state.attributes[1].data.get("value"),
+            Some(&Tag::String("c:ores".into()))
+        );
+        assert_eq!(state.attributes[2].data.get("value"), Some(&Tag::Int(2)));
+        assert!(state.pending_attributes.is_none());
+        let mut bytes = Writer::new();
+        bytes.varint(1);
+        bytes.varint(400);
+        bytes.varint(0);
+        bytes.bool(false);
+        state.pending_attributes = Some(bytes.data);
+        assert!(
+            state
+                .resolve_attributes(|_, _| Some("create:has_enchant".into()))
+                .is_err()
+        );
+        assert_eq!(state.attributes.len(), 3);
+        assert!(state.pending_attributes.is_some());
+    }
+
+    #[test]
+    fn attribute_candidates_send_selected_tag_and_inversion_then_clear_with_reference() {
+        let mut state = State::open(
+            Variant::AttributeFilter.id(),
+            &extra_for(Variant::AttributeFilter),
+        )
+        .unwrap()
+        .unwrap();
+        let mut stack = Stack::new(4, 1);
+        stack.added.push((component::DAMAGE, Component::Int(7)));
+        state.update_attribute_candidates(
+            Some(&stack),
+            "minecraft:iron_pickaxe",
+            &["c:ores".into(), "c:ingots".into()],
+        );
+        assert_eq!(state.attribute_reference_slot(), Some(300));
+        assert!(state.attribute_candidates.len() >= 3);
+        let Click::Send(channel, bytes) = state.click((45.0, 38.0), 1) else {
+            panic!("missing selected attribute")
+        };
+        assert_eq!(channel, "create:configure_filter");
+        let mut r = Reader::new(&bytes);
+        assert_eq!(r.varint().unwrap(), 7);
+        assert!(r.bool().unwrap());
+        let tag = r.nbt().unwrap();
+        let attr = tag.get("attribute").unwrap();
+        assert_eq!(attr.get("type"), Some(&Tag::String("create:in_tag".into())));
+        assert_eq!(attr.get("value"), Some(&Tag::String("c:ingots".into())));
+        assert_eq!(r.remaining(), 0);
+        assert!(state.attributes[0].inverted);
+        state.update_attribute_candidates(None, "", &[]);
+        assert!(state.attribute_candidates.is_empty());
+        assert!(matches!(state.click((45.0, 38.0), 0), Click::Consumed));
+    }
+
+    #[test]
+    fn schedule_editor_selects_real_waits_and_bounds_source_configuration_fields() {
+        let mut state = State::open(Variant::Schedule.id(), &extra_for(Variant::Schedule))
+            .unwrap()
+            .unwrap();
+        state.click((140.0, 20.0), 0); // Add stop.
+        state.click((225.0, 20.0), 0); // First actual condition.
+        assert_eq!(state.schedule_condition, Some((0, 0)));
+        state.click((390.0, 64.0), 0);
+        state.click((390.0, 82.0), 0);
+        let data = state.schedule_target().unwrap().get("Data").unwrap();
+        assert_eq!(data.get("Value"), Some(&Tag::Int(6)));
+        assert_eq!(data.get("TimeUnit"), Some(&Tag::Int(2)));
+        for _ in 0..130 {
+            state.click((390.0, 64.0), 0);
+        }
+        assert_eq!(
+            state
+                .schedule_target()
+                .unwrap()
+                .get("Data")
+                .unwrap()
+                .get("Value"),
+            Some(&Tag::Int(120))
+        );
+        state.click((225.0, 40.0), 0); // Time of day.
+        assert_eq!(
+            schedule_kind(state.schedule_target().unwrap()),
+            "create:time_of_day"
+        );
+        state.click((390.0, 64.0), 0);
+        assert_eq!(
+            state
+                .schedule_target()
+                .unwrap()
+                .get("Data")
+                .unwrap()
+                .get("Hour"),
+            Some(&Tag::Int(9))
+        );
+        state.click((225.0, 122.0), 0); // AND.
+        assert_eq!(state.schedule_condition, Some((0, 1)));
+        state.click((225.0, 142.0), 0); // OR.
+        assert_eq!(state.schedule_condition, Some((1, 0)));
+        state.click((225.0, 162.0), 0);
+        assert_eq!(state.schedule_condition, None);
+        assert_eq!(state.schedule[0].conditions.len(), 1);
+        assert_eq!(state.schedule[0].conditions[0].len(), 2);
+        state.click((225.0, 40.0), 1); // Destination -> throttle.
+        state.click((225.0, 64.0), 0);
+        assert_eq!(
+            schedule_kind(state.schedule_target().unwrap()),
+            "create:throttle"
+        );
+        assert_eq!(
+            state
+                .schedule_target()
+                .unwrap()
+                .get("Data")
+                .unwrap()
+                .get("Value"),
+            Some(&Tag::Int(95))
+        );
+        let Click::Send(channel, bytes) = state.schedule_packet() else {
+            panic!("missing schedule");
+        };
+        assert_eq!(channel, "create:configure_schedule");
+        let mut r = Reader::new(&bytes);
+        assert_eq!(r.varint().unwrap(), 1);
+        assert_eq!(schedule_kind(&r.nbt().unwrap()), "create:throttle");
+        assert_eq!(r.varint().unwrap(), 1);
+        assert_eq!(r.varint().unwrap(), 2);
+        assert_eq!(schedule_kind(&r.nbt().unwrap()), "create:time_of_day");
+        assert_eq!(schedule_kind(&r.nbt().unwrap()), "create:delay");
+        assert!(r.bool().unwrap());
+        assert_eq!(r.varint().unwrap(), 0);
+        assert_eq!(r.remaining(), 0);
+    }
+
+    #[test]
+    fn requester_keeps_synced_amounts_and_sends_fixed_width_integer_list() {
+        let mut state = State::open(
+            Variant::RedstoneRequester.id(),
+            &extra_for(Variant::RedstoneRequester),
+        )
+        .unwrap()
+        .unwrap();
+        assert!(matches!(state.requester_packet(), Click::Consumed));
+        state.sync_block_entity(&Tag::compound([
+            ("EncodedAddress", Tag::String("Depot B".into())),
+            ("AllowPartial", Tag::Byte(1)),
+            (
+                "EncodedRequest",
+                Tag::compound([(
+                    "ordered_stacks",
+                    Tag::compound([(
+                        "entries",
+                        Tag::List(vec![
+                            Tag::compound([("count", Tag::Int(44))]),
+                            Tag::compound([("count", Tag::Int(7))]),
+                        ]),
+                    )]),
+                )]),
+            ),
+        ]));
+        assert!(state.wheel((28.0, 30.0), 1.0));
+        let [x, y, _, _] = state.button_rect(1);
+        state.click((x + 1.0, y + 1.0), 0);
+        let Click::Send(channel, bytes) = state.requester_packet() else {
+            panic!("missing requester");
+        };
+        assert_eq!(channel, "create:configure_redstone_requester");
+        let mut r = Reader::new(&bytes);
+        assert_eq!(r.i64().unwrap(), pack_block_pos([1, 64, 1]));
+        assert_eq!(r.string(32767).unwrap(), "Depot B");
+        assert!(!r.bool().unwrap());
+        assert_eq!(r.varint().unwrap(), 9);
+        assert_eq!(r.i32().unwrap(), 45);
+        assert_eq!(r.i32().unwrap(), 7);
+        for _ in 2..9 {
+            assert_eq!(r.i32().unwrap(), 1);
+        }
+        assert_eq!(r.remaining(), 0);
+    }
+
+    #[test]
+    fn schematicannon_options_keep_synced_toggles_and_controls_clear_slots() {
+        let mut state = State::open(
+            Variant::Schematicannon.id(),
+            &extra_for(Variant::Schematicannon),
+        )
+        .unwrap()
+        .unwrap();
+        let [x, y, _, _] = state.button_rect(4);
+        assert!(matches!(
+            state.click((x + 1.0, y + 1.0), 0),
+            Click::Consumed
+        ));
+        state.sync_block_entity(&Tag::compound([(
+            "Options",
+            Tag::compound([
+                ("replace_mode", Tag::Int(2)),
+                ("skip_missing", Tag::Byte(1)),
+                ("replace_block_entities", Tag::Byte(1)),
+            ]),
+        )]));
+        let Click::Send(channel, bytes) = state.click((x + 1.0, y + 1.0), 0) else {
+            panic!("missing cannon option");
+        };
+        assert_eq!(channel, "create:configure_schematicannon");
+        assert_eq!(bytes, [4, 0]);
+        assert!(state.cannon_replace_entities);
+        assert_eq!(state.cannon_replace, 2);
+        let [x, y, _, _] = state.button_rect(6);
+        assert!(
+            matches!(state.click((x+1.0,y+1.0),0),Click::Send("create:configure_schematicannon",b) if b==[6,1])
+        );
+        for variant in [
+            Variant::Schematicannon,
+            Variant::RedstoneRequester,
+            Variant::Schedule,
+        ] {
+            let state = State::open(variant.id(), &extra_for(variant))
+                .unwrap()
+                .unwrap();
+            for node in state
+                .nodes((0.0, 0.0))
+                .into_iter()
+                .filter(|n| matches!(n.kind, Kind::Button))
+            {
+                for slot in (0..36).chain(300..300 + state.slot_count()) {
+                    if let Some((x, y)) = state.slot_position(slot) {
+                        let [nx, ny, nw, nh] = node.rect;
+                        assert!(
+                            nx + nw <= x || nx >= x + 16.0 || ny + nh <= y || ny >= y + 16.0,
+                            "{} overlaps slot {}",
+                            node.id,
+                            slot
+                        );
+                    }
+                }
+            }
+        }
     }
 }

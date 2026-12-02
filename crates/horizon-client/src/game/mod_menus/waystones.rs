@@ -13,6 +13,7 @@ use horizon_protocol::{
     item::decode_slot_767,
 };
 use serde_json::{Value, json};
+use std::collections::BTreeMap;
 use winit::keyboard::KeyCode;
 
 pub(super) const IDS: [&str; 8] = [
@@ -72,7 +73,11 @@ pub(super) const SYNC_CONFIG_CHANNEL: &str = "waystones:sync_config";
 #[derive(Clone, Debug)]
 struct Destination {
     id: u128,
+    kind: String,
     name: String,
+    dimension: String,
+    position: [i32; 3],
+    groups: Vec<String>,
     visibility: i32,
     hidden: bool,
     return_portal: bool,
@@ -84,17 +89,18 @@ impl Destination {
         let kind = reader.string(32767)?;
         let name = read_name(reader)?;
         let visibility = reader.varint()?; // WaystoneVisibility.
-        reader.string(250)?; // Dimension.
-        reader.i64()?; // BlockPos.
+        let dimension = reader.string(250)?;
+        let position = unpack_block_pos(reader.i64()?);
         reader.varint()?; // WaystoneOrigin.
         let name = if reader.bool()? {
             read_name(reader)?
         } else {
             name
         };
-        let groups = reader.count(reader.remaining())?;
-        for _ in 0..groups {
-            reader.string(32767)?;
+        let count = reader.count(1024)?;
+        let mut groups = Vec::with_capacity(count);
+        for _ in 0..count {
+            groups.push(reader.string(32767)?);
         }
         let hidden = reader.bool()?;
         let return_portal = matches!(
@@ -103,7 +109,11 @@ impl Destination {
         );
         Ok(Self {
             id,
+            kind,
             name,
+            dimension,
+            position,
+            groups,
             visibility,
             hidden,
             return_portal,
@@ -115,6 +125,126 @@ fn read_name(reader: &mut Reader<'_>) -> Result<String> {
     Ok(comp_text(&tag_to_json(&reader.nbt()?))
         .resolve_legacy()
         .plain())
+}
+
+#[derive(Clone, Default)]
+pub(super) struct Globals {
+    sorting: Vec<u128>,
+    sort_mode: i32,
+    cooldowns: BTreeMap<String, i64>,
+    known: BTreeMap<String, Vec<Destination>>,
+    groups: Vec<Group>,
+    config: Vec<u8>,
+}
+#[derive(Clone)]
+struct Group {
+    id: String,
+    name: String,
+    icon: String,
+    color: i32,
+    inbuilt: bool,
+    hidden: bool,
+    sort: i32,
+}
+impl Globals {
+    pub(super) fn payload(&mut self, channel: &str, bytes: &[u8]) -> Result<bool> {
+        let mut r = Reader::new(bytes);
+        match channel {
+            KNOWN_WAYSTONES_CHANNEL => {
+                let kind = r.string(32767)?;
+                let count = positive_short(&mut r)?;
+                let mut destinations = Vec::with_capacity(count.min(256));
+                for _ in 0..count {
+                    destinations.push(Destination::read(&mut r)?);
+                }
+                end(&r)?;
+                self.known.insert(kind, destinations);
+            }
+            SORTING_INDEX_CHANNEL => {
+                let count = positive_short(&mut r)?;
+                let mut sorting = Vec::with_capacity(count.min(256));
+                for _ in 0..count {
+                    sorting.push(r.uuid()?);
+                }
+                end(&r)?;
+                self.sorting = sorting;
+            }
+            PLAYER_COOLDOWNS_CHANNEL => {
+                let count = r.u8()?;
+                if count > 127 {
+                    return Err(Error::new("invalid signed cooldown count"));
+                }
+                let mut cooldowns = BTreeMap::new();
+                for _ in 0..count {
+                    cooldowns.insert(r.string(32767)?, r.i64()?);
+                }
+                end(&r)?;
+                self.cooldowns = cooldowns;
+            }
+            SET_PREFERENCES_CHANNEL => {
+                let mode = r.varint()?;
+                if !(0..=2).contains(&mode) {
+                    return Err(Error::new("invalid Waystones sort mode"));
+                }
+                end(&r)?;
+                self.sort_mode = mode;
+            }
+            WAYSTONE_GROUPS_CHANNEL => {
+                let count = positive_short(&mut r)?;
+                let mut groups = Vec::with_capacity(count.min(256));
+                for _ in 0..count {
+                    groups.push(Group {
+                        id: r.string(32767)?,
+                        name: read_name(&mut r)?,
+                        icon: r.string(32767)?,
+                        color: r.i32()?,
+                        inbuilt: r.bool()?,
+                        hidden: r.bool()?,
+                        sort: r.i32()?,
+                    });
+                }
+                end(&r)?;
+                groups.sort_by_key(|g| g.sort);
+                self.groups = groups;
+            }
+            SYNC_CONFIG_CHANNEL => {
+                if bytes.len() > 1_048_576 {
+                    return Err(Error::new("Waystones config too large"));
+                }
+                self.config = bytes.to_vec();
+            }
+            UPDATE_WAYSTONE_CHANNEL => {
+                let updated = Destination::read(&mut r)?;
+                end(&r)?;
+                if let Some(known) = self.known.get_mut(&updated.kind) {
+                    if let Some(old) = known.iter_mut().find(|d| d.id == updated.id) {
+                        *old = updated;
+                    }
+                }
+            }
+            WAYSTONE_REMOVED_CHANNEL => {
+                let kind = r.string(32767)?;
+                let id = r.uuid()?;
+                r.bool()?;
+                end(&r)?;
+                if let Some(known) = self.known.get_mut(&kind) {
+                    known.retain(|d| d.id != id);
+                }
+            }
+            _ => return Ok(false),
+        }
+        Ok(true)
+    }
+}
+fn positive_short(r: &mut Reader<'_>) -> Result<usize> {
+    usize::try_from(r.i16()?).map_err(|_| Error::new("negative Waystones count"))
+}
+fn end(r: &Reader<'_>) -> Result<()> {
+    if r.remaining() != 0 {
+        Err(Error::new("trailing Waystones data"))
+    } else {
+        Ok(())
+    }
 }
 
 pub(super) struct State {
@@ -134,6 +264,10 @@ pub(super) struct State {
     modifier_count: i32,
     error_msg: Option<String>,
     group_count: usize,
+    globals: Globals,
+    active_group: Option<String>,
+    player_dimension: String,
+    player_position: [f64; 3],
 }
 
 impl State {
@@ -165,6 +299,10 @@ impl State {
             modifier_count: 0,
             error_msg: None,
             group_count: 0,
+            globals: Globals::default(),
+            active_group: None,
+            player_dimension: String::new(),
+            player_position: [0.0; 3],
         }
     }
 
@@ -200,6 +338,10 @@ impl State {
             modifier_count,
             error_msg,
             group_count: 0,
+            globals: Globals::default(),
+            active_group: None,
+            player_dimension: String::new(),
+            player_position: [0.0; 3],
         })
     }
 
@@ -240,6 +382,10 @@ impl State {
             modifier_count: 0,
             error_msg: None,
             group_count: 0,
+            globals: Globals::default(),
+            active_group: None,
+            player_dimension: String::new(),
+            player_position: [0.0; 3],
         })
     }
 
@@ -300,20 +446,15 @@ impl State {
     }
 
     pub(super) fn payload(&mut self, channel: &str, bytes: &[u8]) -> Result<bool> {
+        if self.globals.payload(channel, bytes)? {
+            self.group_count = self.globals.groups.len();
+            if !matches!(channel, UPDATE_WAYSTONE_CHANNEL | WAYSTONE_REMOVED_CHANNEL) {
+                self.sort_destinations();
+                return Ok(true);
+            }
+        }
         let mut r = Reader::new(bytes);
         match channel {
-            KNOWN_WAYSTONES_CHANNEL => {
-                let _kind = r.string(32767)?;
-                let count =
-                    usize::try_from(r.i16()?).map_err(|_| Error::new("negative waystone count"))?;
-                for _ in 0..count {
-                    let _ = Destination::read(&mut r)?;
-                }
-                if r.remaining() != 0 {
-                    return Err(Error::new("trailing known_waystones bytes"));
-                }
-                Ok(true)
-            }
             UPDATE_WAYSTONE_CHANNEL => {
                 let updated = Destination::read(&mut r)?;
                 if r.remaining() != 0 {
@@ -332,8 +473,7 @@ impl State {
                     self.destinations.iter_mut().find(|d| d.id == updated.id)
                 {
                     *existing = updated;
-                    self.destinations
-                        .sort_by_key(|destination| !destination.return_portal);
+                    self.sort_destinations();
                 }
                 self.offset = self.offset.min(self.max_offset());
                 Ok(true)
@@ -349,67 +489,85 @@ impl State {
                 self.offset = self.offset.min(self.max_offset());
                 Ok(true)
             }
-            WAYSTONE_GROUPS_CHANNEL => {
-                let count = usize::try_from(r.i16()?)
-                    .map_err(|_| Error::new("negative waystone group count"))?;
-                for _ in 0..count {
-                    let _id = r.string(32767)?;
-                    let _name = r.nbt()?;
-                    let _icon = r.string(32767)?;
-                    let _color = r.i32()?;
-                    let _inbuilt = r.bool()?;
-                    let _hidden = r.bool()?;
-                    let _sort = r.i32()?;
-                }
-                if r.remaining() != 0 {
-                    return Err(Error::new("trailing waystone_groups bytes"));
-                }
-                self.group_count = count;
-                Ok(true)
-            }
-            SORTING_INDEX_CHANNEL => {
-                let count = usize::try_from(r.i16()?)
-                    .map_err(|_| Error::new("negative sorting_index count"))?;
-                for _ in 0..count {
-                    let _ = r.uuid()?;
-                }
-                if r.remaining() != 0 {
-                    return Err(Error::new("trailing sorting_index bytes"));
-                }
-                Ok(true)
-            }
-            PLAYER_COOLDOWNS_CHANNEL => {
-                let count = usize::from(r.u8()?);
-                for _ in 0..count {
-                    let _kind = r.string(32767)?;
-                    let _until = r.i64()?;
-                }
-                if r.remaining() != 0 {
-                    return Err(Error::new("trailing player_waystone_cooldowns bytes"));
-                }
-                Ok(true)
-            }
-            SET_PREFERENCES_CHANNEL => {
-                let _mode = r.varint()?;
-                if r.remaining() != 0 {
-                    return Err(Error::new("trailing clientbound_set_preferences bytes"));
-                }
-                Ok(true)
-            }
-            SYNC_CONFIG_CHANNEL => {
-                let _ = r.rest();
-                Ok(true)
-            }
             _ => Ok(false),
         }
+    }
+
+    pub(super) fn set_globals(&mut self, globals: &Globals) {
+        self.globals = globals.clone();
+        self.group_count = globals.groups.len();
+        self.sort_destinations();
+    }
+    pub(super) fn set_player_context(&mut self, dimension: &str, position: [f64; 3]) {
+        self.player_dimension = dimension.to_owned();
+        self.player_position = position;
+        self.sort_destinations();
+    }
+    fn sort_destinations(&mut self) {
+        let mode = self.globals.sort_mode;
+        let sorting = &self.globals.sorting;
+        let dimension = &self.player_dimension;
+        let player = self.player_position;
+        let manual = |id| sorting.iter().position(|v| *v == id).unwrap_or(usize::MAX);
+        let distance = |d: &Destination| {
+            d.position
+                .iter()
+                .zip(player)
+                .map(|(a, b)| (*a as f64 + 0.5 - b).powi(2))
+                .sum::<f64>()
+        };
+        self.destinations.sort_by(|a, b| {
+            (!a.return_portal)
+                .cmp(&!b.return_portal)
+                .then_with(|| match mode {
+                    1 => a.name.to_lowercase().cmp(&b.name.to_lowercase()),
+                    2 => (a.dimension != *dimension)
+                        .cmp(&(b.dimension != *dimension))
+                        .then_with(|| distance(a).total_cmp(&distance(b))),
+                    _ => std::cmp::Ordering::Equal,
+                })
+                .then_with(|| manual(a.id).cmp(&manual(b.id)))
+        });
+        self.offset = self.offset.min(self.max_offset());
+    }
+    fn available_groups(&self) -> Vec<&Group> {
+        self.globals
+            .groups
+            .iter()
+            .filter(|g| !g.hidden && self.destinations.iter().any(|d| d.groups.contains(&g.id)))
+            .collect()
+    }
+    fn cooldown_text(&self) -> String {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_millis().min(i64::MAX as u128) as i64);
+        self.globals
+            .cooldowns
+            .iter()
+            .filter(|(_, until)| **until > now)
+            .map(|(key, until)| {
+                format!(
+                    "{} {}s",
+                    key.rsplit(':').next().unwrap_or(key),
+                    (until - now + 999) / 1000
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(" ")
     }
 
     fn matching(&self) -> impl Iterator<Item = &Destination> {
         let search = self.search.to_lowercase();
         self.destinations.iter().filter(move |destination| {
-            search.is_empty()
-                || destination.return_portal
-                || destination.name.to_lowercase().contains(&search)
+            !destination.hidden
+                && (self
+                    .active_group
+                    .as_ref()
+                    .is_none_or(|group| destination.groups.contains(group))
+                    || destination.return_portal)
+                && (search.is_empty()
+                    || destination.return_portal
+                    || destination.name.to_lowercase().contains(&search))
         })
     }
 
@@ -525,6 +683,46 @@ impl State {
             }
             return Click::Consumed;
         }
+        if button == 0 && contains([8.0, 174.0, 82.0, 15.0], point) {
+            let ids: Vec<_> = self
+                .available_groups()
+                .into_iter()
+                .map(|g| g.id.clone())
+                .collect();
+            self.active_group = match self
+                .active_group
+                .as_ref()
+                .and_then(|id| ids.iter().position(|v| v == id))
+            {
+                Some(index) => ids.get(index + 1).cloned(),
+                None => ids.first().cloned(),
+            };
+            self.offset = 0;
+            return Click::Consumed;
+        }
+        if button == 0 && contains([94.0, 174.0, 96.0, 15.0], point) {
+            self.globals.sort_mode = (self.globals.sort_mode + 1) % 3;
+            self.sort_destinations();
+            let mut w = Writer::new();
+            w.varint(self.globals.sort_mode);
+            return Click::Send("waystones:serverbound_set_preferences", w.data);
+        }
+        if button == 0 {
+            if let Some(destination) = self
+                .visible()
+                .enumerate()
+                .find(|(i, _)| {
+                    let [_, y, _, h] = row(*i);
+                    contains([216.0, y, 18.0, h], point)
+                })
+                .map(|(_, d)| d.id)
+            {
+                let mut w = Writer::new();
+                w.uuid(destination);
+                w.uuid(0);
+                return Click::Send("waystones:sort_waystone", w.data);
+            }
+        }
         if button != 0 {
             return Click::Consumed;
         }
@@ -558,6 +756,12 @@ impl State {
             "edit_pos": self.edit_pos,
             "modifier_count": self.modifier_count,
             "groups": self.group_count,
+            "sort_mode": self.globals.sort_mode,
+            "sorting": self.globals.sorting.iter().map(|id|format!("{id:032x}")).collect::<Vec<_>>(),
+            "cooldowns": self.globals.cooldowns,
+            "config_bytes": self.globals.config.len(),
+            "active_group": self.active_group,
+            "group_details":self.globals.groups.iter().map(|g|json!({"id":g.id,"name":g.name,"icon":g.icon,"color":g.color,"inbuilt":g.inbuilt,"hidden":g.hidden,"sort":g.sort})).collect::<Vec<_>>(),
         })
     }
 
@@ -620,6 +824,33 @@ impl State {
                 self.enabled(destination.id),
             ));
         }
+        for (index, destination) in self.visible().enumerate() {
+            let [_, y, _, h] = row(index);
+            nodes.push(node(
+                format!("waystones-pin-{:032x}", destination.id),
+                Kind::Button,
+                "Move first".into(),
+                [216.0, y, 18.0, h],
+                true,
+            ));
+        }
+        nodes.push(node(
+            "waystones-group".into(),
+            Kind::Button,
+            self.active_group
+                .as_ref()
+                .and_then(|id| self.globals.groups.iter().find(|g| g.id == *id))
+                .map_or("All groups".into(), |g| g.name.clone()),
+            [8.0, 174.0, 82.0, 15.0],
+            true,
+        ));
+        nodes.push(node(
+            "waystones-sort".into(),
+            Kind::Button,
+            ["Manual", "Name", "Distance"][self.globals.sort_mode as usize].into(),
+            [94.0, 174.0, 96.0, 15.0],
+            true,
+        ));
         if self.max_offset() > 0 {
             nodes.push(node(
                 "waystones-previous".into(),
@@ -762,7 +993,30 @@ impl State {
                 &destination.name,
                 self.enabled(destination.id),
             );
+            let [_, y, _, h] = row(index);
+            button(batch, [216.0, y, 18.0, h], "^", true);
         }
+        button(
+            batch,
+            [8.0, 174.0, 82.0, 15.0],
+            self.active_group
+                .as_ref()
+                .and_then(|id| self.globals.groups.iter().find(|g| g.id == *id))
+                .map_or("All groups", |g| g.name.as_str()),
+            true,
+        );
+        button(
+            batch,
+            [94.0, 174.0, 96.0, 15.0],
+            ["Manual", "Name", "Distance"][self.globals.sort_mode as usize],
+            true,
+        );
+        text(
+            batch,
+            &self.cooldown_text(),
+            [8.0, 165.0, 226.0, 8.0],
+            0xff995500,
+        );
         let max = self.max_offset();
         if max > 0 {
             button(batch, PREV, "<", self.offset > 0);
@@ -978,5 +1232,98 @@ mod tests {
         assert_eq!(mods.incoming_slot(MODIFIERS_ID, 0), Some(300));
         assert_eq!(mods.incoming_slot(MODIFIERS_ID, 5), Some(9));
         assert_eq!(mods.incoming_slot(MODIFIERS_ID, 40), Some(8));
+    }
+    #[test]
+    fn global_preferences_received_before_open_sort_rows_and_pin_exact_uuid() {
+        let mut globals = Globals::default();
+        let mut sorting = Writer::new();
+        sorting.i16(2);
+        sorting.uuid(2);
+        sorting.uuid(1);
+        assert!(
+            globals
+                .payload(SORTING_INDEX_CHANNEL, &sorting.data)
+                .unwrap()
+        );
+        let mut extra = Writer::new();
+        extra.bool(false);
+        extra.varint(2);
+        fixture_destination(&mut extra, 1, "Zebra", None, false);
+        fixture_destination(&mut extra, 2, "Alpha", None, false);
+        extra.varint(0);
+        extra.bool(false);
+        let mut state = State::decode(&extra.data).unwrap();
+        state.set_globals(&globals);
+        assert_eq!(state.visible().next().unwrap().id, 2);
+        assert!(globals.payload(SET_PREFERENCES_CHANNEL, &[1]).unwrap());
+        state.set_globals(&globals);
+        assert_eq!(state.visible().next().unwrap().name, "Alpha");
+        let Click::Send(channel, bytes) = state.click((220.0, ROW_TOP + 2.0), 0) else {
+            panic!("missing pin")
+        };
+        assert_eq!(channel, "waystones:sort_waystone");
+        let mut r = Reader::new(&bytes);
+        assert_eq!(r.uuid().unwrap(), 2);
+        assert_eq!(r.uuid().unwrap(), 0);
+        assert_eq!(r.remaining(), 0);
+        assert!(globals.payload(SORTING_INDEX_CHANNEL, &[0, 1]).is_err());
+        assert_eq!(globals.sorting, vec![2, 1]);
+        let Click::Send(channel, bytes) = state.click((96.0, 176.0), 0) else {
+            panic!("missing sort preference")
+        };
+        assert_eq!(channel, "waystones:serverbound_set_preferences");
+        assert_eq!(bytes, [2]);
+    }
+
+    #[test]
+    fn distance_sort_uses_dimension_then_center_distance_and_groups_are_retained() {
+        let mut extra = Writer::new();
+        extra.bool(false);
+        extra.varint(2);
+        fixture_destination(&mut extra, 1, "Far", None, false);
+        fixture_destination(&mut extra, 2, "Near", None, false);
+        extra.varint(0);
+        extra.bool(false);
+        let mut state = State::decode(&extra.data).unwrap();
+        state.destinations[0].position = [100, 0, 0];
+        state.destinations[1].position = [1, 0, 0];
+        let mut globals = Globals::default();
+        globals.sort_mode = 2;
+        state.set_globals(&globals);
+        state.set_player_context("minecraft:overworld", [0.0, 0.0, 0.0]);
+        assert_eq!(state.visible().next().unwrap().id, 2);
+        state
+            .destinations
+            .iter_mut()
+            .find(|d| d.id == 2)
+            .unwrap()
+            .dimension = "minecraft:the_nether".into();
+        state.sort_destinations();
+        assert_eq!(state.visible().next().unwrap().id, 1);
+        let mut groups = Writer::new();
+        groups.i16(1);
+        groups.string("waystones:test_group");
+        groups.nbt(&Tag::String("Work".into()));
+        groups.string("waystones:waystone");
+        groups.i32(0x123456);
+        groups.bool(false);
+        groups.bool(false);
+        groups.i32(7);
+        globals
+            .payload(WAYSTONE_GROUPS_CHANNEL, &groups.data)
+            .unwrap();
+        state.set_globals(&globals);
+        assert_eq!(state.available_groups()[0].name, "Work");
+        state.click((10.0, 176.0), 0);
+        assert_eq!(state.active_group.as_deref(), Some("waystones:test_group"));
+        let mut cooldown = Writer::new();
+        cooldown.u8(1);
+        cooldown.string("waystones:custom_rule");
+        cooldown.i64(i64::MAX);
+        globals
+            .payload(PLAYER_COOLDOWNS_CHANNEL, &cooldown.data)
+            .unwrap();
+        state.set_globals(&globals);
+        assert!(state.cooldown_text().contains("custom_rule"));
     }
 }

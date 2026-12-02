@@ -2581,6 +2581,7 @@ pub fn is_mod_menu_channel(channel: &str) -> bool {
             | "aether:grab_from_accessories_inventory"
             | "sophisticatedbackpacks:backpack_contents"
             | "sophisticatedbackpacks:sync_client_info"
+            | "sophisticatedcore:sync_container_stacks"
             | "apotheosis:reroll_result"
             | "apothic_enchanting:stats"
             | "apothic_enchanting:clue"

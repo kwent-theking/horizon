@@ -23,6 +23,11 @@ pub fn skip_component_patch_767(reader: &mut Reader<'_>) -> Result<()> {
     v767::skip_patch(reader, 0)
 }
 
+/// The source value of a named component in a retained 1.21.1 patch.
+pub fn component_bytes_767(patch: &[u8], name: &str) -> Result<Option<Vec<u8>>> {
+    v767::component_bytes(patch, name)
+}
+
 /// minecraft:data_component_type registry ids (26.3).
 pub mod component {
     pub const CUSTOM_DATA: i32 = 0;
@@ -73,6 +78,14 @@ pub mod component {
     pub const APOTHEOSIS_AFFIX_NAME: i32 = 0x7f00_0003;
     pub const IRON_AFFINITY_DATA: i32 = 0x7f00_0004;
     pub const IRON_SPELL_CONTAINER: i32 = 0x7f00_0005;
+    pub const COMPUTERCRAFT_PRINTOUT: i32 = 0x7f00_0006;
+    pub const ORIGINAL_PATCH_767: i32 = 0x7f00_0007;
+    pub const CREATE_TRAIN_SCHEDULE: i32 = 0x7f00_0008;
+    pub const CREATE_FILTER_RESPECT_NBT: i32 = 0x7f00_0009;
+    pub const CREATE_FILTER_BLACKLIST: i32 = 0x7f00_000a;
+    pub const CREATE_PACKAGE_ADDRESS: i32 = 0x7f00_000b;
+    pub const OCCULTISM_LINKED_CONTROLLER: i32 = 0x7f00_000c;
+    pub const CREATE_ATTRIBUTE_MODE: i32 = 0x7f00_000d;
 }
 
 /// A written book's content (`WrittenBookContent.STREAM_CODEC`): the
@@ -262,7 +275,15 @@ impl Component {
             | APOTHEOSIS_RARITY
             | APOTHEOSIS_AFFIX_NAME
             | IRON_AFFINITY_DATA
-            | IRON_SPELL_CONTAINER => Self::Nbt(r.nbt()?),
+            | IRON_SPELL_CONTAINER
+            | COMPUTERCRAFT_PRINTOUT
+            | ORIGINAL_PATCH_767
+            | CREATE_TRAIN_SCHEDULE
+            | CREATE_FILTER_RESPECT_NBT
+            | CREATE_FILTER_BLACKLIST
+            | CREATE_PACKAGE_ADDRESS
+            | OCCULTISM_LINKED_CONTROLLER
+            | CREATE_ATTRIBUTE_MODE => Self::Nbt(r.nbt()?),
             ITEM_MODEL => Self::Ident(r.string(32767)?),
             LORE => {
                 let n = r.count(256)?;
@@ -618,6 +639,36 @@ impl Component {
 #[derive(Clone, Debug, Default)]
 pub struct WirePatch(pub Option<Arc<[u8]>>);
 impl WirePatch {
+    /// The original 1.21.1 patch retained inside this delimited patch.
+    pub fn original_767(patch: &[u8]) -> Option<Vec<u8>> {
+        let mut reader = Reader::new(patch);
+        let positive = reader.count(65536).ok()?;
+        let negative = reader.count(65536).ok()?;
+        let mut original = None;
+        for _ in 0..positive {
+            let kind = reader.varint().ok()?;
+            let length = reader.count(reader.remaining()).ok()?;
+            let value = reader.bytes(length).ok()?;
+            if kind == component::ORIGINAL_PATCH_767 {
+                let mut value = Reader::new(value);
+                let Tag::ByteArray(bytes) = value.nbt().ok()? else {
+                    return None;
+                };
+                if value.remaining() != 0 || original.is_some() {
+                    return None;
+                }
+                original = Some(bytes);
+            }
+        }
+        for _ in 0..negative {
+            reader.varint().ok()?;
+        }
+        if reader.remaining() != 0 {
+            return None;
+        }
+        original
+    }
+
     /// Whether a patch in this form sets component `kind`.
     pub fn adds(patch: &[u8], kind: i32) -> bool {
         let mut r = Reader::new(patch);
@@ -899,6 +950,37 @@ mod tests {
         assert!(WirePatch::adds(&w.data, component::CAN_BREAK));
         assert!(!WirePatch::adds(&w.data, component::ENCHANTMENTS));
         assert!(!WirePatch::adds(&[], component::CAN_BREAK));
+    }
+
+    #[test]
+    fn original_767_patch_is_extracted_only_from_a_complete_delimited_patch() {
+        let original = vec![1, 0, 3, 7];
+        let mut value = Writer::new();
+        value.nbt(&Tag::ByteArray(original.clone()));
+        let mut patch = Writer::new();
+        patch.varint(2);
+        patch.varint(1);
+        patch.varint(component::DAMAGE);
+        patch.byte_array(&[7]);
+        patch.varint(component::ORIGINAL_PATCH_767);
+        patch.byte_array(&value.data);
+        patch.varint(component::REPAIR_COST);
+        assert_eq!(WirePatch::original_767(&patch.data), Some(original));
+        for end in 0..patch.data.len() {
+            assert!(WirePatch::original_767(&patch.data[..end]).is_none());
+        }
+        patch.u8(0);
+        assert!(WirePatch::original_767(&patch.data).is_none());
+        assert!(WirePatch::original_767(&[0, 0]).is_none());
+
+        let mut wrong_type = Writer::new();
+        wrong_type.varint(1);
+        wrong_type.varint(0);
+        wrong_type.varint(component::ORIGINAL_PATCH_767);
+        let mut value = Writer::new();
+        value.nbt(&Tag::String("not a patch".into()));
+        wrong_type.byte_array(&value.data);
+        assert!(WirePatch::original_767(&wrong_type.data).is_none());
     }
 
     #[test]
