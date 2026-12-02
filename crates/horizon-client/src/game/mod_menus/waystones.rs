@@ -128,7 +128,7 @@ fn read_name(reader: &mut Reader<'_>) -> Result<String> {
 }
 
 #[derive(Clone, Default)]
-pub(super) struct Globals {
+pub(in crate::game) struct Globals {
     sorting: Vec<u128>,
     sort_mode: i32,
     cooldowns: BTreeMap<String, i64>,
