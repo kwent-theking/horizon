@@ -37,6 +37,25 @@ pub fn from_network(s: &Stack, builtin: &Builtin, synced: &Dynamic) -> ItemStack
             component::IRON_SPELL_CONTAINER,
             "irons_spellbooks:spell_container",
         ),
+        (component::COMPUTERCRAFT_PRINTOUT, "computercraft:printout"),
+        (
+            component::CREATE_ATTRIBUTE_MODE,
+            "create:attribute_filter_whitelist_mode",
+        ),
+        (
+            component::OCCULTISM_LINKED_CONTROLLER,
+            "occultism:linked_storage_controller",
+        ),
+        (component::CREATE_TRAIN_SCHEDULE, "create:train_schedule"),
+        (
+            component::CREATE_FILTER_RESPECT_NBT,
+            "create:filter_items_respect_nbt",
+        ),
+        (
+            component::CREATE_FILTER_BLACKLIST,
+            "create:filter_items_blacklist",
+        ),
+        (component::CREATE_PACKAGE_ADDRESS, "create:package_address"),
     ] {
         if let Some(Component::Nbt(value)) = s.component(id) {
             out.data_mut().set_other(name, Some(value.clone()));
@@ -49,6 +68,30 @@ pub fn from_network(s: &Stack, builtin: &Builtin, synced: &Dynamic) -> ItemStack
         out.data_mut().wire = crate::item_data::Wire::new(decoded, patch.clone());
     }
     out
+}
+
+/// Encode an unchanged server stack for a mod's 1.21.1 custom payload.
+pub fn optional_stack_767(
+    stack: Option<&ItemStack>,
+    item_id: impl FnOnce(&str) -> Option<i32>,
+) -> Option<Vec<u8>> {
+    let mut writer = horizon_protocol::buf::Writer::new();
+    let Some(stack) = stack.filter(|stack| stack.count > 0) else {
+        writer.varint(0);
+        return Some(writer.data);
+    };
+    let item = item_id(&stack.item).filter(|id| *id >= 0)?;
+    writer.varint(i32::try_from(stack.count).ok()?);
+    writer.varint(item);
+    if let Some(patch) = stack.wire_patch() {
+        writer.bytes(&horizon_protocol::item::WirePatch::original_767(&patch)?);
+    } else if stack.damage == 0 && stack.data().is_none() {
+        writer.varint(0);
+        writer.varint(0);
+    } else {
+        return None;
+    }
+    Some(writer.data)
 }
 
 /// `DyeColor.byId`: an unknown id is white (`OutOfBoundsStrategy.ZERO`).
@@ -384,8 +427,124 @@ fn profile_tag(p: &Profile) -> Tag {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn mod_payload_items_keep_the_original_767_patch_and_reject_edited_components() {
+        use horizon_protocol::{
+            buf::{Codec, Reader, Writer},
+            item::{Slot, component},
+        };
+        let mut components = vec![String::new(); component::DAMAGE as usize + 1];
+        components[component::DAMAGE as usize] = "minecraft:damage".into();
+        let builtin = Builtin {
+            registries: [
+                (
+                    "minecraft:item".into(),
+                    Ids::from_names(vec!["minecraft:air".into(), "minecraft:paper".into()]),
+                ),
+                (
+                    "minecraft:data_component_type".into(),
+                    Ids::from_names(components),
+                ),
+            ]
+            .into(),
+        };
+        let original = vec![1, 0, 3, 7];
+        let mut wire = Stack::new(1, 2);
+        wire.added.push((component::DAMAGE, Component::Int(7)));
+        wire.added.push((
+            component::ORIGINAL_PATCH_767,
+            Component::Nbt(Tag::ByteArray(original.clone())),
+        ));
+        let mut writer = Writer::new();
+        Slot::write(&Some(wire), &mut writer);
+        let read = Slot::read(&mut Reader::new(&writer.data)).unwrap().unwrap();
+        let mut item = from_network(&read, &builtin, &Dynamic::default());
+        assert_eq!(item.damage, 7);
+        assert!(
+            item.data()
+                .unwrap()
+                .other("horizon:wire_patch_767")
+                .is_none()
+        );
+        let lookup = |name: &str| builtin.get("minecraft:item")?.id(name);
+        assert_eq!(
+            optional_stack_767(Some(&item), lookup),
+            Some([vec![2, 1], original].concat())
+        );
+        item.count = 3;
+        assert_eq!(optional_stack_767(Some(&item), lookup).unwrap()[0], 3);
+        item.damage = 8;
+        assert!(optional_stack_767(Some(&item), lookup).is_none());
+        assert_eq!(optional_stack_767(None, lookup), Some(vec![0]));
+        let plain = Slot::read(&mut Reader::new(&[1, 1, 0, 0]))
+            .unwrap()
+            .unwrap();
+        let plain = from_network(&plain, &builtin, &Dynamic::default());
+        assert_eq!(
+            optional_stack_767(Some(&plain), lookup),
+            Some(vec![1, 1, 0, 0])
+        );
+    }
+
     use super::*;
     use horizon_protocol::registry::Ids;
+
+    #[test]
+    fn retained_767_bytes_do_not_change_merchant_payment_components() {
+        use horizon_protocol::{
+            buf::{Codec, Reader, Writer},
+            item::Slot,
+        };
+        let mut components = vec![String::new(); component::POTION_CONTENTS as usize + 1];
+        components[component::POTION_CONTENTS as usize] = "minecraft:potion_contents".into();
+        let builtin = Builtin {
+            registries: [
+                (
+                    "minecraft:item".into(),
+                    Ids::from_names(vec!["minecraft:potion".into()]),
+                ),
+                (
+                    "minecraft:potion".into(),
+                    Ids::from_names(vec!["minecraft:water".into()]),
+                ),
+                (
+                    "minecraft:data_component_type".into(),
+                    Ids::from_names(components),
+                ),
+            ]
+            .into(),
+        };
+        let dynamic = Dynamic::default();
+        let mut wire = Stack::new(0, 1);
+        wire.added.push((
+            component::POTION_CONTENTS,
+            Component::Potion {
+                potion: Some(0),
+                color: None,
+                rest: Vec::new(),
+            },
+        ));
+        let cost = crate::merchant::ItemCost {
+            stack: from_network(&wire, &builtin, &dynamic),
+        };
+        let original = vec![1, 0, 31, 1, 0, 0, 0];
+        wire.added.push((
+            component::ORIGINAL_PATCH_767,
+            Component::Nbt(Tag::ByteArray(original.clone())),
+        ));
+        let mut writer = Writer::new();
+        Slot::write(&Some(wire), &mut writer);
+        let read = Slot::read(&mut Reader::new(&writer.data)).unwrap().unwrap();
+        let payment = from_network(&read, &builtin, &dynamic);
+        assert!(cost.test(&payment));
+        assert!(cost.stack.same_item_same_components(&payment));
+        assert_eq!(
+            optional_stack_767(Some(&payment), |name| builtin
+                .get("minecraft:item")?
+                .id(name)),
+            Some([vec![1, 0], original].concat())
+        );
+    }
 
     #[test]
     fn merchant_water_cost_survives_the_offer_packet() {

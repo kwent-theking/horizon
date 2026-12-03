@@ -3094,7 +3094,10 @@ mod tests {
     // A 1.21.1 stack: 1 of item 100 with potion_contents (31) of potion 5,
     // and its 26.3 form (potion_contents is 53 and gains an absent name).
     const POTION_767: [u8; 9] = [1, 100, 1, 0, 31, 1, 5, 0, 0];
-    const POTION_777: [u8; 10] = [1, 100, 1, 0, 53, 1, 5, 0, 0, 0];
+    // Includes the exact original 767 component patch for lossless menu replies.
+    const POTION_777: [u8; 27] = [
+        1, 100, 2, 0, 53, 1, 5, 0, 0, 0, 135, 128, 128, 248, 7, 7, 0, 0, 0, 7, 1, 0, 31, 1, 5, 0, 0,
+    ];
     // A stack with a mod's component (57): unreadable past its id.
     const MODDED_767: [u8; 6] = [1, 101, 1, 0, 57, 1];
 
@@ -3468,7 +3471,10 @@ mod tests {
         expected.extend_from_slice(&title);
         expected.extend_from_slice(&title);
         // ItemStackTemplate: the item, then the count.
-        expected.extend_from_slice(&[100, 1, 1, 0, 53, 1, 5, 0, 0, 0]);
+        expected.extend_from_slice(&[
+            100, 1, 2, 0, 53, 1, 5, 0, 0, 0, 135, 128, 128, 248, 7, 7, 0, 0, 0, 7, 1, 0, 31, 1, 5,
+            0, 0,
+        ]);
         expected.extend_from_slice(&[0, 0, 0, 0, 0, 0, 0]);
         expected.extend_from_slice(&1.5f32.to_be_bytes());
         expected.extend_from_slice(&2.5f32.to_be_bytes());

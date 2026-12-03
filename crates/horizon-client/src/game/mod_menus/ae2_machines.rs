@@ -1,7 +1,11 @@
 //! Fixed-slot AE2 19.2.18 machine screens and the shared priority submenu.
 
-use super::ae2::Click;
+use super::ae2::{Click, inventory_locator_slot};
+use super::ae2_item_menus::{NAME_FIELD, QuartzKnife};
+use super::ae2_network_machines::{SpatialAnchor, VibrationChamber};
+use super::ae2_processing::{Kind as ProcessingKind, Processing};
 use horizon_client::hud::{HudAtlas, HudBatch};
+use horizon_client::items::ItemStack;
 use horizon_client::text::{Text, format_translation};
 use horizon_client::widgets::{Kind as WidgetKind, Node};
 use horizon_protocol::{
@@ -16,17 +20,27 @@ const SWITCH_GUI: &str = "ae2:switch_guis";
 const PRIORITY_ID: &str = "ae2:priority";
 const TAB: [f32; 4] = [152.0, -5.0, 20.0, 20.0];
 const MODE: [f32; 4] = [129.0, 53.0, 16.0, 16.0];
-const UNIT: [f32; 4] = [-18.0, 6.0, 16.0, 16.0];
+pub(super) const UNIT: [f32; 4] = [-18.0, 6.0, 16.0, 16.0];
+const WIRELESS_PANEL: [f32; 4] = [174.0, 0.0, 31.0, 92.0];
 const PRIORITY_FIELD: [f32; 4] = [60.0, 55.0, 61.0, 12.0];
 const STEPS: [i32; 4] = [1, 10, 100, 1000];
 const STACK_STEPS: [i32; 4] = [1, 16, 32, 64];
-const INK: u32 = 0xff404040;
+pub(super) const INK: u32 = 0xff404040;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Kind {
     Drive,
+    MeChest,
+    SkyChest,
+    WirelessAccessPoint,
     Condenser,
     SpatialIo,
+    QuantumLinkChamber,
+    SpatialAnchor,
+    VibrationChamber,
+    Processing(ProcessingKind),
+    NetworkTool,
+    QuartzKnife,
     Priority,
 }
 
@@ -34,8 +48,19 @@ impl Kind {
     pub(super) fn from_id(id: &str) -> Option<Self> {
         Some(match id {
             "ae2:drive" => Self::Drive,
+            "ae2:me_chest" => Self::MeChest,
+            "ae2:skychest" => Self::SkyChest,
+            "ae2:wireless_access_point" => Self::WirelessAccessPoint,
             "ae2:condenser" => Self::Condenser,
             "ae2:spatialioport" => Self::SpatialIo,
+            "ae2:qnb" => Self::QuantumLinkChamber,
+            "ae2:spatialanchor" => Self::SpatialAnchor,
+            "ae2:vibrationchamber" => Self::VibrationChamber,
+            "ae2:inscriber" => Self::Processing(ProcessingKind::Inscriber),
+            "ae2:molecular_assembler" => Self::Processing(ProcessingKind::MolecularAssembler),
+            "ae2:ioport" => Self::Processing(ProcessingKind::IoPort),
+            "ae2:networktool" => Self::NetworkTool,
+            "ae2:quartzknife" => Self::QuartzKnife,
             PRIORITY_ID => Self::Priority,
             _ => return None,
         })
@@ -44,19 +69,35 @@ impl Kind {
     pub(super) fn own_slots(self) -> usize {
         match self {
             Self::Drive => 10,
+            Self::MeChest => 1,
+            Self::SkyChest => 36,
+            Self::WirelessAccessPoint => 3,
             Self::Condenser => 3,
             Self::SpatialIo => 2,
-            Self::Priority => 0,
+            Self::QuantumLinkChamber => 1,
+            Self::SpatialAnchor | Self::Priority => 0,
+            Self::VibrationChamber => VibrationChamber::OWN_SLOTS,
+            Self::Processing(kind) => kind.own_slots(),
+            Self::NetworkTool => 9,
+            Self::QuartzKnife => 2,
         }
     }
 
     pub(super) fn has_inventory(self) -> bool {
-        self != Self::Priority
+        !matches!(self, Self::Priority | Self::SpatialAnchor)
     }
 
     fn assets(self) -> (&'static str, &'static str, &'static str, f32) {
         match self {
             Self::Drive => ("ae2:guis/drive", "gui.ae2.Drive", "ME Drive", 201.0),
+            Self::MeChest => ("ae2:guis/me_chest", "gui.ae2.MEChest", "ME Chest", 168.0),
+            Self::SkyChest => ("ae2:guis/skychest", "gui.ae2.SkyChest", "Sky Chest", 187.0),
+            Self::WirelessAccessPoint => (
+                "ae2:guis/wireless_access_point",
+                "gui.ae2.Wireless",
+                "Wireless Access Point",
+                168.0,
+            ),
             Self::Condenser => (
                 "ae2:guis/condenser",
                 "gui.ae2.Condenser",
@@ -68,6 +109,37 @@ impl Kind {
                 "gui.ae2.SpatialIOPort",
                 "Spatial I/O Port",
                 199.0,
+            ),
+            Self::QuantumLinkChamber => (
+                "ae2:guis/me_chest",
+                "gui.ae2.QuantumLinkChamber",
+                "Quantum Link Chamber",
+                168.0,
+            ),
+            Self::SpatialAnchor => (
+                "ae2:guis/spatialanchor",
+                "gui.ae2.SpatialAnchor",
+                "Spatial Anchor",
+                100.0,
+            ),
+            Self::VibrationChamber => (
+                "ae2:guis/vibchamber",
+                "gui.ae2.VibrationChamber",
+                "Vibration Chamber",
+                168.0,
+            ),
+            Self::Processing(kind) => kind.assets(),
+            Self::NetworkTool => (
+                "ae2:guis/toolbox",
+                "gui.ae2.NetworkTool",
+                "Network Tool",
+                168.0,
+            ),
+            Self::QuartzKnife => (
+                "ae2:guis/quartzknife",
+                "gui.ae2.QuartzCuttingKnife",
+                "Quartz Cutting Knife",
+                186.0,
             ),
             Self::Priority => ("ae2:guis/priority", "gui.ae2.Priority", "Priority", 125.0),
         }
@@ -134,6 +206,13 @@ struct Spatial {
     forge_units: bool,
 }
 
+#[derive(Clone, Copy, Default)]
+struct WirelessAccessPoint {
+    range: i64,
+    drain: i64,
+    forge_units: bool,
+}
+
 struct Priority {
     value: i32,
     text: String,
@@ -178,12 +257,7 @@ impl Priority {
             return Click::Consumed;
         }
         self.value = value;
-        let mut packet = Writer::new();
-        packet.varint(window);
-        packet.string("setPriority");
-        packet.bool(true);
-        packet.string(&value.to_string());
-        Click::Send("ae2:gui_action", packet.data)
+        gui_action(window, "setPriority", &value.to_string())
     }
 
     fn input(&mut self, input: &str, window: i32) -> Click {
@@ -272,34 +346,132 @@ fn editable_priority(text: &str) -> bool {
 }
 
 enum Contents {
-    Drive,
+    Storage,
+    WirelessAccessPoint(WirelessAccessPoint),
     Condenser(Condenser),
     Spatial(Spatial),
+    SpatialAnchor(SpatialAnchor),
+    VibrationChamber(VibrationChamber),
+    Processing(Processing),
+    NetworkTool { facade_mode: bool },
+    QuartzKnife(QuartzKnife),
     Priority(Priority),
 }
 
 pub(in crate::game) struct State {
     kind: Kind,
     contents: Contents,
+    host_slot: Option<usize>,
 }
 
 impl State {
+    pub(super) fn contains_extension(&self, point: (f32, f32)) -> bool {
+        match &self.contents {
+            Contents::WirelessAccessPoint(_) => contains(WIRELESS_PANEL, point),
+            Contents::SpatialAnchor(data) => data.contains_extension(point),
+            Contents::VibrationChamber(data) => data.contains_extension(point),
+            _ => false,
+        }
+    }
+
     pub(super) fn open(kind: Kind, extra: &[u8]) -> Option<Self> {
         let contents = match kind {
-            Kind::Drive => Contents::Drive,
+            Kind::Drive | Kind::MeChest | Kind::SkyChest | Kind::QuantumLinkChamber => {
+                Contents::Storage
+            }
+            Kind::WirelessAccessPoint => {
+                Contents::WirelessAccessPoint(WirelessAccessPoint::default())
+            }
             Kind::Condenser => Contents::Condenser(Condenser::default()),
             Kind::SpatialIo => Contents::Spatial(Spatial::default()),
+            Kind::SpatialAnchor => Contents::SpatialAnchor(SpatialAnchor::default()),
+            Kind::VibrationChamber => Contents::VibrationChamber(VibrationChamber::default()),
+            Kind::Processing(kind) => Contents::Processing(Processing::new(kind)),
+            Kind::NetworkTool => Contents::NetworkTool { facade_mode: false },
+            Kind::QuartzKnife => Contents::QuartzKnife(QuartzKnife::default()),
             Kind::Priority => Contents::Priority(Priority::from_open_data(extra).ok()?),
         };
-        Some(Self { kind, contents })
+        let host_slot = if matches!(kind, Kind::NetworkTool | Kind::QuartzKnife) {
+            Some(inventory_locator_slot(extra)?)
+        } else {
+            None
+        };
+        Some(Self {
+            kind,
+            contents,
+            host_slot,
+        })
     }
 
     pub(super) fn kind(&self) -> Kind {
         self.kind
     }
 
+    pub(super) fn with_toolbox(mut self, slot: Option<usize>) -> Self {
+        match &mut self.contents {
+            Contents::VibrationChamber(data) => data.initialize_toolbox(slot),
+            Contents::Processing(data) => data.initialize_toolbox(slot),
+            _ => {}
+        }
+        self
+    }
+
+    pub(super) fn vibration_chamber(&self) -> Option<&VibrationChamber> {
+        match &self.contents {
+            Contents::VibrationChamber(data) => Some(data),
+            _ => None,
+        }
+    }
+
+    pub(super) fn processing(&self) -> Option<&Processing> {
+        match &self.contents {
+            Contents::Processing(data) => Some(data),
+            _ => None,
+        }
+    }
+
+    pub(super) fn slot_count(&self) -> usize {
+        match &self.contents {
+            Contents::VibrationChamber(data) => data.slot_count(),
+            Contents::Processing(data) => data.slot_count(),
+            _ => self.kind.own_slots(),
+        }
+    }
+
+    pub(super) fn sync_contents_count(&mut self, count: usize) -> Option<usize> {
+        match &mut self.contents {
+            Contents::VibrationChamber(data) => data.sync_contents_count(count),
+            Contents::Processing(data) => data.sync_contents_count(count),
+            _ => None,
+        }
+    }
+
+    pub(super) fn set_toolbox_slot(&mut self, slot: Option<usize>) {
+        match &mut self.contents {
+            Contents::VibrationChamber(data) => data.set_toolbox_slot(slot),
+            Contents::Processing(data) => data.set_toolbox_slot(slot),
+            _ => {}
+        }
+    }
+
+    pub(super) fn slot_locked(&self, internal: usize) -> bool {
+        if self.host_slot == Some(if internal == 504 { 40 } else { internal }) {
+            return true;
+        }
+        match &self.contents {
+            Contents::VibrationChamber(data) => data.slot_locked(internal),
+            Contents::Processing(data) => data.slot_locked(internal),
+            _ => false,
+        }
+    }
+
     pub(super) fn size(&self) -> (f32, f32) {
-        (176.0, self.kind.assets().3)
+        let width = if self.kind == Kind::SpatialAnchor {
+            195.0
+        } else {
+            176.0
+        };
+        (width, self.kind.assets().3)
     }
 
     pub(super) fn slot_position(&self, slot: usize) -> Option<(f32, f32)> {
@@ -323,10 +495,25 @@ impl State {
                         71.0 + (index % 2) as f32 * 18.0,
                         14.0 + (index / 2) as f32 * 18.0,
                     )),
+                    Kind::MeChest | Kind::QuantumLinkChamber if index == 0 => Some((80.0, 37.0)),
+                    Kind::SkyChest if index < self.kind.own_slots() => Some((
+                        8.0 + (index % 9) as f32 * 18.0,
+                        18.0 + (index / 9) as f32 * 18.0,
+                    )),
+                    Kind::WirelessAccessPoint => [(80.0, 47.0), (179.0, 6.0), (179.0, 64.0)]
+                        .get(index)
+                        .copied(),
                     Kind::Condenser => [(51.0, 52.0), (105.0, 52.0), (101.0, 26.0)]
                         .get(index)
                         .copied(),
                     Kind::SpatialIo => [(52.0, 48.0), (113.0, 48.0)].get(index).copied(),
+                    Kind::VibrationChamber => self.vibration_chamber()?.slot_position(index),
+                    Kind::Processing(_) => self.processing()?.slot_position(index),
+                    Kind::NetworkTool if index < self.kind.own_slots() => Some((
+                        62.0 + (index % 3) as f32 * 18.0,
+                        19.0 + (index / 3) as f32 * 18.0,
+                    )),
+                    Kind::QuartzKnife => [(94.0, 44.0), (134.0, 44.0)].get(index).copied(),
                     _ => None,
                 }
             }
@@ -340,7 +527,12 @@ impl State {
         channel: &str,
         bytes: &[u8],
     ) -> Result<bool> {
-        if channel != GUI_SYNC || matches!(self.kind, Kind::Drive | Kind::Priority) {
+        if channel != GUI_SYNC
+            || matches!(
+                &self.contents,
+                Contents::Storage | Contents::Priority(_) | Contents::QuartzKnife(_)
+            )
+        {
             return Ok(false);
         }
         let mut reader = Reader::new(bytes);
@@ -352,6 +544,21 @@ impl State {
         no_trailing(&reader)?;
 
         match &mut self.contents {
+            Contents::WirelessAccessPoint(data) => {
+                let mut next = *data;
+                while let Some(field) = sync_field(&mut fields)? {
+                    match field {
+                        1 => next.range = fields.i64()?,
+                        2 => next.drain = fields.i64()?,
+                        _ => {
+                            return Err(Error::new(format!(
+                                "unknown AE2 wireless access point field {field}"
+                            )));
+                        }
+                    }
+                }
+                *data = next;
+            }
             Contents::Condenser(data) => {
                 let mut next = *data;
                 while let Some(field) = sync_field(&mut fields)? {
@@ -384,6 +591,21 @@ impl State {
                 }
                 *data = next;
             }
+            Contents::SpatialAnchor(data) => data.apply_sync(&mut fields)?,
+            Contents::VibrationChamber(data) => data.apply_sync(&mut fields)?,
+            Contents::Processing(data) => data.apply_sync(&mut fields)?,
+            Contents::NetworkTool { facade_mode } => {
+                let mut next = *facade_mode;
+                while let Some(field) = sync_field(&mut fields)? {
+                    if field != 1 {
+                        return Err(Error::new(format!(
+                            "unknown AE2 network tool field {field}"
+                        )));
+                    }
+                    next = fields.bool()?;
+                }
+                *facade_mode = next;
+            }
             _ => return Ok(false),
         }
         Ok(true)
@@ -391,7 +613,18 @@ impl State {
 
     pub(super) fn status(&self) -> Value {
         match &self.contents {
-            Contents::Drive => json!({ "cell_slots": self.kind.own_slots() }),
+            Contents::Storage if self.kind == Kind::SkyChest => {
+                json!({ "slots": self.kind.own_slots() })
+            }
+            Contents::Storage if self.kind == Kind::QuantumLinkChamber => {
+                json!({ "singularity_slots": self.kind.own_slots() })
+            }
+            Contents::Storage => json!({ "cell_slots": self.kind.own_slots() }),
+            Contents::WirelessAccessPoint(data) => json!({
+                "range_x10": data.range,
+                "drain_x100": data.drain,
+                "display_unit": if data.forge_units { "FE" } else { "AE" }
+            }),
             Contents::Condenser(data) => json!({
                 "required_energy": data.required,
                 "stored_power": data.stored,
@@ -405,16 +638,32 @@ impl State {
                 "region": data.size
             }),
             Contents::Priority(data) => json!({ "priority": data.value }),
+            Contents::SpatialAnchor(data) => data.status(),
+            Contents::VibrationChamber(data) => data.status(),
+            Contents::Processing(data) => data.status(),
+            Contents::NetworkTool { facade_mode } => json!({
+                "host_slot": self.host_slot,
+                "facade_mode": facade_mode,
+            }),
+            Contents::QuartzKnife(data) => json!({
+                "host_slot": self.host_slot,
+                "name": data.name,
+            }),
         }
     }
 
     pub(super) fn focused(&self) -> bool {
-        matches!(&self.contents, Contents::Priority(priority) if priority.focused)
+        match &self.contents {
+            Contents::Priority(data) => data.focused,
+            Contents::QuartzKnife(data) => data.focused,
+            _ => false,
+        }
     }
 
     pub(super) fn input(&mut self, text: &str, window: i32) -> Click {
         match &mut self.contents {
             Contents::Priority(priority) if priority.focused => priority.input(text, window),
+            Contents::QuartzKnife(data) if data.focused => data.input(text, window),
             _ => Click::Ignored,
         }
     }
@@ -422,6 +671,7 @@ impl State {
     pub(super) fn key(&mut self, key: KeyCode, control: bool, window: i32) -> Click {
         match &mut self.contents {
             Contents::Priority(priority) if priority.focused => priority.key(key, control, window),
+            Contents::QuartzKnife(data) if data.focused => data.key(key, control, window),
             _ => Click::Ignored,
         }
     }
@@ -434,17 +684,27 @@ impl State {
         window: i32,
     ) -> Click {
         match &mut self.contents {
-            Contents::Drive if button == 0 && contains(TAB, point) => switch(Some(PRIORITY_ID)),
+            Contents::Storage
+                if matches!(self.kind, Kind::Drive | Kind::MeChest)
+                    && button == 0
+                    && contains(TAB, point) =>
+            {
+                switch(Some(PRIORITY_ID))
+            }
             Contents::Condenser(_) if button <= 1 && contains(MODE, point) => {
-                let mut packet = Writer::new();
-                packet.string("condenser_output");
-                packet.bool(button == 1);
-                Click::Send("ae2:config_button", packet.data)
+                config_button("condenser_output", button == 1)
             }
             Contents::Spatial(data) if button <= 1 && contains(UNIT, point) => {
                 data.forge_units = !data.forge_units;
                 Click::Consumed
             }
+            Contents::WirelessAccessPoint(data) if button <= 1 && contains(UNIT, point) => {
+                data.forge_units = !data.forge_units;
+                Click::Consumed
+            }
+            Contents::SpatialAnchor(data) => data.click(point, button),
+            Contents::VibrationChamber(data) => data.click(point, button),
+            Contents::QuartzKnife(data) => data.click(point, button),
             Contents::Priority(priority) if button == 0 => {
                 if contains(TAB, point) {
                     return switch(None);
@@ -474,7 +734,7 @@ impl State {
             enabled: true,
         };
         match self.kind {
-            Kind::Drive => vec![node(
+            Kind::Drive | Kind::MeChest => vec![node(
                 "ae2-open-priority",
                 "Priority".into(),
                 WidgetKind::Button,
@@ -491,6 +751,41 @@ impl State {
                 "Energy units".into(),
                 WidgetKind::Button,
                 UNIT,
+            )],
+            Kind::WirelessAccessPoint => vec![node(
+                "ae2-wireless-units",
+                "Energy units".into(),
+                WidgetKind::Button,
+                UNIT,
+            )],
+            Kind::SpatialAnchor => vec![
+                node(
+                    "ae2-anchor-units",
+                    "Energy units".into(),
+                    WidgetKind::Button,
+                    UNIT,
+                ),
+                node(
+                    "ae2-anchor-overlay",
+                    "Overlay Mode".into(),
+                    WidgetKind::Button,
+                    SpatialAnchor::OVERLAY,
+                ),
+            ],
+            Kind::VibrationChamber => vec![node(
+                "ae2-vibration-units",
+                "Energy units".into(),
+                WidgetKind::Button,
+                UNIT,
+            )],
+            Kind::SkyChest | Kind::QuantumLinkChamber | Kind::Processing(_) | Kind::NetworkTool => {
+                Vec::new()
+            }
+            Kind::QuartzKnife => vec![node(
+                "ae2-quartz-knife-name",
+                "Name".into(),
+                WidgetKind::Field,
+                NAME_FIELD,
             )],
             Kind::Priority => {
                 let mut nodes = vec![
@@ -529,23 +824,32 @@ impl State {
         let (sprite, title_key, fallback, height) = self.kind.assets();
         let size = self.size();
         if !draw_texture(batch, atlas, sprite, origin, [0.0, 0.0, size.0, size.1]) {
-            batch.fill(atlas, ox, oy, size.0, size.1, 0xff515151);
-            batch.fill(
-                atlas,
-                ox + 1.0,
-                oy + 1.0,
-                size.0 - 2.0,
-                size.1 - 2.0,
-                0xffc6c6c6,
-            );
-            if self.kind.has_inventory() {
-                for slot in (0..36).chain(300..300 + self.kind.own_slots()) {
-                    if let Some((x, y)) = self.slot_position(slot) {
-                        batch.fill(atlas, ox + x - 1.0, oy + y - 1.0, 18.0, 18.0, 0xffeeeeee);
-                        batch.fill(atlas, ox + x - 1.0, oy + y - 1.0, 17.0, 17.0, 0xff555555);
-                        batch.fill(atlas, ox + x, oy + y, 16.0, 16.0, 0xff8b8b8b);
-                    }
+            let finish = if self.kind == Kind::SkyChest {
+                0xffb9c2af
+            } else {
+                0xffc6c6c6
+            };
+            recessed_panel(batch, atlas, [ox, oy, size.0, size.1], finish);
+            let own_slots = if matches!(self.kind, Kind::Processing(_)) {
+                self.slot_count()
+            } else {
+                self.kind.own_slots()
+            };
+            for slot in (0..36).chain(300..300 + own_slots) {
+                if let Some((x, y)) = self.slot_position(slot)
+                    && x < size.0
+                {
+                    slot_frame(batch, atlas, ox + x, oy + y);
                 }
+            }
+        }
+        if self.kind == Kind::WirelessAccessPoint {
+            let [x, y, w, h] = WIRELESS_PANEL;
+            if !draw_texture(batch, atlas, sprite, (ox + x, oy + y), [203.0, 0.0, w, h]) {
+                recessed_panel(batch, atlas, [ox + x, oy + y, w, h], 0xffc6c6c6);
+                slot_frame(batch, atlas, ox + 179.0, oy + 6.0);
+                slot_frame(batch, atlas, ox + 179.0, oy + 64.0);
+                batch.text(atlas, "↓", ox + x + 12.0, oy + 41.0, INK, false);
             }
         }
         let name =
@@ -554,13 +858,44 @@ impl State {
             } else {
                 title.to_string()
             };
-        line(batch, atlas, origin, 8.0, 6.0, &name);
+        let title_y = if self.kind == Kind::WirelessAccessPoint {
+            7.0
+        } else {
+            6.0
+        };
+        let ink = if self.kind == Kind::SkyChest {
+            0xff545e57
+        } else {
+            INK
+        };
+        panel_line(batch, atlas, origin, (8.0, title_y), &name, ink);
         if self.kind.has_inventory() {
-            line(batch, atlas, origin, 8.0, height - 95.0, inventory);
+            panel_line(batch, atlas, origin, (8.0, height - 95.0), inventory, ink);
         }
 
         match &self.contents {
-            Contents::Drive => button_icon(batch, atlas, origin, TAB, ([144.0, 64.0], "P")),
+            Contents::Storage => {
+                if matches!(self.kind, Kind::Drive | Kind::MeChest) {
+                    button_icon(batch, atlas, origin, TAB, ([144.0, 64.0], "P"));
+                }
+            }
+            Contents::WirelessAccessPoint(data) => {
+                if data.range > 0 {
+                    let range = (data.range as f64 / 10.0).to_string();
+                    let power = format!("{}/t", format_power(data.drain, data.forge_units));
+                    for (key, fallback, value, y) in [
+                        ("gui.ae2.WirelessRange", "Range: %s m", range, 20.0),
+                        ("gui.ae2.PowerUsageRate", "Energy Usage: %s", power, 32.0),
+                    ] {
+                        let text =
+                            format_translation(&translate(key, fallback), &[Text::literal(value)])
+                                .plain();
+                        let x = (88.0 - HudBatch::text_width(atlas, &text) * 0.5).max(7.0);
+                        line(batch, atlas, origin, x, y, &text);
+                    }
+                }
+                power_button(batch, atlas, origin, data.forge_units);
+            }
             Contents::Condenser(data) => {
                 let fraction = if data.required > 0 {
                     (data.stored as f64 / data.required as f64).clamp(0.0, 1.0) as f32
@@ -628,75 +963,25 @@ impl State {
                     translate("gui.ae2.SCSInvalid", "SCS Size: Invalid")
                 };
                 line(batch, atlas, origin, 13.0, 93.0, &size);
-                button_icon(
-                    batch,
-                    atlas,
-                    origin,
-                    UNIT,
-                    if data.forge_units {
-                        ([64.0, 160.0], "FE")
-                    } else {
-                        ([0.0, 160.0], "AE")
-                    },
-                );
+                power_button(batch, atlas, origin, data.forge_units);
             }
+            Contents::SpatialAnchor(data) => data.draw(batch, atlas, origin, &translate),
+            Contents::VibrationChamber(data) => data.draw_panels(batch, atlas, origin),
+            Contents::Processing(_) | Contents::NetworkTool { .. } => {}
+            Contents::QuartzKnife(data) => data.draw(batch, atlas, origin),
             Contents::Priority(priority) => {
                 button_icon(batch, atlas, origin, TAB, ([96.0, 16.0], "<"));
                 for (rect, delta) in step_buttons(alternate) {
                     button_label(batch, atlas, origin, rect, &format!("{delta:+}"));
                 }
-                let [x, y, w, h] = PRIORITY_FIELD;
-                batch.fill(
+                text_field(
+                    batch,
                     atlas,
-                    ox + x,
-                    oy + y,
-                    w,
-                    h,
-                    if priority.focused {
-                        0xffeeeeee
-                    } else {
-                        0xff777777
-                    },
-                );
-                batch.fill(
-                    atlas,
-                    ox + x + 1.0,
-                    oy + y + 1.0,
-                    w - 2.0,
-                    h - 2.0,
-                    0xff242424,
-                );
-                let text = &priority.text;
-                let visible = batch.vertices.len();
-                if priority.replace {
-                    let width = HudBatch::text_width(atlas, text);
-                    batch.fill(
-                        atlas,
-                        ox + x + 3.0,
-                        oy + y + 2.0,
-                        width,
-                        h - 4.0,
-                        0xff385989,
-                    );
-                }
-                batch.text(atlas, text, ox + x + 3.0, oy + y + 2.0, 0xffeeeeee, false);
-                if priority.focused && !priority.replace {
-                    let cursor = HudBatch::text_width(atlas, &text[..priority.cursor]);
-                    batch.fill(
-                        atlas,
-                        ox + x + 3.0 + cursor,
-                        oy + y + 2.0,
-                        1.0,
-                        h - 4.0,
-                        0xffeeeeee,
-                    );
-                }
-                batch.clip_since(
-                    visible,
-                    ox + x + 1.0,
-                    oy + y + 1.0,
-                    ox + x + w - 1.0,
-                    oy + y + h - 1.0,
+                    origin,
+                    PRIORITY_FIELD,
+                    &priority.text,
+                    priority.focused.then_some(priority.cursor),
+                    priority.replace,
                 );
                 for (key, fallback, y) in [
                     (
@@ -715,9 +1000,33 @@ impl State {
             }
         }
     }
+
+    pub(super) fn draw_machine_contents(
+        &self,
+        batch: &mut HudBatch,
+        atlas: &HudAtlas,
+        origin: (f32, f32),
+        slots: &[Option<ItemStack>],
+    ) {
+        if let Some(chamber) = self.vibration_chamber() {
+            chamber.draw_fuel(batch, atlas, origin, slots);
+        } else if let Some(processing) = self.processing() {
+            processing.draw(batch, atlas, origin, slots);
+        } else if self.kind == Kind::QuantumLinkChamber
+            && slots.first().is_some_and(Option::is_none)
+        {
+            draw_texture(
+                batch,
+                atlas,
+                "ae2:guis/states",
+                (origin.0 + 80.0, origin.1 + 37.0),
+                [240.0, 160.0, 16.0, 16.0],
+            );
+        }
+    }
 }
 
-fn sync_field(reader: &mut Reader<'_>) -> Result<Option<i16>> {
+pub(super) fn sync_field(reader: &mut Reader<'_>) -> Result<Option<i16>> {
     let field = reader.i16()?;
     if field == -1 {
         // AE2 writes a VarInt(-1) after its fixed-width field indices.
@@ -739,7 +1048,7 @@ fn no_trailing(reader: &Reader<'_>) -> Result<()> {
     }
 }
 
-fn format_power(raw: i64, forge_units: bool) -> String {
+pub(super) fn format_power(raw: i64, forge_units: bool) -> String {
     let mut amount = raw as f64 / if forge_units { 50.0 } else { 100.0 };
     let mut prefix = "";
     for next in ["k", "M", "G", "T", "P", "E"] {
@@ -755,6 +1064,22 @@ fn format_power(raw: i64, forge_units: bool) -> String {
         number.trim_end_matches('0').trim_end_matches('.'),
         if forge_units { "FE" } else { "AE" }
     )
+}
+
+pub(super) fn config_button(setting: &str, backwards: bool) -> Click {
+    let mut packet = Writer::new();
+    packet.string(setting);
+    packet.bool(backwards);
+    Click::Send("ae2:config_button", packet.data)
+}
+
+pub(super) fn gui_action(window: i32, name: &str, json_value: &str) -> Click {
+    let mut packet = Writer::new();
+    packet.varint(window);
+    packet.string(name);
+    packet.bool(true);
+    packet.string(json_value);
+    Click::Send("ae2:gui_action", packet.data)
 }
 
 fn switch(target: Option<&str>) -> Click {
@@ -780,14 +1105,93 @@ fn step_buttons(alternate: bool) -> impl Iterator<Item = ([f32; 4], i32)> {
         })
 }
 
-fn contains([x, y, w, h]: [f32; 4], (px, py): (f32, f32)) -> bool {
+pub(super) fn contains([x, y, w, h]: [f32; 4], (px, py): (f32, f32)) -> bool {
     x <= px && px < x + w && y <= py && py < y + h
 }
 
 fn line(batch: &mut HudBatch, atlas: &HudAtlas, (ox, oy): (f32, f32), x: f32, y: f32, text: &str) {
+    panel_line(batch, atlas, (ox, oy), (x, y), text, INK);
+}
+
+fn panel_line(
+    batch: &mut HudBatch,
+    atlas: &HudAtlas,
+    (ox, oy): (f32, f32),
+    (x, y): (f32, f32),
+    text: &str,
+    color: u32,
+) {
     let first = batch.vertices.len();
-    batch.text(atlas, text, ox + x, oy + y, INK, false);
+    batch.text(atlas, text, ox + x, oy + y, color, false);
     batch.clip_since(first, ox + x, oy + y, ox + 169.0, oy + y + 10.0);
+}
+
+pub(super) fn recessed_panel(
+    batch: &mut HudBatch,
+    atlas: &HudAtlas,
+    [x, y, w, h]: [f32; 4],
+    color: u32,
+) {
+    batch.fill(atlas, x, y, w, h, 0xff515151);
+    batch.fill(atlas, x + 1.0, y + 1.0, w - 2.0, h - 2.0, color);
+}
+
+pub(super) fn slot_frame(batch: &mut HudBatch, atlas: &HudAtlas, x: f32, y: f32) {
+    batch.fill(atlas, x - 1.0, y - 1.0, 18.0, 18.0, 0xffeeeeee);
+    batch.fill(atlas, x - 1.0, y - 1.0, 17.0, 17.0, 0xff555555);
+    batch.fill(atlas, x, y, 16.0, 16.0, 0xff8b8b8b);
+}
+
+pub(super) fn text_field(
+    batch: &mut HudBatch,
+    atlas: &HudAtlas,
+    (ox, oy): (f32, f32),
+    [rx, ry, w, h]: [f32; 4],
+    text: &str,
+    cursor: Option<usize>,
+    select_all: bool,
+) {
+    let (x, y) = (ox + rx, oy + ry);
+    let border = if cursor.is_some() {
+        0xffeeeeee
+    } else {
+        0xff777777
+    };
+    batch.fill(atlas, x, y, w, h, border);
+    batch.fill(atlas, x + 1.0, y + 1.0, w - 2.0, h - 2.0, 0xff242424);
+    let first = batch.vertices.len();
+    let cursor_width = cursor.map_or(0.0, |cursor| HudBatch::text_width(atlas, &text[..cursor]));
+    let text_x = x + 3.0 - (cursor_width - (w - 6.0)).max(0.0);
+    if select_all {
+        let width = HudBatch::text_width(atlas, text);
+        batch.fill(atlas, text_x, y + 2.0, width, h - 4.0, 0xff385989);
+    }
+    batch.text(atlas, text, text_x, y + 2.0, 0xffeeeeee, false);
+    if cursor.is_some() && !select_all {
+        batch.fill(
+            atlas,
+            text_x + cursor_width,
+            y + 2.0,
+            1.0,
+            h - 4.0,
+            0xffeeeeee,
+        );
+    }
+    batch.clip_since(first, x + 1.0, y + 1.0, x + w - 1.0, y + h - 1.0);
+}
+
+pub(super) fn power_button(
+    batch: &mut HudBatch,
+    atlas: &HudAtlas,
+    origin: (f32, f32),
+    forge_units: bool,
+) {
+    let icon = if forge_units {
+        ([64.0, 160.0], "FE")
+    } else {
+        ([0.0, 160.0], "AE")
+    };
+    button_icon(batch, atlas, origin, UNIT, icon);
 }
 
 fn button_label(
@@ -810,7 +1214,7 @@ fn button_label(
     );
 }
 
-fn button_icon(
+pub(super) fn button_icon(
     batch: &mut HudBatch,
     atlas: &HudAtlas,
     (ox, oy): (f32, f32),
@@ -842,7 +1246,7 @@ fn button_frame(
     batch.fill(atlas, x + 1.0, y + 1.0, w - 2.0, h - 2.0, 0xffdddddd);
 }
 
-fn draw_texture(
+pub(super) fn draw_texture(
     batch: &mut HudBatch,
     atlas: &HudAtlas,
     sprite: &str,
@@ -865,6 +1269,88 @@ fn draw_texture(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ae2_spatial_anchor_syncs_all_counters_and_sends_overlay_rotation() {
+        let mut state = State::open(Kind::SpatialAnchor, &[]).unwrap();
+        let mut fields = Writer::new();
+        fields.i16(0);
+        fields.i64(4_294_967_400);
+        for (field, value) in [(1, 17), (10, 2), (11, 32), (20, 3), (21, 47)] {
+            fields.i16(field);
+            fields.i32(value);
+        }
+        fields.i16(2);
+        fields.i16(0); // YesNo.YES.
+        fields.varint(-1);
+        assert!(
+            state
+                .apply_payload(19, GUI_SYNC, &framed(19, fields))
+                .unwrap()
+        );
+        let status = state.status();
+        assert_eq!(status["power"], 4_294_967_400_i64);
+        assert_eq!(status["loaded_chunks"], 17);
+        assert_eq!(status["network_loaded_worlds"], 2);
+        assert_eq!(status["network_loaded_chunks"], 32);
+        assert_eq!(status["network_worlds"], 3);
+        assert_eq!(status["network_chunks"], 47);
+        assert_eq!(status["overlay"], true);
+        let Click::Send("ae2:config_button", payload) = state.click((-10.0, 31.0), 1, false, 19)
+        else {
+            panic!("expected overlay button packet");
+        };
+        let mut packet = Reader::new(&payload);
+        assert_eq!(packet.string(40).unwrap(), "overlay_mode");
+        assert!(packet.bool().unwrap());
+        assert_eq!(packet.remaining(), 0);
+        assert_eq!(state.status()["overlay"], true);
+        assert!(matches!(
+            state.click((-10.0, 12.0), 0, false, 19),
+            Click::Consumed
+        ));
+        assert_eq!(state.status()["display_unit"], "FE");
+
+        let mut invalid = Writer::new();
+        invalid.i16(1);
+        invalid.i32(6);
+        invalid.i16(2);
+        invalid.i16(2); // UNDECIDED is not in OVERLAY_MODE's allowed values.
+        invalid.varint(-1);
+        assert!(
+            state
+                .apply_payload(19, GUI_SYNC, &framed(19, invalid))
+                .is_err()
+        );
+        assert_eq!(state.status()["loaded_chunks"], 17);
+    }
+
+    #[test]
+    fn ae2_vibration_chamber_syncs_inherited_enums_burn_percentage_and_fractional_rate() {
+        let mut state = State::open(Kind::VibrationChamber, &[]).unwrap();
+        let mut fields = Writer::new();
+        for (field, ordinal) in [(0, 0), (1, 0), (5, 1), (6, 0)] {
+            fields.i16(field);
+            fields.i16(ordinal);
+        }
+        fields.i16(2);
+        fields.f64(3.125);
+        fields.i16(3);
+        fields.i32(67);
+        fields.varint(-1);
+        let packet = framed(39, fields);
+        assert!(!state.apply_payload(38, GUI_SYNC, &packet).unwrap());
+        assert_eq!(state.status()["burn_percent"], 0);
+        assert!(state.apply_payload(39, GUI_SYNC, &packet).unwrap());
+        assert_eq!(state.status()["fuel_ticks_per_tick"], 3.125);
+        assert_eq!(state.status()["burn_percent"], 67);
+        assert!(
+            state
+                .apply_payload(39, GUI_SYNC, &packet[..packet.len() - 1])
+                .is_err()
+        );
+        assert_eq!(state.status()["burn_percent"], 67);
+    }
 
     fn framed(window: i32, fields: Writer) -> Vec<u8> {
         let mut packet = Writer::new();
@@ -902,6 +1388,79 @@ mod tests {
         assert_eq!(condenser.slot_position(302), Some((101.0, 26.0)));
         assert_eq!(spatial.slot_position(301), Some((113.0, 48.0)));
         assert_eq!(spatial.slot_position(302), None);
+    }
+
+    #[test]
+    fn me_chest_and_sky_chest_share_inventory_coordinates_without_sharing_controls() {
+        let mut me = State::open(Kind::MeChest, &[]).unwrap();
+        let mut sky = State::open(Kind::SkyChest, &[]).unwrap();
+        assert_eq!(me.slot_position(300), Some((80.0, 37.0)));
+        assert!(me.slot_position(301).is_none());
+        assert_eq!(sky.slot_position(300), Some((8.0, 18.0)));
+        assert_eq!(sky.slot_position(308), Some((152.0, 18.0)));
+        assert_eq!(sky.slot_position(309), Some((8.0, 36.0)));
+        assert_eq!(sky.slot_position(335), Some((152.0, 72.0)));
+        assert!(sky.slot_position(336).is_none());
+        assert_eq!(sky.slot_position(9), Some((8.0, 103.0)));
+        assert!(matches!(
+            sky.click((160.0, 5.0), 0, false, 41),
+            Click::Ignored
+        ));
+        let Click::Send(SWITCH_GUI, packet) = me.click((160.0, 5.0), 0, false, 41) else {
+            panic!("ME Chest priority control");
+        };
+        let mut reader = Reader::new(&packet);
+        assert!(reader.bool().unwrap());
+        assert_eq!(reader.string(32).unwrap(), PRIORITY_ID);
+        assert_eq!(reader.remaining(), 0);
+    }
+
+    #[test]
+    fn wireless_access_point_applies_64_bit_sync_and_keeps_link_slots_server_owned() {
+        let mut state = State::open(Kind::WirelessAccessPoint, &[]).unwrap();
+        assert!(state.contains_extension((190.0, 45.0)));
+        assert!(!state.contains_extension((205.0, 45.0)));
+        assert_eq!(state.slot_position(300), Some((80.0, 47.0)));
+        assert_eq!(state.slot_position(301), Some((179.0, 6.0)));
+        assert_eq!(state.slot_position(302), Some((179.0, 64.0)));
+        assert!(matches!(
+            state.click((180.0, 10.0), 0, false, 18),
+            Click::Ignored
+        ));
+        assert!(matches!(
+            state.click((180.0, 68.0), 0, false, 18),
+            Click::Ignored
+        ));
+
+        let mut fields = Writer::new();
+        fields.i16(1);
+        fields.i64(298);
+        fields.i16(2);
+        fields.i64(4_000_000_000);
+        fields.varint(-1);
+        let packet = framed(18, fields);
+        assert!(!state.apply_payload(19, GUI_SYNC, &packet).unwrap());
+        assert!(state.apply_payload(18, GUI_SYNC, &packet).unwrap());
+        assert_eq!(
+            state.status(),
+            json!({"range_x10": 298, "drain_x100": 4_000_000_000_i64, "display_unit": "AE"})
+        );
+
+        let mut delta = Writer::new();
+        delta.i16(1);
+        delta.i64(409);
+        delta.varint(-1);
+        assert!(
+            state
+                .apply_payload(18, GUI_SYNC, &framed(18, delta))
+                .unwrap()
+        );
+        assert_eq!(state.status()["drain_x100"], json!(4_000_000_000_i64));
+        assert!(matches!(
+            state.click((-14.0, 8.0), 0, false, 18),
+            Click::Consumed
+        ));
+        assert_eq!(state.status()["display_unit"], "FE");
     }
 
     #[test]

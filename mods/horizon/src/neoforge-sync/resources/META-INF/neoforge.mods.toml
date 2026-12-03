@@ -1,0 +1,12 @@
+# Server-only helper: sends the Horizon client recipe data, recipe-picking orders and item
+# metadata (docs/horizon-sync-protocol.md). No registry entries; Java clients are unaffected.
+modLoader = "javafml"
+loaderVersion = "[4,)"
+license = "Apache-2.0"
+
+[[mods]]
+modId = "horizon_sync"
+version = "1.0.0"
+displayName = "Horizon Sync"
+description = "Server-side data feed for the Horizon client (recipes, recipe orders, item metadata)."
+displayTest = "IGNORE_SERVER_VERSION"

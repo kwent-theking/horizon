@@ -76,7 +76,7 @@ impl Variant {
 }
 
 /// AE2 wraps its host locator with the codec's fully qualified class name.
-fn inventory_locator_slot(extra: &[u8]) -> Option<usize> {
+pub(super) fn inventory_locator_slot(extra: &[u8]) -> Option<usize> {
     let mut reader = Reader::new(extra);
     if reader.string(256).ok()? != "appeng.menu.locator.InventoryItemLocator" {
         return None;
@@ -85,7 +85,7 @@ fn inventory_locator_slot(extra: &[u8]) -> Option<usize> {
     (slot < 36 || slot == 40).then_some(slot)
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub(super) struct Key {
     pub(super) name: String,
     pub(super) resource: String,
@@ -160,6 +160,12 @@ pub(in crate::game) struct State {
     decode_errors: usize,
     type_filters_open: bool,
     scrollbar_dragging: bool,
+    embedded: bool,
+    pattern_terminal: bool,
+    pub(super) encoding_mode: i16,
+    pub(super) substitute: bool,
+    pub(super) substitute_fluids: bool,
+    pub(super) stonecutting_recipe: Option<String>,
 }
 
 #[derive(serde::Serialize)]
@@ -229,6 +235,22 @@ impl State {
         }
     }
 
+    pub(super) fn embedded(variant: Variant, pattern_terminal: bool) -> Self {
+        Self {
+            variant,
+            embedded: true,
+            pattern_terminal,
+            ..Self::default()
+        }
+    }
+
+    pub(super) fn contains_extension(&self, pos: (f32, f32)) -> bool {
+        (0..5).any(|index| self.toolbar_rect(index).is_some_and(|r| in_rect(pos, r)))
+            || (self.type_filters_open
+                && (0..self.key_types.len()).any(|index| in_rect(pos, type_rect(index))))
+            || (self.variant.auto_crafting() && in_rect(pos, CRAFTING_STATUS))
+    }
+
     pub(super) fn slot_count(&self) -> usize {
         self.variant.base_slots() + if self.toolbox { TOOLBOX_SLOTS } else { 0 }
     }
@@ -255,7 +277,7 @@ impl State {
     fn toolbar_rect(&self, index: usize) -> Option<[f32; 4]> {
         let view = self.variant.auto_crafting();
         let types = self.variant.type_filter();
-        if (index == 1 && !view) || (index == 2 && !types) {
+        if (index == 1 && !view) || (index == 2 && !types) || (index == 4 && self.embedded) {
             return None;
         }
         Some(toolbar_rect(
@@ -365,6 +387,10 @@ impl State {
                 trailing(&reader)?;
                 let mut jobs = self.crafting_jobs;
                 let mut key_types = None;
+                let mut mode = self.encoding_mode;
+                let mut substitute = self.substitute;
+                let mut substitute_fluids = self.substitute_fluids;
+                let mut stonecutting_recipe = self.stonecutting_recipe.clone();
                 loop {
                     match fields.i16()? {
                         -1 => break,
@@ -377,9 +403,29 @@ impl State {
                             }
                             key_types = Some(types);
                         }
+                        94 if self.pattern_terminal => {
+                            stonecutting_recipe = if fields.bool()? {
+                                Some(fields.string(32767)?)
+                            } else {
+                                None
+                            };
+                        }
+                        95 if self.pattern_terminal => substitute_fluids = fields.bool()?,
+                        96 if self.pattern_terminal => substitute = fields.bool()?,
+                        97 if self.pattern_terminal => {
+                            mode = fields.i16()?;
+                            if !(0..=3).contains(&mode) {
+                                return Err(Error::new("invalid AE2 pattern encoding mode"));
+                            }
+                        }
                         id => return Err(Error::new(format!("unknown AE2 terminal field {id}"))),
                     }
                 }
+                trailing(&fields)?;
+                self.encoding_mode = mode;
+                self.substitute = substitute;
+                self.substitute_fluids = substitute_fluids;
+                self.stonecutting_recipe = stonecutting_recipe;
                 self.crafting_jobs = jobs;
                 if let Some(key_types) = key_types {
                     self.key_types = key_types;
@@ -818,6 +864,33 @@ impl State {
         Click::Consumed
     }
 
+    pub(super) fn draw_embedded(
+        &self,
+        batch: &mut HudBatch,
+        atlas: &HudAtlas,
+        (ox, oy): (f32, f32),
+        title: &str,
+    ) {
+        for index in 0..self.rows() * COLUMNS {
+            let (x, y) = grid_at(index);
+            recessed(batch, atlas, [ox + x - 1.0, oy + y - 1.0, CELL, CELL]);
+        }
+        recessed(
+            batch,
+            atlas,
+            [
+                ox + SCROLL_X - 1.0,
+                oy + GRID.1 - 1.0,
+                14.0,
+                self.rows() as f32 * CELL,
+            ],
+        );
+        self.draw_widgets(batch, atlas, (ox, oy));
+        let start = batch.vertices.len();
+        batch.text(atlas, title, ox + 8.0, oy + 6.0, TEXT_COLOR, false);
+        batch.clip_since(start, ox + 8.0, oy, ox + SEARCH[0] - 1.0, oy + 17.0);
+    }
+
     pub(super) fn draw(
         &self,
         batch: &mut HudBatch,
@@ -1229,7 +1302,7 @@ fn stack_label(batch: &mut HudBatch, atlas: &HudAtlas, label: &str, x: f32, y: f
     batch.scale_since(start, right, top, 0.5, 0.5);
 }
 
-fn format_count(amount: i64, fluid: bool) -> String {
+pub(super) fn format_count(amount: i64, fluid: bool) -> String {
     let factor = if fluid { 1000 } else { 1 };
     let base = amount / factor;
     for (threshold, suffix) in [(1_000_000_000, "G"), (1_000_000, "M"), (1000, "K")] {

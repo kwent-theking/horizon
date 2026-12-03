@@ -6,7 +6,18 @@
 installs a NeoForge server under .local/neoforge-oracle (once), builds the exporter mod in
 mods/horizon/src/neoforge-oracle, starts the server headless with the given mod jars, and writes every
 block, item, recipe and tag of the mods' namespaces (and the vanilla blocks, for templates) to
-FACTS.json. The jars are the user's own; nothing here is shipped or committed.
+FACTS.json. Only the owner should run export, which compiles Java and starts a server.
+
+The original outline and collision fields contain the EmptyBlockGetter box lists.
+Mod states can also have neighbours: sides is a mask in down, up, north, south,
+west, east order. Each masks entry maps a stone-neighbour mask to a palette row.
+Omitted masks and omitted fields in a row use the original shape. An empty list
+explicitly replaces a shape with empty. The sampled centre state is fixed and
+all other cells are air. A state whose probe throws retains its original shapes
+and records the exception type in neighbour_error.
+Set HORIZON_NEOFORGE_FACTS to the absolute path of the
+export before starting Horizon. Movement uses the live face neighbours (cached
+full cubes count as stone); picking and highlighting use the all-air outline.
 """
 import argparse
 import json
@@ -14,6 +25,7 @@ import os
 import shutil
 import subprocess
 import sys
+import tempfile
 import time
 import urllib.request
 import zipfile
@@ -25,12 +37,13 @@ SOURCE = ROOT / 'mods' / 'horizon' / 'src' / 'neoforge-oracle'
 # ATM10 8.x: Minecraft 1.21.1 on NeoForge 21.1.259 (docs/modpacks.md).
 NEOFORGE = os.environ.get('HORIZON_NEOFORGE', '21.1.259')
 MAVEN = 'https://maven.neoforged.net/releases/net/neoforged/neoforge'
+SERVER_ARGS = 'win_args.txt' if os.name == 'nt' else 'unix_args.txt'
 
 
 def install():
     """The NeoForge server, installed once per version."""
     home = LOCAL / NEOFORGE
-    args = home / f'libraries/net/neoforged/neoforge/{NEOFORGE}/unix_args.txt'
+    args = home / f'libraries/net/neoforged/neoforge/{NEOFORGE}' / SERVER_ARGS
     if args.exists():
         return home
     home.mkdir(parents=True, exist_ok=True)
@@ -114,6 +127,11 @@ def build_bench(home):
     return build(home, ROOT / 'mods/horizon/src/neoforge-bench', 'horizon-bench-neoforge.jar', client_classpath(home))
 
 
+def build_sync(home):
+    """The server-only horizon_sync helper mod (mods/horizon/src/neoforge-sync), against the server."""
+    return build(home, ROOT / 'mods/horizon/src/neoforge-sync', 'horizon-sync.jar')
+
+
 def client_classpath(home):
     libs = home / 'libraries'
     first = [libs / f'net/neoforged/neoforge/{NEOFORGE}/neoforge-{NEOFORGE}-client.jar',
@@ -174,7 +192,7 @@ def instance(name, jars, extra=()):
     run = LOCAL / 'runs' / name
     shutil.rmtree(run, ignore_errors=True)
     (run / 'mods').mkdir(parents=True)
-    (run / 'libraries').symlink_to(home / 'libraries')
+    (run / 'libraries').symlink_to(home / 'libraries', target_is_directory=True)
     (run / 'eula.txt').write_text('eula=true\n')
     (run / 'server.properties').write_text(SERVER_PROPERTIES)
     for jar in [*jars, *extra]:
@@ -184,7 +202,7 @@ def instance(name, jars, extra=()):
 
 def start(home, run, props, log_name='server.log', timeout=900):
     """Runs the server to its end; returns (seconds, the log)."""
-    args = home / f'libraries/net/neoforged/neoforge/{NEOFORGE}/unix_args.txt'
+    args = home / f'libraries/net/neoforged/neoforge/{NEOFORGE}' / SERVER_ARGS
     command = ['java', '-Xmx4G', *[f'-D{k}={v}' for k, v in props.items()], f'@{args}', 'nogui']
     began = time.monotonic()
     with (run / log_name).open('w') as log:
@@ -210,20 +228,35 @@ def mod_ids(jar):
 def export(args):
     jars = sorted(Path(args.jars).glob('*.jar'))
     deps = sorted(Path(args.deps).glob('*.jar')) if args.deps else []
+    if not jars:
+        sys.exit(f'{args.jars}: no mod jars')
     namespaces = args.namespaces or ','.join(i for j in jars for i in mod_ids(j))
     home = install()
     exporter = build(home)
     home, run = instance('export', jars, [*deps, exporter])
     out = Path(args.out).resolve()
-    out.unlink(missing_ok=True)
-    seconds, log = start(home, run, {'horizon.oracle.out': out, 'horizon.oracle.namespaces': namespaces})
-    if not out.exists():
-        tail = '\n'.join(log.splitlines()[-40:])
-        sys.exit(f'the oracle wrote nothing; the end of {run / "server.log"}:\n{tail}')
-    facts = json.loads(out.read_text())
+    out.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=out.parent) as tmp:
+        staged = Path(tmp) / out.name
+        seconds, log = start(home, run, {'horizon.oracle.out': staged, 'horizon.oracle.namespaces': namespaces})
+        try:
+            facts = json.loads(staged.read_text(encoding='utf-8'))
+        except (FileNotFoundError, json.JSONDecodeError) as exc:
+            tail = '\n'.join(log.splitlines()[-40:])
+            sys.exit(f'the oracle export is incomplete ({exc}); the end of {run / "server.log"}:\n{tail}')
+        staged.replace(out)
     mods = sum(1 for b in facts['blocks'] if not b.startswith('minecraft:'))
     print(f'{out}: {mods} mod blocks, {len(facts["items"])} items, {len(facts["recipes"])} recipes '
           f'({namespaces}); server ran {seconds:.1f} s')
+    samples = [state['neighbours'] for block in facts['blocks'].values()
+               for state in block['states'].values() if 'neighbours' in state]
+    added = sum(len(json.dumps(sample, separators=(',', ':'))) + len(',"neighbours":')
+                for sample in samples)
+    print(f'Neighbour shapes: {len(samples)} states, about {added:,} additional JSON bytes')
+    failed = sum('neighbour_error' in state for block in facts['blocks'].values()
+                 for state in block['states'].values())
+    if failed:
+        print(f'Neighbour probes failed for {failed} states; see neighbour_error in the export')
 
 
 def main():

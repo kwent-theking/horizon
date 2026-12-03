@@ -260,6 +260,30 @@ pub(crate) fn skip_patch(r: &mut Reader, depth: u32) -> Result<()> {
     patch(r, &mut Writer::new(), depth)
 }
 
+pub(crate) fn component_bytes(bytes: &[u8], wanted: &str) -> Result<Option<Vec<u8>>> {
+    let mut reader = Reader::new(bytes);
+    let positive = reader.count(65536)?;
+    let negative = reader.count(65536)?;
+    let mut found = None;
+    for _ in 0..positive {
+        let mut header = Reader::new(&bytes[reader.position()..]);
+        let kind = header.varint()?;
+        let start = reader.position() + header.position();
+        typed(&mut reader, &mut Writer::new(), 1)?;
+        let name = crate::translation::server_name(COMPONENT_REGISTRY, kind);
+        if name.as_deref() == Some(wanted) || name_767(kind) == Some(wanted) {
+            found = Some(bytes[start..reader.position()].to_vec());
+        }
+    }
+    for _ in 0..negative {
+        reader.varint()?;
+    }
+    if reader.remaining() != 0 {
+        return Err(Error::new("trailing retained component patch"));
+    }
+    Ok(found)
+}
+
 /// `ItemStack.STREAM_CODEC` (a stack that may not be empty, count first) to
 /// 26.3's `ItemStackTemplate` (the item first).
 pub(crate) fn template(r: &mut Reader, w: &mut Writer) -> Result<()> {
@@ -287,6 +311,7 @@ fn patch(r: &mut Reader, w: &mut Writer, depth: u32) -> Result<()> {
     if depth >= MAX_DEPTH {
         return Err(Error::new("1.21.1 item stacks nested too deep"));
     }
+    let original_start = r.position();
     let positive = r.count(65536)?;
     let negative = r.count(65536)?;
     let mut added = Writer::new();
@@ -308,6 +333,13 @@ fn patch(r: &mut Reader, w: &mut Writer, depth: u32) -> Result<()> {
             }
             None => {}
         }
+    }
+    if depth == 0 && positive + negative > 0 {
+        added.varint(super::component::ORIGINAL_PATCH_767);
+        added.nbt(&horizon_world::nbt::Tag::ByteArray(
+            r.since(original_start).to_vec(),
+        ));
+        kept += 1;
     }
     w.varint(kept);
     w.varint(gone);
@@ -359,8 +391,8 @@ fn ported_mod_component(
     r: &mut Reader<'_>,
 ) -> Result<Option<(i32, horizon_world::nbt::Tag)>> {
     use super::component::{
-        APOTHEOSIS_AFFIX_NAME, APOTHEOSIS_AFFIXES, APOTHEOSIS_RARITY, IRON_AFFINITY_DATA,
-        IRON_SPELL_CONTAINER,
+        APOTHEOSIS_AFFIX_NAME, APOTHEOSIS_AFFIXES, APOTHEOSIS_RARITY, COMPUTERCRAFT_PRINTOUT,
+        IRON_AFFINITY_DATA, IRON_SPELL_CONTAINER,
     };
     use horizon_world::nbt::Tag;
     Ok(Some(match name {
@@ -381,8 +413,61 @@ fn ported_mod_component(
         "apotheosis:affix_name" => (APOTHEOSIS_AFFIX_NAME, r.nbt()?),
         "irons_spellbooks:affinity_data" => (IRON_AFFINITY_DATA, r.nbt()?),
         "irons_spellbooks:spell_container" => (IRON_SPELL_CONTAINER, iron_spell_container(r)?),
+        "computercraft:printout" => (COMPUTERCRAFT_PRINTOUT, computer_printout(r)?),
+        "create:attribute_filter_whitelist_mode" => (
+            super::component::CREATE_ATTRIBUTE_MODE,
+            Tag::Int(r.varint()?),
+        ),
+        "occultism:linked_storage_controller" => {
+            let pos = crate::buf::unpack_block_pos(r.i64()?);
+            (
+                super::component::OCCULTISM_LINKED_CONTROLLER,
+                Tag::compound([
+                    ("pos", Tag::IntArray(pos.to_vec())),
+                    ("dimension", Tag::String(r.string(32767)?.as_str().into())),
+                ]),
+            )
+        }
+        "create:train_schedule" => (super::component::CREATE_TRAIN_SCHEDULE, r.nbt()?),
+        "create:filter_items_respect_nbt" => (
+            super::component::CREATE_FILTER_RESPECT_NBT,
+            Tag::Byte(i8::from(r.bool()?)),
+        ),
+        "create:filter_items_blacklist" => (
+            super::component::CREATE_FILTER_BLACKLIST,
+            Tag::Byte(i8::from(r.bool()?)),
+        ),
+        "create:package_address" => (
+            super::component::CREATE_PACKAGE_ADDRESS,
+            Tag::String(r.string(32767)?.as_str().into()),
+        ),
         _ => return Ok(None),
     }))
+}
+
+fn computer_printout(r: &mut Reader<'_>) -> Result<horizon_world::nbt::Tag> {
+    use horizon_world::nbt::Tag;
+    let title = r.string(32767)?;
+    let count = r.count(336)?;
+    if count == 0 || count % 21 != 0 {
+        return Err(Error::new("invalid ComputerCraft printout page count"));
+    }
+    let mut lines = Vec::with_capacity(count);
+    for _ in 0..count {
+        let text = r.string(25)?;
+        let foreground = r.string(25)?;
+        if text.encode_utf16().count() != 25 || foreground.encode_utf16().count() != 25 {
+            return Err(Error::new("invalid ComputerCraft printout line width"));
+        }
+        lines.push(Tag::compound([
+            ("text", Tag::String(text.as_str().into())),
+            ("foreground", Tag::String(foreground.as_str().into())),
+        ]));
+    }
+    Ok(Tag::compound([
+        ("title", Tag::String(title.as_str().into())),
+        ("lines", Tag::List(lines)),
+    ]))
 }
 
 fn iron_spell_container(r: &mut Reader<'_>) -> Result<horizon_world::nbt::Tag> {
@@ -430,15 +515,23 @@ fn iron_spell_container(r: &mut Reader<'_>) -> Result<horizon_world::nbt::Tag> {
     ))
 }
 
-/// AE2's portable cell components have no equivalent in a native item patch.
-/// The open ME menu supplies storage and upgrade contents independently.
-fn skip_ae2_cell_component(
+/// AE2 item components with no equivalent in a native item patch.
+/// Open menus synchronize stored items and linked output stacks from the server.
+fn skip_ae2_component(
     name: &str,
     r: &mut Reader<'_>,
     depth: u32,
     key_name: impl Fn(i32) -> Option<String>,
 ) -> Result<bool> {
     match name {
+        "ae2:wireless_link_target" => {
+            skip::ident(r)?;
+            r.i64()?; // Block position of the access point.
+        }
+        "ae2:entangled_singularity_id" => {
+            r.varlong()?;
+        }
+        "ae2:name_press_name" => skip::nbt(r)?,
         "ae2:stored_energy" | "ae2:energy_capacity" => {
             r.f64()?;
         }
@@ -450,7 +543,60 @@ fn skip_ae2_cell_component(
                 skip_slot(r, depth)?;
             }
         }
-        "ae2:storage_cell_inv" | "ae2:storage_cell_config_inv" => {
+        "ae2:encoded_crafting_pattern" => {
+            for _ in 0..r.count(r.remaining())? {
+                skip_slot(r, depth)?;
+            }
+            template_at(r, &mut Writer::new(), depth)?; // Result.
+            skip::ident(r)?; // Recipe id.
+            r.bool()?; // Substitute items.
+            r.bool()?; // Substitute fluids.
+        }
+        "ae2:encoded_processing_pattern" => {
+            // GenericStack.STREAM_CODEC.apply(ByteBufCodecs.list()) * 2
+            for _ in 0..2 {
+                for _ in 0..r.count(r.remaining())? {
+                    if !r.bool()? {
+                        continue;
+                    }
+                    let key_type = r.varint()?;
+                    let name = key_name(key_type);
+                    match name.as_deref().or(match key_type {
+                        0 => Some("ae2:i"),
+                        1 => Some("ae2:f"),
+                        _ => None,
+                    }) {
+                        Some("ae2:i") => skip_slot(r, depth)?,
+                        Some("ae2:f") => {
+                            if r.varint()? <= 0 {
+                                return Err(Error::new("empty AE2 fluid storage key"));
+                            }
+                            r.varint()?; // Fluid id.
+                            skip_patch(r, depth)?;
+                        }
+                        _ => {
+                            return Err(Error::new(format!(
+                                "unknown AE2 storage key type {key_type}"
+                            )));
+                        }
+                    }
+                    r.varlong()?;
+                }
+            }
+        }
+        "ae2:encoded_stonecutting_pattern" | "ae2:encoded_smithing_table_pattern" => {
+            let stacks = if name == "ae2:encoded_stonecutting_pattern" {
+                2 // Input and output.
+            } else {
+                4 // Template, base, addition and result.
+            };
+            for _ in 0..stacks {
+                template_at(r, &mut Writer::new(), depth)?;
+            }
+            r.bool()?; // Substitute items.
+            skip::ident(r)?; // Recipe id.
+        }
+        "ae2:storage_cell_inv" | "ae2:storage_cell_config_inv" | "ae2:exported_config_inv" => {
             for _ in 0..r.count(r.remaining())? {
                 if !r.bool()? {
                     continue;
@@ -479,6 +625,75 @@ fn skip_ae2_cell_component(
                 r.varlong()?;
             }
         }
+        "ae2:wrapped_stack" => {
+            if r.bool()? {
+                let key_type = r.varint()?;
+                let name = key_name(key_type);
+                match name.as_deref().or(match key_type {
+                    0 => Some("ae2:i"),
+                    1 => Some("ae2:f"),
+                    _ => None,
+                }) {
+                    Some("ae2:i") => skip_slot(r, depth)?,
+                    Some("ae2:f") => {
+                        if r.varint()? <= 0 {
+                            return Err(Error::new("empty AE2 fluid storage key"));
+                        }
+                        r.varint()?;
+                        skip_patch(r, depth)?;
+                    }
+                    _ => {
+                        return Err(Error::new(format!(
+                            "unknown AE2 storage key type {key_type}"
+                        )));
+                    }
+                }
+                r.varlong()?;
+            }
+        }
+        "ae2:exported_settings_source" | "ae2:exported_custom_name" => skip::nbt(r)?,
+        "ae2:exported_upgrades" | "ae2:exported_patterns" | "ae2:crafting_inv" => {
+            for _ in 0..r.count(r.remaining())? {
+                skip_slot(r, depth)?;
+            }
+        }
+        "ae2:exported_settings" => {
+            for _ in 0..r.count(r.remaining())? {
+                skip::string(r)?;
+                skip::string(r)?;
+            }
+        }
+        "ae2:exported_priority"
+        | "ae2:exported_p2p_type"
+        | "ae2:selected_color"
+        | "ae2:facade_item" => {
+            r.varint()?;
+        }
+        "ae2:exported_p2p_frequency" => {
+            r.i16()?;
+        }
+        "ae2:memory_card_colors" => {
+            for _ in 0..8 {
+                r.varint()?;
+            }
+        }
+        "ae2:exported_level_emitter_value" => {
+            r.varlong()?;
+        }
+        "ae2:exported_push_direction" => {
+            r.varint()?;
+        }
+        "ae2:enabled_key_types" => {
+            for _ in 0..r.count(r.remaining())? {
+                r.varint()?;
+            }
+        }
+        "ae2:facade_cycle_property" | "ae2:missing_content_error" => skip::string(r)?,
+        "ae2:spatial_plot_info" => {
+            r.varint()?;
+            r.i64()?;
+        }
+        "ae2:missing_content_itemstack_data" | "ae2:missing_content_aekey_data" => skip::nbt(r)?,
         _ => return Ok(false),
     }
     Ok(true)
@@ -503,7 +718,7 @@ fn value_767(
         }
         if let Some(name) = crate::translation::server_name(COMPONENT_REGISTRY, kind)
             && matches!(name.get(..4), Some("ae2:"))
-            && skip_ae2_cell_component(&name, r, depth, |id| {
+            && skip_ae2_component(&name, r, depth, |id| {
                 crate::translation::server_name("ae2:keytypes", id)
             })?
         {
@@ -877,6 +1092,41 @@ fn jukebox_song(r: &mut Reader) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn printout_preserves_java_pages_and_rejects_invalid_widths() {
+        use crate::buf::{Reader, Writer};
+        use horizon_world::nbt::Tag;
+        for (count, text, valid) in [
+            (21, " ".repeat(25), true),
+            (42, "🧭".repeat(12) + "a", true),
+            (22, " ".repeat(25), false),
+            (21, "🧭".repeat(13), false),
+        ] {
+            let mut w = Writer::new();
+            w.string("Printed document");
+            w.varint(count);
+            for _ in 0..count {
+                w.string(&text);
+                w.string(&"f".repeat(25));
+            }
+            let mut r = Reader::new(&w.data);
+            let parsed = super::ported_mod_component("computercraft:printout", &mut r);
+            assert_eq!(parsed.is_ok(), valid);
+            if valid {
+                let (id, tag) = parsed.unwrap().unwrap();
+                assert_eq!(id, crate::item::component::COMPUTERCRAFT_PRINTOUT);
+                assert_eq!(
+                    tag.get("title"),
+                    Some(&Tag::String("Printed document".into()))
+                );
+                assert!(
+                    matches!(tag.get("lines"), Some(Tag::List(lines)) if lines.len() == count as usize)
+                );
+                assert_eq!(r.remaining(), 0);
+            }
+        }
+    }
+
     use super::*;
     use crate::{
         buf::Codec,
@@ -939,6 +1189,35 @@ mod tests {
         let mut w = Writer::new();
         slot(&mut r, &mut w).unwrap();
         assert_eq!(r.remaining(), 0, "the whole 1.21.1 stack is read");
+        let mut source = Reader::new(input);
+        if source.varint().unwrap() > 0 {
+            source.varint().unwrap();
+            let original_start = source.position();
+            let positive = source.varint().unwrap();
+            let negative = source.varint().unwrap();
+            let mut stack = native(&w.data);
+            let markers = stack
+                .added
+                .iter()
+                .filter(|(kind, _)| *kind == component::ORIGINAL_PATCH_767)
+                .count();
+            if positive + negative > 0 {
+                assert_eq!(markers, 1, "one retained source patch");
+                assert_eq!(
+                    stack.component(component::ORIGINAL_PATCH_767),
+                    Some(&Component::Nbt(horizon_world::nbt::Tag::ByteArray(
+                        input[original_start..].to_vec(),
+                    )))
+                );
+            } else {
+                assert_eq!(markers, 0, "empty patches need no retained marker");
+            }
+            stack
+                .added
+                .retain(|(kind, _)| *kind != component::ORIGINAL_PATCH_767);
+            w = Writer::new();
+            Slot::write(&Some(stack), &mut w);
+        }
         w.data
     }
 
@@ -1348,6 +1627,108 @@ mod tests {
     }
 
     #[test]
+    fn ae2_wireless_link_target_leaves_the_next_field_aligned() {
+        let mut wire = Writer::new();
+        wire.string("example:dimension");
+        wire.i64(crate::buf::pack_block_pos([221, 64, -293]));
+        wire.varint(251);
+
+        let mut reader = Reader::new(&wire.data);
+        assert!(skip_ae2_component("ae2:wireless_link_target", &mut reader, 1, |_| None).unwrap());
+        assert_eq!(reader.varint().unwrap(), 251);
+        assert_eq!(reader.remaining(), 0);
+        let mut truncated = Reader::new(&wire.data[..wire.data.len() - 3]);
+        assert!(
+            skip_ae2_component("ae2:wireless_link_target", &mut truncated, 1, |_| None).is_err()
+        );
+    }
+
+    #[test]
+    fn ae2_entangled_singularity_frequency_leaves_the_next_slot_aligned() {
+        let mut wire = Writer::new();
+        wire.varlong(173176989813213);
+        let component_len = wire.data.len();
+        wire.varint(251);
+
+        let mut reader = Reader::new(&wire.data);
+        assert!(
+            skip_ae2_component("ae2:entangled_singularity_id", &mut reader, 1, |_| None).unwrap()
+        );
+        assert_eq!(reader.varint().unwrap(), 251);
+        assert_eq!(reader.remaining(), 0);
+        let mut truncated = Reader::new(&wire.data[..component_len - 1]);
+        assert!(
+            skip_ae2_component("ae2:entangled_singularity_id", &mut truncated, 1, |_| None)
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn ae2_name_press_component_leaves_the_next_slot_aligned() {
+        let mut wire = nbt_string("Sapphire \"Mk II\"");
+        let end = wire.len();
+        let next = stack_767(1, 9, &[], &[]);
+        wire.extend_from_slice(&next);
+        let mut reader = Reader::new(&wire);
+        assert!(skip_ae2_component("ae2:name_press_name", &mut reader, 1, |_| None).unwrap());
+        assert_eq!(reader.bytes(next.len()).unwrap(), next.as_slice());
+        assert_eq!(reader.remaining(), 0);
+        let mut truncated = Reader::new(&wire[..end - 1]);
+        assert!(skip_ae2_component("ae2:name_press_name", &mut truncated, 1, |_| None).is_err());
+    }
+
+    #[test]
+    fn ae2_assembler_pattern_components_leave_the_next_slot_aligned() {
+        let input = stack_767(1, 4, &[(5, nbt_string("Ingredient"))], &[]);
+        let base = stack_767(1, 6, &[], &[]);
+        let addition = stack_767(1, 7, &[], &[]);
+        let output = stack_767(2, 9, &[], &[4]);
+
+        let mut crafting = Writer::new();
+        crafting.varint(9);
+        crafting.bytes(&input);
+        crafting.bytes(&[0; 8]); // Empty optional grid slots.
+        crafting.bytes(&output);
+        crafting.string("test:crafted");
+        crafting.bool(false);
+        crafting.bool(true);
+
+        let mut stonecutting = Writer::new();
+        stonecutting.bytes(&input);
+        stonecutting.bytes(&output);
+        stonecutting.bool(true);
+        stonecutting.string("test:cut");
+
+        let mut smithing = Writer::new();
+        smithing.bytes(&input);
+        smithing.bytes(&base);
+        smithing.bytes(&addition);
+        smithing.bytes(&output);
+        smithing.bool(false);
+        smithing.string("test:forged");
+
+        for (name, mut payload) in [
+            ("ae2:encoded_crafting_pattern", crafting),
+            ("ae2:encoded_stonecutting_pattern", stonecutting),
+            ("ae2:encoded_smithing_table_pattern", smithing),
+        ] {
+            let length = payload.data.len();
+            payload.bytes(&output);
+            let mut reader = Reader::new(&payload.data);
+            assert!(skip_ae2_component(name, &mut reader, 1, |_| None).unwrap());
+            assert_eq!(reader.bytes(output.len()).unwrap(), output.as_slice());
+            assert_eq!(reader.remaining(), 0);
+
+            for end in 0..length {
+                let mut truncated = Reader::new(&payload.data[..end]);
+                assert!(skip_ae2_component(name, &mut truncated, 1, |_| None).is_err());
+            }
+            let mut reader = Reader::new(&payload.data);
+            assert!(skip_ae2_component(name, &mut reader, MAX_DEPTH, |_| None).is_err());
+        }
+    }
+
+    #[test]
     fn ae2_portable_cell_components_leave_the_next_slot_aligned() {
         let mut cell = Writer::new();
         cell.varint(3);
@@ -1370,17 +1751,17 @@ mod tests {
         cell.u8(42);
         let mut reader = Reader::new(&cell.data);
         assert!(
-            skip_ae2_cell_component("ae2:storage_cell_inv", &mut reader, 1, |id| {
+            skip_ae2_component("ae2:storage_cell_inv", &mut reader, 1, |id| {
                 (id == 9).then(|| "ae2:i".into())
             })
             .unwrap()
         );
-        assert!(skip_ae2_cell_component("ae2:stored_energy", &mut reader, 1, |_| None).unwrap());
+        assert!(skip_ae2_component("ae2:stored_energy", &mut reader, 1, |_| None).unwrap());
         assert_eq!(reader.u8().unwrap(), 42);
         assert_eq!(reader.remaining(), 0);
         let truncated = &cell.data[..5];
         assert!(
-            skip_ae2_cell_component(
+            skip_ae2_component(
                 "ae2:storage_cell_inv",
                 &mut Reader::new(truncated),
                 1,
@@ -1402,5 +1783,64 @@ mod tests {
         let mut expected = vec![1, 6];
         expected.extend_from_slice(&name);
         assert_eq!(w.data, expected);
+    }
+
+    #[test]
+    fn skips_remaining_ae2_components_without_losing_alignment() {
+        use horizon_world::nbt::Tag;
+
+        let mut w = Writer::new();
+        w.bool(true);
+        w.varint(0); // ae2:i
+        w.varint(1); // count
+        w.varint(5); // item id
+        w.varint(0);
+        w.varint(0);
+        w.varlong(12); // amount
+        w.nbt(&Tag::String("CustomName".into()));
+        w.varint(2); // exported_settings len
+        w.string("a");
+        w.string("b");
+        w.string("c");
+        w.string("d");
+        w.varint(7); // exported_priority
+        w.i16(42); // exported_p2p_frequency
+        for c in 0..8 {
+            w.varint(c); // memory_card_colors
+        }
+        w.varlong(999); // exported_level_emitter_value
+        w.varint(3); // exported_push_direction
+        w.varint(1); // enabled_key_types count
+        w.varint(0);
+        w.string("facade"); // facade_cycle_property
+        w.varint(5); // spatial_plot_info
+        w.i64(-1);
+        w.u8(0x5A); // trailing sentinel
+
+        let mut r = Reader::new(&w.data);
+        for name in [
+            "ae2:wrapped_stack",
+            "ae2:exported_custom_name",
+            "ae2:exported_settings",
+            "ae2:exported_priority",
+            "ae2:exported_p2p_frequency",
+            "ae2:memory_card_colors",
+            "ae2:exported_level_emitter_value",
+            "ae2:exported_push_direction",
+            "ae2:enabled_key_types",
+            "ae2:facade_cycle_property",
+            "ae2:spatial_plot_info",
+        ] {
+            assert!(
+                skip_ae2_component(name, &mut r, 1, |_| None).unwrap(),
+                "failed to skip {name}"
+            );
+        }
+        assert_eq!(r.u8().unwrap(), 0x5A);
+        assert_eq!(r.remaining(), 0);
+
+        // Truncated wrapped_stack rejects cleanly
+        let mut bad = Reader::new(&w.data[..4]);
+        assert!(skip_ae2_component("ae2:wrapped_stack", &mut bad, 1, |_| None).is_err());
     }
 }

@@ -6907,12 +6907,19 @@ impl Game<'_> {
         if let Some(v) = self.station_slots().or_else(|| self.mount_slots()) {
             return v;
         }
-        if self.mod_menu_hides_inventory() {
+        let hides_inv = self.mod_menu_hides_inventory();
+        if hides_inv && self.container_size() == 0 {
             return Vec::new();
         }
-        let mut v: Vec<usize> = (0..36).collect();
+        let mut v: Vec<usize> = if hides_inv {
+            Vec::new()
+        } else {
+            (0..36).collect()
+        };
         match self.container_kind() {
-            Some(BlockEntity::Chest(_)) => v.extend((0..self.container_size()).map(|i| 300 + i)),
+            Some(BlockEntity::Chest(_)) => {
+                v.extend((0..self.container_size()).map(mod_menus::own_slot_id));
+            }
             Some(BlockEntity::Furnace(_)) => v.extend(300..303),
             Some(BlockEntity::Brewing(_)) => v.extend(300..305),
             Some(BlockEntity::Crafter(_)) => v.extend(300..310),
@@ -6946,6 +6953,7 @@ impl Game<'_> {
                 }
             }
         }
+        self.mod_menu_filter_slots(&mut v);
         v
     }
     /// InventoryMenu / CraftingMenu slot layouts.
@@ -6969,6 +6977,17 @@ impl Game<'_> {
         {
             return p;
         }
+        if let Some(index) = mod_menus::own_slot_index(i) {
+            return match self.container_kind() {
+                Some(BlockEntity::Furnace(_)) => {
+                    [(56.0, 17.0), (56.0, 53.0), (116.0, 35.0)][index.min(2)]
+                }
+                _ => (
+                    8.0 + (index % 9) as f32 * 18.0,
+                    18.0 + (index / 9) as f32 * 18.0,
+                ),
+            };
+        }
         let table = self.craft_size == 3;
         // ContainerScreen (3 rows) shifts the player inventory down by one pixel.
         // ChestMenu: the inventory sits `18 * (rows - 3) + 1` lower than the
@@ -6986,15 +7005,6 @@ impl Game<'_> {
             500..504 => (8.0, 8.0 + (i - 500) as f32 * 18.0),
             // InventoryMenu: the shield slot.
             504 => (77.0, 62.0),
-            300..500 => match self.container_kind() {
-                Some(BlockEntity::Furnace(_)) => {
-                    [(56.0, 17.0), (56.0, 53.0), (116.0, 35.0)][(i - 300).min(2)]
-                }
-                _ => (
-                    8.0 + ((i - 300) % 9) as f32 * 18.0,
-                    18.0 + ((i - 300) / 9) as f32 * 18.0,
-                ),
-            },
             200 => {
                 if table {
                     (124.0, 35.0)
@@ -7021,6 +7031,9 @@ impl Game<'_> {
         })
     }
     fn slot_mut(&mut self, i: usize) -> &mut Option<ItemStack> {
+        if let Some(index) = mod_menus::own_slot_index(i) {
+            return self.container_slot_mut(index);
+        }
         if i >= mount_menu::SADDLE {
             return self.mount_slot_mut(i);
         }
@@ -7032,9 +7045,6 @@ impl Game<'_> {
         }
         if i == 504 {
             return &mut self.offhand;
-        }
-        if i >= 300 {
-            return self.container_slot_mut(i - 300);
         }
         if (100..109).contains(&i) {
             &mut self.craft_grid[i - 100]
@@ -7345,6 +7355,9 @@ impl Game<'_> {
             self.creative_display_click(slot, button, input);
             return true;
         }
+        if slot.is_some_and(|slot| self.mod_menu_move_region(slot)) {
+            return true;
+        }
         self.menu_ops(&[(slot, button, input)])
     }
     /// A click on an item tab's display slot: the screen's own handling
@@ -7452,7 +7465,11 @@ impl Game<'_> {
         ) -> Option<bool>,
     ) -> bool {
         use horizon_client::menu::{Env, Kind, Menu};
-        if self.mod_menu_size().is_some() {
+        if self.mod_menu_size().is_some()
+            || self
+                .remote_menu_type()
+                .is_some_and(|menu| menu.starts_with("horizon:genericall_"))
+        {
             return false;
         }
         #[derive(Clone, Copy)]
@@ -8210,10 +8227,13 @@ impl Game<'_> {
     /// `hasClickedOutside` of the open screen at the cursor.
     fn clicked_outside(&self, batch: &HudBatch) -> bool {
         use horizon_client::container_screen::{Book, clicked_outside};
-        if self.mod_menu_size().is_some()
-            && self.slot_at(batch, self.cursor.0, self.cursor.1).is_some()
-        {
-            return false;
+        if self.mod_menu_size().is_some() {
+            let (x, y) = self.inventory_origin(batch);
+            if self.mod_menu_contains_extension((self.cursor.0 - x, self.cursor.1 - y))
+                || self.slot_at(batch, self.cursor.0, self.cursor.1).is_some()
+            {
+                return false;
+            }
         }
         let image = self.container_image(batch);
         let book = self
@@ -13719,6 +13739,10 @@ impl ApplicationHandler for Game<'_> {
             return;
         }
         follow_keymap(&mut event);
+        if let WindowEvent::DroppedFile(path) = &event {
+            self.mod_menu_dropped_file(path);
+            return;
+        }
         if let WindowEvent::KeyboardInput { event, .. } = &event
             && let PhysicalKey::Code(key) = event.physical_key
         {
@@ -13726,6 +13750,7 @@ impl ApplicationHandler for Game<'_> {
                 self.physical_keys.insert(key);
             } else {
                 self.physical_keys.remove(&key);
+                self.mod_menu_key_release(key);
             }
         }
         if let WindowEvent::MouseInput { state, button, .. } = &event {
@@ -13736,6 +13761,13 @@ impl ApplicationHandler for Game<'_> {
             }
         }
         if let WindowEvent::Focused(false) = &event {
+            let released: Vec<_> = self.physical_keys.iter().copied().collect();
+            for key in released {
+                self.mod_menu_key_release(key);
+            }
+            for button in 0..3 {
+                self.mod_menu_release(button);
+            }
             self.physical_keys.clear();
             self.physical_buttons.clear();
         }
@@ -14114,6 +14146,18 @@ impl ApplicationHandler for Game<'_> {
                 }
                 WindowEvent::MouseInput { state, button, .. } => {
                     let pressed = state == ElementState::Pressed;
+                    let menu_button = match button {
+                        MouseButton::Left => 0,
+                        MouseButton::Right => 1,
+                        MouseButton::Middle => 2,
+                        _ => u8::MAX,
+                    };
+                    if self.screen == Screen::Inventory
+                        && !pressed
+                        && self.mod_menu_release(menu_button)
+                    {
+                        return Ok(());
+                    }
                     if self.screen == Screen::Inventory
                         && button == MouseButton::Middle
                         && pressed
@@ -14188,7 +14232,6 @@ impl ApplicationHandler for Game<'_> {
                             }
                         }
                         Screen::Inventory => {
-                            self.mod_menu_release();
                             self.inventory_mouse_release(button == MouseButton::Right);
                             self.station_release();
                         }

@@ -134,6 +134,13 @@ enum Received {
 }
 
 pub(super) struct Remote {
+    pub(super) menu_registries: super::mod_menus::MenuRegistryGlobals,
+    pub(super) server_sync: super::mod_menus::ServerSync,
+    pub(super) transporter_filters: HashMap<i32, (Option<bool>, Option<String>)>,
+    pub(super) waystones: super::mod_menus::WaystonesGlobals,
+    pub(super) equipment_sync: Option<super::mod_menus::Menu>,
+    pub(super) menu_target: Option<[i32; 3]>,
+    pub(super) menu_tiles: HashMap<[i32; 3], (BlockStateId, Tag)>,
     pub(super) plot_aeronautics: super::kinetics::plot_aeronautics::PlotParts,
     pub(super) gyro_bearings: super::kinetics::gyro_bearing::GyroBearings,
     pub session: Session,
@@ -203,6 +210,7 @@ pub(super) struct Remote {
     /// The open menu's title as the server named it, with its styles.
     pub(super) menu_title: Option<horizon_client::text::Text>,
     state_id: i32,
+    inventory_state_id: i32,
     use_target: Option<[i32; 3]>,
     entities: HashMap<i32, Tracked>,
     pub(super) create_contraptions: super::create_contraption::State,
@@ -437,6 +445,26 @@ fn terrain_wait_requests_immediate_respawn(
 }
 
 impl Game<'_> {
+    pub(super) fn apply_mod_menu_contents(
+        &mut self,
+        container: i32,
+        state: i32,
+        items: Vec<Option<Stack>>,
+        carried: Option<Stack>,
+    ) {
+        if let Err(error) = self.handle_packet(
+            C::ContainerSetContent(play::ContainerSetContent {
+                container,
+                state,
+                items,
+                carried,
+            }),
+            true,
+        ) {
+            log::debug!("Mod menu contents: {error}");
+        }
+    }
+
     /// A `Holder<SoundEvent>` off the wire: an inline event's location, or
     /// the name of a registered one.
     pub(super) fn remote_sound_name(
@@ -620,6 +648,13 @@ impl Game<'_> {
         self.clear_waypoints();
         self.boss_overlay.reset();
         self.remote = Some(Remote {
+            waystones: Default::default(),
+            menu_registries: Default::default(),
+            server_sync: Default::default(),
+            transporter_filters: HashMap::new(),
+            equipment_sync: None,
+            menu_target: None,
+            menu_tiles: HashMap::new(),
             plot_aeronautics: Default::default(),
             gyro_bearings: Default::default(),
             session,
@@ -669,6 +704,7 @@ impl Game<'_> {
             mod_menu: None,
             menu_title: None,
             state_id: 0,
+            inventory_state_id: 0,
             use_target: None,
             entities: HashMap::new(),
             create_contraptions: Default::default(),
@@ -909,7 +945,7 @@ impl Game<'_> {
     /// A stack to the server (`SetCreativeModeSlot`): the same component
     /// patch a Horizon server sends its clients, with the registries' ids, so
     /// the server's echo doesn't hand back a bare item.
-    fn to_network(&self, s: &Option<ItemStack>) -> Option<Stack> {
+    pub(super) fn to_network(&self, s: &Option<ItemStack>) -> Option<Stack> {
         let r = self.remote.as_ref()?;
         // A stack as the server sent it, only its count changed: its own
         // components go back, as a vanilla client keeps them.
@@ -1452,6 +1488,10 @@ impl Game<'_> {
             self.clear_sable_level();
         }
         let r = self.remote.as_mut().unwrap();
+        if !same || !same_name {
+            r.menu_tiles.clear();
+            r.transporter_filters.clear();
+        }
         r.sable_dimension = Some(spawn.dimension.clone());
         r.chunk_format = Arc::new(r.chunk_format.with_dimension(&dimension));
         r.dimension = dimension;
@@ -1556,6 +1596,11 @@ impl Game<'_> {
         if gone.is_empty() {
             return;
         }
+        if let Some(remote) = self.remote.as_mut() {
+            remote
+                .menu_tiles
+                .retain(|pos, _| !gone.contains(&(pos[0] >> 4, pos[2] >> 4)));
+        }
         let mut freed = Vec::with_capacity(gone.len());
         for &(x, z) in &gone {
             freed.extend(self.streaming.forget(&mut self.world, x, z));
@@ -1605,6 +1650,39 @@ impl Game<'_> {
                 r.sublevels.set_block_entity(pos, kind, tag);
                 return;
             }
+        }
+
+        let machine = self
+            .remote
+            .as_ref()
+            .and_then(|r| r.builtin.get("minecraft:block_entity_type")?.name(kind))
+            .is_some_and(|name| {
+                name.starts_with("industrialforegoing:")
+                    || name.starts_with("occultism:")
+                    || name.starts_with("sophisticatedbackpacks:")
+                    || name.starts_with("apothic_enchanting:")
+                    || name.starts_with("apotheosis:")
+                    || matches!(
+                        name,
+                        "create:redstone_requester"
+                            | "create:stock_ticker"
+                            | "create:schematicannon"
+                    )
+            });
+        if machine && self.world.loaded(pos[0], pos[2]) {
+            let state = self.world.block(pos[0], pos[1], pos[2]);
+            if let Some(remote) = self.remote.as_mut() {
+                if remote.menu_tiles.len() >= 64 && !remote.menu_tiles.contains_key(&pos) {
+                    if let Some(key) = remote.menu_tiles.keys().next().copied() {
+                        remote.menu_tiles.remove(&key);
+                    }
+                }
+                remote.menu_tiles.insert(pos, (state, tag.clone()));
+            }
+            self.sync_machine_menu_context();
+            self.sync_mod_menu_items();
+        } else if let Some(remote) = self.remote.as_mut() {
+            remote.menu_tiles.remove(&pos);
         }
 
         let key = (pos[0], pos[1], pos[2]);
@@ -1793,6 +1871,9 @@ impl Game<'_> {
     }
     /// Keep the renderable block entities (chests, furnaces) in step with blocks.
     pub(super) fn sync_block_entity(&mut self, pos: (i32, i32, i32), state: BlockStateId) {
+        if let Some(remote) = self.remote.as_mut() {
+            remote.menu_tiles.remove(&[pos.0, pos.1, pos.2]);
+        }
         let name = self.res.facts().get(state).name.clone();
         self.sync_kinetic_part(pos, &name);
         match BlockEntity::for_block(&name) {
@@ -2292,7 +2373,9 @@ impl Game<'_> {
             m if super::mod_menus::Menu::own_slots(m).is_some() => {
                 super::mod_menus::Menu::server_slot(m, s)
             }
-            m if m.starts_with(GENERIC_ALL_MENU) => (s < generic_menu_slots(m)?).then_some(300 + s),
+            m if m.starts_with(GENERIC_ALL_MENU) => {
+                (s < generic_menu_slots(m)?).then(|| super::mod_menus::own_slot_id(s))
+            }
             m if m.starts_with(GENERIC_MENU) => slots(generic_menu_slots(m)?),
             "minecraft:brewing_stand" => slots(5),
             // CrafterMenu: the grid, the inventory, then the result (the
@@ -2539,6 +2622,11 @@ impl Game<'_> {
             C::LightUpdate(p) => self.remote_light_update(&p),
             C::ForgetLevelChunk(p) => {
                 let [x, z] = p.pos;
+                if let Some(remote) = self.remote.as_mut() {
+                    remote
+                        .menu_tiles
+                        .retain(|pos, _| (pos[0] >> 4, pos[2] >> 4) != (x, z));
+                }
                 if let Some(r) = self.remote.as_mut()
                     && r.sublevels.is_backing_column(x, z)
                 {
@@ -2673,15 +2761,7 @@ impl Game<'_> {
                     Err(err) => log::debug!("NeoForge menu data payload: {err}"),
                 }
             }
-            C::CustomPayload(p)
-                if matches!(
-                    p.channel.as_str(),
-                    horizon_client::net::AE2_STORAGE_CHANNEL
-                        | horizon_client::net::AE2_GUI_SYNC_CHANNEL
-                        | horizon_client::net::AE2_LINK_STATUS_CHANNEL
-                        | horizon_client::net::AE2_CONFIG_CHANNEL
-                ) =>
-            {
+            C::CustomPayload(p) if horizon_client::net::is_mod_menu_channel(&p.channel) => {
                 self.mod_menu_payload(&p.channel, &p.data);
             }
             C::CustomPayload(p)
@@ -2733,6 +2813,9 @@ impl Game<'_> {
                 }
             }
             C::AddEntity(p) => {
+                if let Some(remote) = self.remote.as_mut() {
+                    remote.transporter_filters.remove(&p.id);
+                }
                 let kind = self
                     .remote
                     .as_ref()
@@ -2857,6 +2940,7 @@ impl Game<'_> {
                 for id in p.ids {
                     if let Some(r) = self.remote.as_mut() {
                         r.level_players.remove(&id);
+                        r.transporter_filters.remove(&id);
                         r.level_player_names.remove(&id);
                         r.level_player_textures.remove(&id);
                     }
@@ -2967,6 +3051,29 @@ impl Game<'_> {
                 }
             }
             C::SetEntityData(p) => {
+                if let Some(remote) = self.remote.as_mut()
+                    && remote.entities.get(&p.id).is_some_and(|entity| entity.kind.starts_with("occultism:"))
+                {
+                    let blacklist = p.values.iter().find_map(|(index, _, value)| match (index, value) {
+                        (30, Value::Bool(value)) => Some(*value),
+                        _ => None,
+                    });
+                    let tag = p.values.iter().find_map(|(index, _, value)| match (index, value) {
+                        (32, Value::String(value)) if value.chars().count() <= 255 => Some(value.clone()),
+                        _ => None,
+                    });
+                    if blacklist.is_some() || tag.is_some() {
+                        if remote.transporter_filters.len() >= 256 && !remote.transporter_filters.contains_key(&p.id) {
+                            if let Some(id) = remote.transporter_filters.keys().next().copied() {
+                                remote.transporter_filters.remove(&id);
+                            }
+                        }
+                        let entry = remote.transporter_filters.entry(p.id).or_default();
+                        if blacklist.is_some() { entry.0 = blacklist; }
+                        if tag.is_some() { entry.1 = tag; }
+                    }
+                }
+                self.sync_transporter_context();
                 // Create's first field after Entity's vanilla fields is STALLED.
                 if let Some(r) = self.remote.as_mut()
                     && let Some((_, _, Value::Bool(stalled))) =
@@ -3655,8 +3762,18 @@ impl Game<'_> {
                 }
             }
             C::ContainerSetContent(p) => {
+                self.sync_backpack_layout();
+                let active = self.remote_menu_id();
+                if p.container != 0 && p.container != active {
+                    return Ok(());
+                }
                 if let Some(r) = self.remote.as_mut() {
-                    r.state_id = p.state;
+                    if p.container == 0 {
+                        r.inventory_state_id = p.state;
+                    }
+                    if p.container == active {
+                        r.state_id = p.state;
+                    }
                 }
                 let own = self
                     .active_remote_mod_menu_mut(p.container)
@@ -3678,7 +3795,9 @@ impl Game<'_> {
                         menu.set_toolbox_slot(toolbox);
                     }
                 }
-                self.carried = self.to_stack(&p.carried);
+                if p.container == active {
+                    self.carried = self.to_stack(&p.carried);
+                }
                 self.remote_synced();
             }
             // handleContainerSetSlot: -1 sets the carried stack and -2 a slot of the
@@ -3695,8 +3814,17 @@ impl Game<'_> {
                 }
             }
             C::ContainerSetSlot(p) => {
+                let active = self.remote_menu_id();
+                if p.container != 0 && p.container != active {
+                    return Ok(());
+                }
                 if let Some(r) = self.remote.as_mut() {
-                    r.state_id = p.state;
+                    if p.container == 0 {
+                        r.inventory_state_id = p.state;
+                    }
+                    if p.container == active {
+                        r.state_id = p.state;
+                    }
                 }
                 let stack = self.to_stack(&p.item);
                 self.tutorial_get_item(stack.as_ref());
@@ -3730,6 +3858,7 @@ impl Game<'_> {
                 self.set_player_inventory_slot(p.slot, stack);
                 self.remote_synced_since(&before);
             }
+            C::ContainerSetData(p) if p.container != self.remote_menu_id() => {}
             C::ContainerSetData(p) if self.open_menu_name(p.container) == "minecraft:lectern" => {
                 self.remote_lectern_page(i32::from(p.value));
             }
@@ -3777,7 +3906,12 @@ impl Game<'_> {
             C::RecipeBookSettings(p) => self.remote_recipe_book_settings(p),
             C::PlaceGhostRecipe(p) => self.remote_ghost_recipe(p),
             C::MerchantOffers(p) => self.remote_merchant_offers(p),
-            C::ContainerClose(_) if self.remote_lectern_closed() => {}
+            C::ContainerClose(p) if p.container != self.remote_menu_id() => {}
+            C::ContainerClose(_) if self.remote_lectern_closed() => {
+                if let Some(r) = self.remote.as_mut() {
+                    r.state_id = r.inventory_state_id;
+                }
+            }
             C::ContainerClose(_) => {
                 if self.screen == Screen::Inventory {
                     self.remote_close_local();
@@ -4769,6 +4903,7 @@ impl Game<'_> {
     /// One client tick while connected (Minecraft.tick with a ClientLevel).
     pub(super) fn tick_remote(&mut self) -> Result<()> {
         self.tick_remote_level()?;
+        self.tick_mod_menu();
         // Client mods tick on any server, single player's own included.
         horizon_client::spans::time("r_native", || self.native_tick());
         self.tell_native_now();
@@ -5850,6 +5985,7 @@ impl Game<'_> {
     }
     /// Inventory as the server last described it.
     fn remote_synced(&mut self) {
+        self.sync_mod_menu_items();
         let stacks = self.creative_stacks();
         if let Some(r) = self.remote.as_mut() {
             r.synced = stacks;
@@ -5858,6 +5994,7 @@ impl Game<'_> {
     /// The slots a server packet changed since `before` are as the server has them; the
     /// others keep what was last sent, so a creative click made since still goes out.
     fn remote_synced_since(&mut self, before: &[Option<ItemStack>]) {
+        self.sync_mod_menu_items();
         let now = self.creative_stacks();
         if let Some(r) = self.remote.as_mut() {
             mark_synced(&mut r.synced, before, now);
@@ -6078,7 +6215,11 @@ impl Game<'_> {
     fn remote_use(&mut self) {
         // Minecraft.startUseItem returns before resetting rightClickDelay
         // while a survival block break is active.
-        if self.remote.as_ref().is_some_and(|r| r.destroying.is_some() || r.wheel.drag.is_some()) {
+        if self
+            .remote
+            .as_ref()
+            .is_some_and(|r| r.destroying.is_some() || r.wheel.drag.is_some())
+        {
             return;
         }
         self.use_delay = 4;
@@ -6242,10 +6383,12 @@ impl Game<'_> {
                 .as_ref()
                 .is_some_and(|s| &*s.item == "minecraft:armor_stand")
                 && self.armor_stand_spawn(&hit).is_some();
-            let wheel = (hand == Hand::Main && !spectator && held.is_none()
+            let wheel = (hand == Hand::Main
+                && !spectator
+                && held.is_none()
                 && !(self.keys.contains(&KeyCode::ShiftLeft) && self.offhand.is_some()))
-                .then(|| self.steering_wheel_at(hit.pos))
-                .flatten();
+            .then(|| self.steering_wheel_at(hit.pos))
+            .flatten();
             if wheel.is_some() && !self.remote.as_ref().unwrap().wheel.clicked {
                 // A held use key repeats ordinary block interactions. A wheel
                 // drag starts once per press, even if its target was lost.
@@ -7302,6 +7445,11 @@ impl Game<'_> {
     /// engine doesn't model sends the clicks unpredicted. False when a click's
     /// slot isn't one of the menu's.
     pub(super) fn remote_menu_ops(&mut self, ops: &[(Option<usize>, i32, Input)]) -> bool {
+        if let [(Some(slot), _, Input::QuickMove)] = ops
+            && self.mod_menu_quick_move(*slot)
+        {
+            return true;
+        }
         // CrafterScreen.slotClicked: a slot toggle goes out before the click.
         if let [(Some(slot), button, input)] = ops {
             self.crafter_slot_clicked(*slot, *button, *input);
@@ -7483,6 +7631,7 @@ impl Game<'_> {
             .as_ref()
             .and_then(|r| r.menu.as_ref().map(|m| m.0))
             .unwrap_or(0);
+        self.submit_mod_menu();
         self.send(S::ContainerClose(play::ContainerClose { container: id }));
         self.remote_close_local();
     }
@@ -7492,6 +7641,8 @@ impl Game<'_> {
             r.menu = None;
             r.mod_menu = None;
             r.menu_title = None;
+            r.state_id = r.inventory_state_id;
+            r.menu_target = None;
         }
         self.mount_menu_reset();
         // The client's menu has no level access: what it holds is the server's.
@@ -7585,8 +7736,10 @@ impl Game<'_> {
         // even when the server replaces a menu without a close packet.
         self.recipe_ui.reset_screen();
         self.reset_inventory_clicks();
+        self.mount_menu_reset();
         if let Some(remote) = &mut self.remote {
             remote.mod_menu = None;
+            remote.state_id = 0;
         }
         let menu = self
             .remote
@@ -7600,6 +7753,9 @@ impl Game<'_> {
             .unwrap_or_default();
         let target = super::mod_menus::block_position(extra)
             .or_else(|| self.remote.as_ref().and_then(|r| r.use_target));
+        if let Some(remote) = self.remote.as_mut() {
+            remote.menu_target = target;
+        }
         if let Some(mod_menu) =
             super::mod_menus::Menu::open(&menu, target, extra, self.ae2_toolbox_slot())
         {
@@ -7608,6 +7764,7 @@ impl Game<'_> {
             if let Some(r) = self.remote.as_mut() {
                 r.menu = Some((p.container, menu));
                 r.menu_title = Some(title);
+                r.menu_target = mod_menu.context_target();
                 r.mod_menu = Some(mod_menu);
             }
             let key = (i32::MIN, 0, 0);
@@ -7619,6 +7776,7 @@ impl Game<'_> {
             self.craft_size = 2;
             self.screen = Screen::Inventory;
             self.capture(false);
+            self.open_mod_menu();
             return;
         }
         let target = target.map(|[x, y, z]| (x, y, z));
@@ -7733,6 +7891,7 @@ impl Game<'_> {
             }
             r.menu = Some((p.container, format!("{MOUNT_MENU}{columns}")));
             r.menu_title = None;
+            r.state_id = 0;
         }
     }
     /// A generic menu's layout from what its contents hold (see
