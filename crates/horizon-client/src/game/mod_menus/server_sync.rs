@@ -618,6 +618,7 @@ mod tests {
         w.varint(2);
         w.varint(0);
         w.varint(1);
+        w.varint(1);
         w.varint(0);
         w.data
     }
