@@ -12,7 +12,7 @@ use horizon_protocol::{
     buf::{Reader, Writer, unpack_block_pos},
     item::{Component, Stack, WirePatch, component, component_bytes_767, decode_slot_767},
 };
-use horizon_world::nbt::Tag;
+use horizon_world::nbt::{JavaString, Tag};
 use serde_json::{Value, json};
 use winit::keyboard::KeyCode;
 
@@ -172,8 +172,8 @@ impl Variant {
             Self::CraftingBlueprint | Self::LinkedController => (176.0, 216.0),
             Self::Toolbox => (176.0, 248.0),
             Self::Schedule => (400.0, 224.0),
-            Self::StockKeeperCategory => (196.0, 190.0),
-            Self::StockKeeperRequest => (226.0, 200.0),
+            Self::StockKeeperCategory => (400.0, 190.0),
+            Self::StockKeeperRequest => (400.0, 200.0),
             Self::PackagePort => (214.0, 192.0),
             Self::RedstoneRequester => (400.0, 226.0),
             Self::FactoryPanelSetItem => (188.0, 196.0),
@@ -208,6 +208,16 @@ struct OrderEntry {
     wire: Vec<u8>,
     amount: i32,
 }
+#[derive(Clone, Debug)]
+struct CategoryEntry {
+    persistent: Tag,
+    resolved: Option<(Stack, Vec<u8>)>,
+}
+#[derive(Clone, Debug)]
+struct CraftOrder {
+    pattern: Vec<Vec<u8>>,
+    count: i32,
+}
 
 #[derive(Clone, Debug)]
 pub(super) struct State {
@@ -226,6 +236,10 @@ pub(super) struct State {
     stock: Vec<StockEntry>,
     pending_stock: Vec<StockEntry>,
     orders: Vec<OrderEntry>,
+    crafts: Vec<CraftOrder>,
+    craft_grid: [Option<usize>; 9],
+    craft_selected: Option<usize>,
+    craft_count: i32,
     offset: usize,
     search: String,
     address: String,
@@ -251,6 +265,12 @@ pub(super) struct State {
     cannon_replace: i32,
     cannon_skip_missing: bool,
     cannon_replace_entities: bool,
+    categories: Vec<CategoryEntry>,
+    category_selected: usize,
+    category_name: String,
+    category_editing: bool,
+    category_dirty: bool,
+    category_apply: bool,
 }
 
 impl State {
@@ -385,6 +405,10 @@ impl State {
             stock: Vec::new(),
             pending_stock: Vec::new(),
             orders: Vec::new(),
+            crafts: Vec::new(),
+            craft_grid: [None; 9],
+            craft_selected: None,
+            craft_count: 1,
             offset: 0,
             search: String::new(),
             address: String::new(),
@@ -410,6 +434,12 @@ impl State {
             cannon_replace: 0,
             cannon_skip_missing: false,
             cannon_replace_entities: false,
+            categories: Vec::new(),
+            category_selected: 0,
+            category_name: String::new(),
+            category_editing: false,
+            category_dirty: false,
+            category_apply: false,
         };
         if let Some(stack) = held_stack {
             if variant == Variant::AttributeFilter
@@ -574,8 +604,18 @@ impl State {
                     Some((-10000.0, -10000.0))
                 }
             }
-            Variant::Schedule => [Some((54.0, 88.0)), Some((74.0, 88.0))][own],
-            Variant::StockKeeperCategory => Some((16.0, 24.0)),
+            Variant::Schedule => {
+                if own < self.schedule_ghost_items().len() {
+                    [Some((54.0, 88.0)), Some((74.0, 88.0))][own]
+                } else {
+                    Some((-10000.0, -10000.0))
+                }
+            }
+            Variant::StockKeeperCategory => Some(if self.category_editing {
+                (16.0, 80.0)
+            } else {
+                (-10000.0, -10000.0)
+            }),
             Variant::PackagePort => Some((
                 27.0 + (own % 9) as f32 * 18.0,
                 9.0 + (own / 9) as f32 * 18.0,
@@ -632,6 +672,14 @@ impl State {
                 ("schedule_save", "Save"),
             ],
             Variant::Toolbox => &[("dispose", "Deposit All")],
+            Variant::StockKeeperCategory => &[
+                ("category_new", "New category"),
+                ("category_edit", "Rename/filter"),
+                ("category_up", "Move up"),
+                ("category_down", "Move down"),
+                ("category_remove", "Refund/delete"),
+                ("category_save", "Apply"),
+            ],
             Variant::StockKeeperRequest => &[
                 ("refresh", "Refresh"),
                 ("lock", "Lock"),
@@ -648,12 +696,15 @@ impl State {
     }
 
     fn button_rect(&self, idx: usize) -> [f32; 4] {
+        if self.variant == Variant::StockKeeperRequest {
+            return [150.0, 18.0 + idx as f32 * 18.0, 68.0, 15.0];
+        }
         if self.variant == Variant::Schedule {
             return [138.0, 18.0 + idx as f32 * 18.0, 68.0, 15.0];
         }
         if matches!(
             self.variant,
-            Variant::Schematicannon | Variant::RedstoneRequester
+            Variant::Schematicannon | Variant::RedstoneRequester | Variant::StockKeeperCategory
         ) {
             return [220.0, 18.0 + idx as f32 * 18.0, 164.0, 15.0];
         }
@@ -662,6 +713,19 @@ impl State {
     }
 
     pub(super) fn click(&mut self, point: (f32, f32), button: u8) -> Click {
+        if self.variant == Variant::StockKeeperCategory && button == 0 {
+            if self.category_editing && contains([40.0, 80.0, 160.0, 16.0], point) {
+                self.focused = true;
+                return Click::Consumed;
+            }
+            if contains([8.0, 20.0, 190.0, 54.0], point) {
+                self.commit_category_name();
+                self.category_selected = (self.offset + ((point.1 - 20.0) / 18.0) as usize)
+                    .min(self.categories.len().saturating_sub(1));
+                self.category_editing = false;
+                return Click::Consumed;
+            }
+        }
         if self.variant == Variant::Schedule
             && let Some(click) = self.schedule_editor_click(point, button)
         {
@@ -703,6 +767,32 @@ impl State {
             }
         }
         if self.variant == Variant::StockKeeperRequest {
+            if button <= 1 && contains([238.0, 38.0, 54.0, 54.0], point) {
+                let cell =
+                    ((point.1 - 38.0) / 18.0) as usize * 3 + ((point.0 - 238.0) / 18.0) as usize;
+                if button == 1 {
+                    self.craft_grid[cell] = None;
+                }
+                self.craft_selected = Some(cell);
+                return Click::Consumed;
+            }
+            if button == 0 && contains([228.0, 118.0, 164.0, 17.0], point) {
+                let ingredients = std::array::from_fn(|i| self.craft_grid[i].into_iter().collect());
+                if self.add_crafting_order(&ingredients, self.craft_count) {
+                    self.craft_selected = None;
+                }
+                return Click::Consumed;
+            }
+            if button == 0 && contains([228.0, 140.0, 164.0, 17.0], point) {
+                self.craft_grid = [None; 9];
+                self.craft_selected = None;
+                return Click::Consumed;
+            }
+            if button == 0 && contains([228.0, 162.0, 164.0, 17.0], point) {
+                self.crafts.clear();
+                self.orders.clear();
+                return Click::Consumed;
+            }
             if contains([8.0, 24.0, 132.0, 15.0], point) {
                 self.focused = true;
                 self.address_focus = false;
@@ -717,6 +807,11 @@ impl State {
             if contains([8.0, 44.0, 132.0, 100.0], point) && button <= 1 {
                 let index = self.offset + ((point.1 - 44.0) / 20.0) as usize;
                 if let Some(entry) = self.matching_stock().get(index).copied() {
+                    if let Some(cell) = self.craft_selected {
+                        let selected = self.stock.iter().position(|e| std::ptr::eq(e, entry));
+                        self.craft_grid[cell] = if button == 0 { selected } else { None };
+                        return Click::Consumed;
+                    }
                     let (wire, stack, available) =
                         (entry.wire.clone(), entry.stack.clone(), entry.amount);
                     if let Some(order) = self.orders.iter_mut().find(|o| o.wire == wire) {
@@ -751,6 +846,76 @@ impl State {
         for (idx, &(action, _)) in self.buttons().iter().enumerate() {
             if contains(self.button_rect(idx), point) {
                 return match action {
+                    "category_new" => {
+                        if !self.block_settings_loaded || self.categories.len() >= 4096 {
+                            return Click::Consumed;
+                        }
+                        self.commit_category_name();
+                        self.categories.push(CategoryEntry {
+                            persistent: Tag::Compound(Default::default()),
+                            resolved: None,
+                        });
+                        self.category_selected = self.categories.len() - 1;
+                        self.offset = self.category_selected.saturating_sub(2);
+                        self.category_name.clear();
+                        self.category_editing = true;
+                        self.category_dirty = true;
+                        Click::Consumed
+                    }
+                    "category_edit" => {
+                        if let Some(entry) = self.categories.get(self.category_selected) {
+                            self.category_name = category_name(&entry.persistent);
+                            self.category_editing = true;
+                        }
+                        Click::Consumed
+                    }
+                    "category_up" | "category_down" => {
+                        self.commit_category_name();
+                        let from = self.category_selected;
+                        let to = if action == "category_up" {
+                            from.saturating_sub(1)
+                        } else {
+                            (from + 1).min(self.categories.len().saturating_sub(1))
+                        };
+                        if from < self.categories.len() {
+                            self.categories.swap(from, to);
+                            self.category_selected = to;
+                            self.category_dirty = true;
+                        }
+                        Click::Consumed
+                    }
+                    "category_remove" => {
+                        let Some(entry) = self.categories.get(self.category_selected) else {
+                            return Click::Consumed;
+                        };
+                        let Some(pos) = self.pos_raw else {
+                            return Click::Consumed;
+                        };
+                        let mut w = Writer::new();
+                        w.i64(pos);
+                        if let Some((_, wire)) = &entry.resolved {
+                            w.bytes(wire);
+                        } else if entry.persistent.get("id").is_some() {
+                            return Click::Consumed;
+                        }
+                        let refund = entry.resolved.is_some();
+                        self.categories.remove(self.category_selected);
+                        self.category_selected = self
+                            .category_selected
+                            .min(self.categories.len().saturating_sub(1));
+                        self.category_dirty = true;
+                        self.category_editing = false;
+                        if refund {
+                            Click::Send("create:refund_stock_keeper_category", w.data)
+                        } else {
+                            Click::Consumed
+                        }
+                    }
+                    "category_save" => {
+                        self.commit_category_name();
+                        self.category_apply = true;
+                        Click::Consumed
+                    }
                     "schedule_add" => {
                         if self.schedule.len() >= 1024 {
                             return Click::Consumed;
@@ -1001,6 +1166,8 @@ impl State {
                 self.pending_stock.extend(entries);
                 if last {
                     self.stock = std::mem::take(&mut self.pending_stock);
+                    self.craft_grid = [None; 9];
+                    self.craft_selected = None;
                     self.offset = self
                         .offset
                         .min(self.matching_stock().len().saturating_sub(5));
@@ -1028,6 +1195,183 @@ impl State {
 
     pub(super) fn attribute_reference_slot(&self) -> Option<usize> {
         (self.variant == Variant::AttributeFilter).then_some(300)
+    }
+
+    pub(super) fn resolve_categories(
+        &mut self,
+        mut resolve: impl FnMut(&Tag) -> Option<(Stack, Vec<u8>)>,
+    ) {
+        for entry in &mut self.categories {
+            if entry.resolved.is_none() && entry.persistent.get("id").is_some() {
+                entry.resolved = resolve(&entry.persistent);
+            }
+        }
+    }
+
+    pub(super) fn set_category_stack(
+        &mut self,
+        persistent: Tag,
+        stack: Option<(Stack, Vec<u8>)>,
+    ) -> bool {
+        if self.variant != Variant::StockKeeperCategory || !self.category_editing {
+            return false;
+        }
+        let Some(entry) = self.categories.get_mut(self.category_selected) else {
+            return false;
+        };
+        if !matches!(persistent, Tag::Compound(_)) {
+            return false;
+        }
+        entry.persistent = persistent;
+        entry.resolved = stack;
+        self.category_dirty = true;
+        true
+    }
+
+    fn commit_category_name(&mut self) {
+        if !self.category_editing {
+            return;
+        }
+        if let Some(entry) = self.categories.get_mut(self.category_selected)
+            && let Tag::Compound(persistent) = &mut entry.persistent
+            && persistent.contains_key(&JavaString::from("id"))
+        {
+            let components = persistent
+                .entry("components".into())
+                .or_insert_with(|| Tag::Compound(Default::default()));
+            if let Tag::Compound(components) = components {
+                let previous = components.get(&JavaString::from("minecraft:custom_name"));
+                let desired = if self.category_name.trim().is_empty() {
+                    None
+                } else {
+                    Some(Tag::String(self.category_name.as_str().into()))
+                };
+                if previous == desired.as_ref() {
+                    return;
+                }
+                if self.category_name.trim().is_empty() {
+                    components.remove(&JavaString::from("minecraft:custom_name"));
+                } else {
+                    components.insert(
+                        "minecraft:custom_name".into(),
+                        Tag::String(self.category_name.as_str().into()),
+                    );
+                }
+                entry.resolved = None;
+                self.category_dirty = true;
+            }
+        }
+    }
+
+    fn category_packet(&self) -> Click {
+        let Some(pos) = self.pos_raw.filter(|_| self.block_settings_loaded) else {
+            return Click::Consumed;
+        };
+        if self
+            .categories
+            .iter()
+            .any(|entry| entry.persistent.get("id").is_some() && entry.resolved.is_none())
+        {
+            return Click::Consumed;
+        }
+        let mut w = Writer::new();
+        w.i64(pos);
+        w.varint(self.categories.len() as i32);
+        for entry in &self.categories {
+            if let Some((_, wire)) = &entry.resolved {
+                w.bytes(wire);
+            } else {
+                w.varint(0);
+            }
+        }
+        Click::Send("create:configure_stock_keeper_categories", w.data)
+    }
+
+    pub(super) fn flush_categories(
+        &mut self,
+        resolve: impl FnMut(&Tag) -> Option<(Stack, Vec<u8>)>,
+    ) -> Click {
+        self.commit_category_name();
+        self.resolve_categories(resolve);
+        let click = self.category_packet();
+        if matches!(click, Click::Send(..)) {
+            self.category_dirty = false;
+        }
+        click
+    }
+
+    pub(super) fn take_category_apply(&mut self) -> bool {
+        std::mem::take(&mut self.category_apply)
+    }
+
+    /// Sends the categories on menu close only when something was edited.
+    pub(super) fn close_categories(
+        &mut self,
+        resolve: impl FnMut(&Tag) -> Option<(Stack, Vec<u8>)>,
+    ) -> Click {
+        self.commit_category_name();
+        if !self.category_dirty {
+            return Click::Ignored;
+        }
+        self.flush_categories(resolve)
+    }
+
+    pub(super) fn schedule_ghost_items(&self) -> Vec<Option<&Tag>> {
+        let Some(data) = self.schedule_target().and_then(|t| t.get("Data")) else {
+            return Vec::new();
+        };
+        match self.schedule_target().map(schedule_kind).as_deref() {
+            Some("create:item_threshold") => vec![data.get("Item")],
+            Some("create:fluid_threshold") => vec![data.get("Bucket")],
+            Some("create:redstone_link") => match data.get("Frequency") {
+                Some(Tag::List(items)) => vec![items.first(), items.get(1)],
+                _ => vec![None, None],
+            },
+            _ => Vec::new(),
+        }
+    }
+
+    // Only an explicit user ghost edit reaches this method; server slot hydration
+    // never replaces retained schedule data with an initially empty proxy slot.
+    pub(super) fn edit_schedule_ghost(&mut self, slot: usize, persistent: Tag) -> bool {
+        if self.variant != Variant::Schedule || !matches!(persistent, Tag::Compound(_)) {
+            return false;
+        }
+        let kind = self
+            .schedule_target()
+            .map(schedule_kind)
+            .unwrap_or_default();
+        let Some(Tag::Compound(data)) = self.schedule_target_mut().and_then(|t| t.get_mut("Data"))
+        else {
+            return false;
+        };
+        match kind.as_str() {
+            "create:item_threshold" | "create:fluid_threshold" if slot == 0 => {
+                data.insert(
+                    if kind == "create:item_threshold" {
+                        "Item"
+                    } else {
+                        "Bucket"
+                    }
+                    .into(),
+                    persistent,
+                );
+            }
+            "create:redstone_link" if slot < 2 => {
+                let frequency = data
+                    .entry("Frequency".into())
+                    .or_insert_with(|| Tag::List(vec![Tag::Compound(Default::default()); 2]));
+                let Tag::List(items) = frequency else {
+                    return false;
+                };
+                if items.len() != 2 {
+                    return false;
+                }
+                items[slot] = persistent;
+            }
+            _ => return false,
+        }
+        true
     }
 
     pub(super) fn resolve_attributes(
@@ -1193,6 +1537,54 @@ impl State {
         self.attribute_candidates = candidates;
         if changed {
             self.candidate_offset = 0;
+        }
+    }
+
+    /// Append attributes established by the real item/recipe/capability context.
+    /// This accepts persistent attributes, never raw registry ordinals.
+    pub(super) fn extend_attribute_candidates(
+        &mut self,
+        attributes: impl IntoIterator<Item = Tag>,
+    ) {
+        if self.variant != Variant::AttributeFilter {
+            return;
+        }
+        for data in attributes.into_iter().take(4096) {
+            let kind = match data.get("type") {
+                Some(Tag::String(kind)) => kind.to_string_lossy(),
+                _ => continue,
+            };
+            if !SINGLETON_ATTRIBUTES.contains(&kind.as_str())
+                && !matches!(
+                    kind.as_str(),
+                    "create:in_tag"
+                        | "create:in_item_group"
+                        | "create:added_by"
+                        | "create:has_enchant"
+                        | "create:shulker_fill_level"
+                        | "create:has_color"
+                        | "create:has_fluid"
+                        | "create:has_name"
+                        | "create:book_author"
+                        | "create:book_copy"
+                )
+            {
+                continue;
+            }
+            if self.attribute_candidates.len() >= 4096 {
+                break;
+            }
+            if !self
+                .attribute_candidates
+                .iter()
+                .any(|entry| entry.data == data)
+            {
+                self.attribute_candidates.push(AttributeEntry {
+                    label: attribute_label(&data),
+                    data,
+                    inverted: false,
+                });
+            }
         }
     }
 
@@ -1486,6 +1878,21 @@ impl State {
             return;
         }
         match self.variant {
+            Variant::StockKeeperCategory if !self.block_settings_loaded => {
+                if let Some(Tag::List(entries)) = tag.get("Categories")
+                    && entries.len() <= 4096
+                    && entries.iter().all(|t| matches!(t, Tag::Compound(_)))
+                {
+                    self.categories = entries
+                        .iter()
+                        .map(|persistent| CategoryEntry {
+                            persistent: persistent.clone(),
+                            resolved: None,
+                        })
+                        .collect();
+                    self.block_settings_loaded = true;
+                }
+            }
             Variant::Schematicannon => {
                 let Some(options) = tag.get("Options") else {
                     return;
@@ -1575,6 +1982,75 @@ impl State {
         }
     }
 
+    pub(super) fn catalog_stacks(&self) -> impl Iterator<Item = &Stack> {
+        self.stock.iter().map(|entry| &entry.stack)
+    }
+
+    /// Each alternative is an actual catalog index matched by a real recipe's
+    /// ingredient predicate. The caller supplies the recipe's padded 3x3 grid.
+    pub(super) fn add_crafting_order(&mut self, ingredients: &[Vec<usize>; 9], count: i32) -> bool {
+        if self.variant != Variant::StockKeeperRequest
+            || !(1..=256).contains(&count)
+            || ingredients.iter().all(Vec::is_empty)
+            || ingredients.iter().flatten().any(|&i| i >= self.stock.len())
+        {
+            return false;
+        }
+        let mut remaining: Vec<_> = self
+            .stock
+            .iter()
+            .map(|entry| {
+                entry.amount.saturating_sub(
+                    self.orders
+                        .iter()
+                        .find(|o| o.wire == entry.wire)
+                        .map_or(0, |o| o.amount),
+                )
+            })
+            .collect();
+        let mut additions = vec![0i32; self.stock.len()];
+        let mut crafts: Vec<CraftOrder> = Vec::new();
+        for _ in 0..count {
+            let mut pattern = Vec::with_capacity(9);
+            for alternatives in ingredients {
+                if alternatives.is_empty() {
+                    pattern.push(vec![0]);
+                    continue;
+                }
+                let Some(index) = alternatives.iter().copied().find(|&i| remaining[i] > 0) else {
+                    return false;
+                };
+                remaining[index] -= 1;
+                additions[index] += 1;
+                pattern.push(self.stock[index].wire.clone());
+            }
+            if let Some(existing) = crafts.iter_mut().find(|c| c.pattern == pattern) {
+                existing.count += 1;
+            } else {
+                crafts.push(CraftOrder { pattern, count: 1 });
+            }
+        }
+        if self.crafts.len().saturating_add(crafts.len()) > 4096 {
+            return false;
+        }
+        for (entry, amount) in self.stock.iter().zip(additions) {
+            if amount == 0 {
+                continue;
+            }
+            if let Some(order) = self.orders.iter_mut().find(|o| o.wire == entry.wire) {
+                order.amount += amount;
+            } else {
+                self.orders.push(OrderEntry {
+                    stack: entry.stack.clone(),
+                    wire: entry.wire.clone(),
+                    amount,
+                });
+            }
+        }
+        self.crafts.extend(crafts);
+        true
+    }
+
     fn matching_stock(&self) -> Vec<&StockEntry> {
         let search = self.search.to_lowercase();
         self.stock
@@ -1588,13 +2064,39 @@ impl State {
     }
 
     pub(super) fn visible_items(&self) -> Vec<((f32, f32), &Stack)> {
-        self.matching_stock()
+        if self.variant == Variant::StockKeeperCategory {
+            return self
+                .categories
+                .iter()
+                .skip(self.offset)
+                .take(3)
+                .enumerate()
+                .filter_map(|(i, e)| {
+                    e.resolved
+                        .as_ref()
+                        .map(|(stack, _)| ((8.0, 20.0 + i as f32 * 18.0), stack))
+                })
+                .collect();
+        }
+        let mut visible: Vec<_> = self
+            .matching_stock()
             .into_iter()
             .skip(self.offset)
             .take(5)
             .enumerate()
             .map(|(i, e)| ((8.0, 44.0 + i as f32 * 20.0), &e.stack))
-            .collect()
+            .collect();
+        if self.variant == Variant::StockKeeperRequest {
+            visible.extend(self.craft_grid.iter().enumerate().filter_map(|(i, index)| {
+                index.and_then(|index| self.stock.get(index)).map(|e| {
+                    (
+                        (238.0 + (i % 3) as f32 * 18.0, 38.0 + (i / 3) as f32 * 18.0),
+                        &e.stack,
+                    )
+                })
+            }));
+        }
+        visible
     }
 
     fn order_packet(&self, encode: bool) -> Click {
@@ -1611,7 +2113,31 @@ impl State {
             w.bytes(&order.wire);
             w.varint(order.amount);
         }
-        w.varint(0); // PackageOrderWithCrafts.orderedCrafts: plain stock orders.
+        let mut requirements: std::collections::BTreeMap<Vec<u8>, i64> = Default::default();
+        for craft in &self.crafts {
+            for wire in &craft.pattern {
+                if wire != &[0] {
+                    *requirements.entry(wire.clone()).or_default() += i64::from(craft.count);
+                }
+            }
+        }
+        if requirements.iter().any(|(wire, count)| {
+            self.orders
+                .iter()
+                .find(|o| &o.wire == wire)
+                .is_none_or(|o| i64::from(o.amount) < *count)
+        }) {
+            return Click::Consumed;
+        }
+        w.varint(self.crafts.len() as i32);
+        for craft in &self.crafts {
+            w.varint(craft.pattern.len() as i32);
+            for wire in &craft.pattern {
+                w.bytes(wire);
+                w.varint(1);
+            }
+            w.varint(craft.count);
+        }
         w.string(&self.address);
         w.bool(encode);
         Click::Send("create:logistics_package_request", w.data)
@@ -1648,14 +2174,21 @@ impl State {
         if !self.focused {
             return;
         }
-        let target = if self.variant == Variant::Schedule {
+        let target = if self.variant == Variant::StockKeeperCategory {
+            &mut self.category_name
+        } else if self.variant == Variant::Schedule {
             &mut self.schedule_text
         } else if self.address_focus {
             &mut self.address
         } else {
             &mut self.search
         };
-        let remaining = 256usize.saturating_sub(target.chars().count());
+        let limit: usize = if self.variant == Variant::StockKeeperCategory {
+            28
+        } else {
+            256
+        };
+        let remaining = limit.saturating_sub(target.chars().count());
         target.extend(text.chars().filter(|c| !c.is_control()).take(remaining));
         if !self.address_focus {
             self.offset = 0;
@@ -1667,7 +2200,9 @@ impl State {
         }
         match key {
             KeyCode::Backspace => {
-                if self.variant == Variant::Schedule {
+                if self.variant == Variant::StockKeeperCategory {
+                    self.category_name.pop();
+                } else if self.variant == Variant::Schedule {
                     self.schedule_text.pop();
                 } else if self.address_focus {
                     self.address.pop();
@@ -1679,7 +2214,10 @@ impl State {
             }
             KeyCode::Enter => {
                 self.focused = false;
-                if self.variant == Variant::Schedule {
+                if self.variant == Variant::StockKeeperCategory {
+                    self.commit_category_name();
+                    Click::Consumed
+                } else if self.variant == Variant::Schedule {
                     self.commit_schedule_text();
                     self.schedule_packet()
                 } else if self.variant == Variant::PackageFilter {
@@ -1696,6 +2234,23 @@ impl State {
         }
     }
     pub(super) fn wheel(&mut self, point: (f32, f32), delta: f32) -> bool {
+        if self.variant == Variant::StockKeeperRequest
+            && contains([228.0, 96.0, 164.0, 17.0], point)
+        {
+            self.craft_count = self
+                .craft_count
+                .saturating_add(delta.signum() as i32)
+                .clamp(1, 256);
+            return true;
+        }
+        if self.variant == Variant::StockKeeperCategory && contains([8.0, 20.0, 190.0, 54.0], point)
+        {
+            self.offset = self
+                .offset
+                .saturating_add_signed(-delta.signum() as isize)
+                .min(self.categories.len().saturating_sub(3));
+            return true;
+        }
         if self.variant == Variant::RedstoneRequester
             && self.block_settings_loaded
             && contains([27.0, 28.0, 176.0, 18.0], point)
@@ -1752,6 +2307,7 @@ impl State {
             "stock_batches": self.stock_response_batches,
             "stock_items": self.stock_item_count,
             "catalog_items": self.stock.len(),
+            "crafting_patterns": self.crafts.len(),
             "orders": self.orders.iter().map(|o|json!({"item":o.stack.item,"amount":o.amount})).collect::<Vec<_>>(),
             "address": self.address,
             "search": self.search,
@@ -1790,6 +2346,26 @@ impl State {
                 }
             })
             .collect();
+        if self.variant == Variant::StockKeeperCategory {
+            for (i, entry) in self.categories.iter().skip(self.offset).take(3).enumerate() {
+                nodes.push(Node {
+                    id: format!("create-category-{}", self.offset + i),
+                    kind: Kind::Row,
+                    label: Some(category_name(&entry.persistent)),
+                    rect: [ox + 8.0, oy + 20.0 + i as f32 * 18.0, 190.0, 17.0],
+                    enabled: true,
+                });
+            }
+            if self.category_editing {
+                nodes.push(Node {
+                    id: "create-category-name".into(),
+                    kind: Kind::Field,
+                    label: Some("Category name".into()),
+                    rect: [ox + 40.0, oy + 80.0, 160.0, 16.0],
+                    enabled: true,
+                });
+            }
+        }
         if self.variant == Variant::AttributeFilter {
             for (i, entry) in self
                 .attribute_candidates
@@ -1866,6 +2442,38 @@ impl State {
             });
         }
         if self.variant == Variant::StockKeeperRequest {
+            for i in 0..9 {
+                nodes.push(Node {
+                    id: format!("create-craft-cell-{i}"),
+                    kind: Kind::Button,
+                    label: Some(format!("Ingredient {} (right click clears)", i + 1)),
+                    rect: [
+                        ox + 238.0 + (i % 3) as f32 * 18.0,
+                        oy + 38.0 + (i / 3) as f32 * 18.0,
+                        18.0,
+                        18.0,
+                    ],
+                    enabled: true,
+                });
+            }
+            for (id, label, y) in [
+                (
+                    "count",
+                    format!("Crafts: {} (scroll)", self.craft_count),
+                    96.0,
+                ),
+                ("add", "Add crafting order".into(), 118.0),
+                ("clear", "Clear pattern".into(), 140.0),
+                ("reset", "Clear all orders".into(), 162.0),
+            ] {
+                nodes.push(Node {
+                    id: format!("create-craft-{id}"),
+                    kind: Kind::Button,
+                    label: Some(label),
+                    rect: [ox + 228.0, oy + y, 164.0, 17.0],
+                    enabled: true,
+                });
+            }
             for (i, entry) in self
                 .matching_stock()
                 .into_iter()
@@ -1940,6 +2548,41 @@ impl State {
             title
         };
         batch.text(atlas, heading, ox + 8.0, oy + 6.0, 0xff404040, false);
+        if self.variant == Variant::StockKeeperCategory {
+            for (i, entry) in self.categories.iter().skip(self.offset).take(3).enumerate() {
+                let top = oy + 20.0 + i as f32 * 18.0;
+                let start = batch.vertices.len();
+                batch.text(
+                    atlas,
+                    &category_name(&entry.persistent),
+                    ox + 28.0,
+                    top + 4.0,
+                    if self.offset + i == self.category_selected {
+                        0xff006699
+                    } else {
+                        0xff202020
+                    },
+                    false,
+                );
+                batch.clip_since(start, ox + 28.0, top, ox + 198.0, top + 17.0);
+            }
+            if self.category_editing {
+                recessed_panel(
+                    batch,
+                    atlas,
+                    [ox + 40.0, oy + 80.0, 160.0, 16.0],
+                    0xff242424,
+                );
+                batch.text(
+                    atlas,
+                    &self.category_name,
+                    ox + 43.0,
+                    oy + 84.0,
+                    0xffffffff,
+                    false,
+                );
+            }
+        }
         if self.variant == Variant::AttributeFilter {
             for (i, entry) in self
                 .attribute_candidates
@@ -2056,6 +2699,40 @@ impl State {
             );
         }
         if self.variant == Variant::StockKeeperRequest {
+            batch.text(
+                atlas,
+                "Crafting pattern",
+                ox + 228.0,
+                oy + 22.0,
+                0xff202020,
+                false,
+            );
+            for i in 0..9 {
+                recessed_panel(
+                    batch,
+                    atlas,
+                    [
+                        ox + 238.0 + (i % 3) as f32 * 18.0,
+                        oy + 38.0 + (i / 3) as f32 * 18.0,
+                        18.0,
+                        18.0,
+                    ],
+                    if self.craft_selected == Some(i) {
+                        0xff88bbdd
+                    } else {
+                        0xff888888
+                    },
+                );
+            }
+            for (label, y) in [
+                (format!("Crafts: {} (scroll)", self.craft_count), 96.0),
+                ("Add crafting order".into(), 118.0),
+                ("Clear pattern".into(), 140.0),
+                ("Clear all orders".into(), 162.0),
+            ] {
+                recessed_panel(batch, atlas, [ox + 228.0, oy + y, 164.0, 17.0], 0xffaaaaaa);
+                batch.text(atlas, &label, ox + 231.0, oy + y + 4.0, 0xff202020, false);
+            }
             recessed_panel(batch, atlas, [ox + 8.0, oy + 24.0, 132.0, 15.0], 0xff242424);
             batch.text(atlas, &self.search, ox + 10.0, oy + 27.0, 0xffffffff, false);
             for (i, entry) in self
@@ -2136,6 +2813,23 @@ impl State {
             recessed_panel(batch, atlas, [ox + x, oy + y, bw, bh], fill);
             batch.text(atlas, label, ox + x + 4.0, oy + y + 3.0, 0xff202020, false);
         }
+    }
+}
+
+fn category_name(tag: &Tag) -> String {
+    if let Some(name) = tag
+        .get("components")
+        .and_then(|t| t.get("minecraft:custom_name"))
+    {
+        return horizon_client::scoreboard::comp_text(&horizon_client::scoreboard::tag_to_json(
+            name,
+        ))
+        .resolve_legacy()
+        .plain();
+    }
+    match tag.get("id") {
+        Some(Tag::String(id)) => id.to_string_lossy(),
+        _ => "Empty category".into(),
     }
 }
 
@@ -2272,6 +2966,86 @@ pub(super) fn fixture_extra(id: &str) -> Option<Vec<u8>> {
 mod tests {
     use super::*;
     use horizon_protocol::buf::pack_block_pos;
+
+    #[test]
+    fn explicit_schedule_ghost_edits_preserve_unknown_data_and_target_real_slot() {
+        let mut state = State::open(Variant::Schedule.id(), &extra_for(Variant::Schedule))
+            .unwrap()
+            .unwrap();
+        let mut target = new_schedule_target("create:redstone_link");
+        if let Some(Tag::Compound(data)) = target.get_mut("Data") {
+            data.insert("Retained".into(), Tag::Int(73));
+            data.insert(
+                "Frequency".into(),
+                Tag::List(vec![Tag::Compound(Default::default()); 2]),
+            );
+        }
+        state.schedule.push(ScheduleEntry {
+            instruction: new_schedule_target("create:destination"),
+            conditions: vec![vec![target]],
+        });
+        state.schedule_condition = Some((0, 0));
+        let stack = Tag::compound([
+            ("id", Tag::String("minecraft:redstone".into())),
+            ("count", Tag::Int(1)),
+        ]);
+        assert!(state.edit_schedule_ghost(1, stack.clone()));
+        assert_eq!(state.schedule_ghost_items()[1], Some(&stack));
+        assert_eq!(
+            state
+                .schedule_target()
+                .unwrap()
+                .get("Data")
+                .unwrap()
+                .get("Retained"),
+            Some(&Tag::Int(73))
+        );
+        assert!(!state.edit_schedule_ghost(2, Tag::Compound(Default::default())));
+    }
+
+    #[test]
+    fn manual_crafting_orders_allocate_concrete_stock_and_encode_nine_slots() {
+        let mut state = State::open(
+            Variant::StockKeeperRequest.id(),
+            &extra_for(Variant::StockKeeperRequest),
+        )
+        .unwrap()
+        .unwrap();
+        let mut item = Writer::new();
+        for value in [1, 4, 0, 0] {
+            item.varint(value);
+        }
+        let wire = item.data;
+        state.stock.push(StockEntry {
+            name: "Stone".into(),
+            stack: Stack::new(4, 1),
+            wire: wire.clone(),
+            amount: 8,
+        });
+        let ingredients = std::array::from_fn(|i| if i == 4 { vec![0] } else { Vec::new() });
+        assert!(state.add_crafting_order(&ingredients, 3));
+        assert!(!state.add_crafting_order(&ingredients, 6));
+        assert_eq!(state.orders[0].amount, 3);
+        let Click::Send(channel, bytes) = state.order_packet(false) else {
+            panic!("missing crafting order")
+        };
+        assert_eq!(channel, "create:logistics_package_request");
+        let mut r = Reader::new(&bytes);
+        r.i64().unwrap();
+        assert_eq!(r.varint().unwrap(), 1);
+        assert_eq!(decode_slot_767(&mut r).unwrap().unwrap().item, 4);
+        assert_eq!(r.varint().unwrap(), 3);
+        assert_eq!(r.varint().unwrap(), 1);
+        assert_eq!(r.varint().unwrap(), 9);
+        for i in 0..9 {
+            assert_eq!(decode_slot_767(&mut r).unwrap().is_some(), i == 4);
+            assert_eq!(r.varint().unwrap(), 1);
+        }
+        assert_eq!(r.varint().unwrap(), 3);
+        assert_eq!(r.string(32767).unwrap(), "");
+        assert!(!r.bool().unwrap());
+        assert_eq!(r.remaining(), 0);
+    }
 
     pub(super) fn extra_for(v: Variant) -> Vec<u8> {
         let mut w = Writer::new();
@@ -2789,5 +3563,169 @@ mod tests {
                 }
             }
         }
+    }
+
+    fn schedule_with_redstone_link(frequency: Vec<Tag>) -> State {
+        let mut state = State::open(Variant::Schedule.id(), &extra_for(Variant::Schedule))
+            .unwrap()
+            .unwrap();
+        let mut target = new_schedule_target("create:redstone_link");
+        if let Some(Tag::Compound(data)) = target.get_mut("Data") {
+            data.insert("Frequency".into(), Tag::List(frequency));
+        }
+        state.schedule.push(ScheduleEntry {
+            instruction: new_schedule_target("create:destination"),
+            conditions: vec![vec![target]],
+        });
+        state.schedule_condition = Some((0, 0));
+        state
+    }
+
+    fn stock_stack_tag(id: &str) -> Tag {
+        Tag::compound([("id", Tag::String(id.into())), ("count", Tag::Int(1))])
+    }
+
+    fn category_state() -> State {
+        let mut state = State::open(
+            Variant::StockKeeperCategory.id(),
+            &extra_for(Variant::StockKeeperCategory),
+        )
+        .unwrap()
+        .unwrap();
+        state.sync_block_entity(&Tag::compound([(
+            "Categories",
+            Tag::List(vec![stock_stack_tag("minecraft:stone")]),
+        )]));
+        assert!(state.block_settings_loaded);
+        state
+    }
+
+    fn click_category_button(state: &mut State, action: &str) {
+        let idx = state
+            .buttons()
+            .iter()
+            .position(|(id, _)| *id == action)
+            .unwrap();
+        let [x, y, _, _] = state.button_rect(idx);
+        assert!(matches!(
+            state.click((x + 1.0, y + 1.0), 0),
+            Click::Consumed
+        ));
+    }
+
+    fn rename_first_category_and_apply(state: &mut State, name: &str) {
+        click_category_button(state, "category_edit");
+        state.category_name = name.into();
+        click_category_button(state, "category_save");
+    }
+
+    #[test]
+    fn schedule_ghost_edit_changes_only_the_targeted_slot_and_keeps_other_entry_nbt() {
+        let first = Tag::compound([
+            ("id", Tag::String("minecraft:stone".into())),
+            ("count", Tag::Int(1)),
+            ("components", Tag::compound([("minecraft:damage", Tag::Int(4))])),
+        ]);
+        let second = Tag::compound([
+            ("id", Tag::String("minecraft:dirt".into())),
+            ("count", Tag::Int(1)),
+            ("UnknownKey", Tag::Int(11)),
+        ]);
+        let mut state = schedule_with_redstone_link(vec![first.clone(), second.clone()]);
+        let replacement = stock_stack_tag("minecraft:redstone");
+        assert!(state.edit_schedule_ghost(0, replacement.clone()));
+        assert_eq!(
+            state.schedule_ghost_items(),
+            vec![Some(&replacement), Some(&second)]
+        );
+        assert!(state.edit_schedule_ghost(1, first.clone()));
+        assert_eq!(
+            state.schedule_ghost_items(),
+            vec![Some(&replacement), Some(&first)]
+        );
+    }
+
+    #[test]
+    fn empty_schedule_never_accepts_a_ghost_edit_and_server_snapshots_keep_ghosts() {
+        let mut empty = State::open(Variant::Schedule.id(), &extra_for(Variant::Schedule))
+            .unwrap()
+            .unwrap();
+        assert!(empty.schedule_ghost_items().is_empty());
+        assert!(!empty.edit_schedule_ghost(0, stock_stack_tag("minecraft:stone")));
+        assert!(empty.schedule_ghost_items().is_empty());
+
+        let kept = stock_stack_tag("minecraft:stone");
+        let mut state = schedule_with_redstone_link(vec![kept.clone(), kept.clone()]);
+        state.sync_block_entity(&Tag::Compound(Default::default()));
+        assert_eq!(
+            state.schedule_ghost_items(),
+            vec![Some(&kept), Some(&kept)]
+        );
+        assert!(!state.edit_schedule_ghost(0, Tag::String("not a stack".into())));
+        assert_eq!(
+            state.schedule_ghost_items(),
+            vec![Some(&kept), Some(&kept)]
+        );
+    }
+
+    #[test]
+    fn category_rename_apply_flushes_exactly_one_packet_then_clears_dirty() {
+        let mut state = category_state();
+        assert!(!state.category_dirty);
+        rename_first_category_and_apply(&mut state, "Tools");
+        assert!(state.category_dirty);
+        assert!(state.take_category_apply());
+
+        let mut resolved_names = Vec::new();
+        let click = state.flush_categories(|tag| {
+            resolved_names.push(category_name(tag));
+            Some((Stack::new(1, 1), vec![0xAA]))
+        });
+        let Click::Send(channel, bytes) = click else {
+            panic!("missing category packet")
+        };
+        assert_eq!(channel, "create:configure_stock_keeper_categories");
+        let mut r = Reader::new(&bytes);
+        assert_eq!(r.i64().unwrap(), pack_block_pos([1, 64, 1]));
+        assert_eq!(r.varint().unwrap(), 1);
+        assert_eq!(r.rest(), [0xAA]);
+        assert_eq!(resolved_names, ["Tools"]);
+        assert!(!state.category_dirty);
+    }
+
+    #[test]
+    fn category_second_flush_after_apply_emits_nothing() {
+        let mut state = category_state();
+        rename_first_category_and_apply(&mut state, "Tools");
+        assert!(state.take_category_apply());
+        let resolve = |_: &Tag| Some((Stack::new(1, 1), vec![0xAA]));
+        assert!(matches!(
+            state.flush_categories(resolve),
+            Click::Send(..)
+        ));
+        assert!(!state.take_category_apply());
+        assert!(matches!(state.close_categories(resolve), Click::Ignored));
+    }
+
+    #[test]
+    fn unresolved_category_flush_does_not_send_and_keeps_data_dirty() {
+        let mut state = category_state();
+        rename_first_category_and_apply(&mut state, "Tools");
+        assert!(state.take_category_apply());
+        assert!(matches!(
+            state.flush_categories(|_| None),
+            Click::Consumed
+        ));
+        assert!(state.category_dirty);
+        assert!(matches!(state.close_categories(|_| None), Click::Consumed));
+        assert!(state.category_dirty);
+        assert_eq!(state.categories.len(), 1);
+        assert_eq!(category_name(&state.categories[0].persistent), "Tools");
+        assert!(state.categories[0].resolved.is_none());
+        assert!(matches!(
+            state.flush_categories(|_| Some((Stack::new(1, 1), vec![0xAA]))),
+            Click::Send(..)
+        ));
+        assert!(!state.category_dirty);
     }
 }

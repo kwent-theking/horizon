@@ -145,7 +145,7 @@ impl Variant {
             Self::AccessoriesOriginal | Self::AccessoriesExperimental => (370.0, 240.0),
             Self::Curios => (246.0, 210.0),
             Self::L2TabsCurios => (246.0, 216.0),
-            Self::AetherAccessories => (370.0, 240.0),
+            Self::AetherAccessories => (470.0, 240.0),
             Self::SophisticatedBackpack | Self::SophisticatedSettings => (390.0, 270.0),
         }
     }
@@ -173,6 +173,8 @@ pub(super) struct State {
     backpack_pos: Option<[i32; 3]>,
     backpack_host: Option<usize>,
     backpack_subslot: Option<usize>,
+    backpack_host_entity: Option<i32>,
+    backpack_provider: Option<(String, String, i32)>,
     cols_taken: i32,
     cursor_update: Option<Option<Stack>>,
     contents_update: Option<(i32, Vec<Option<Stack>>, Option<Stack>)>,
@@ -182,6 +184,7 @@ pub(super) struct State {
     icons: BTreeMap<String, String>,
     render_page: usize,
     backpack_contents: BTreeMap<u128, Tag>,
+    backpack_contents_sizes: BTreeMap<u128, usize>,
     client_info: Option<Tag>,
     settings_category: &'static str,
     selected_settings: BTreeMap<&'static str, BTreeSet<usize>>,
@@ -212,6 +215,11 @@ pub(super) struct State {
     group_page: usize,
     upgrade_recipes: Vec<(i32, String, Stack)>,
     recipe_page: usize,
+    command_template: usize,
+    command_error: Option<String>,
+    curio_stacks: BTreeMap<(String, i32, i32), Option<Stack>>,
+    curio_stack_tags: BTreeMap<(String, i32, i32), Tag>,
+    curio_registry: Option<Tag>,
 }
 
 impl State {
@@ -228,6 +236,8 @@ impl State {
         let mut backpack_pos = None;
         let mut backpack_host = None;
         let mut backpack_subslot = None;
+        let mut backpack_host_entity = None;
+        let mut backpack_provider = None;
         let mut inv_slots = 27;
         let mut upg_slots = 0;
         let mut cols_taken = 0;
@@ -302,8 +312,9 @@ impl State {
                         }
                         2 => {
                             let handler = r.string(32767)?;
-                            let _id = r.string(32767)?;
+                            let provider_id = r.string(32767)?;
                             let slot = r.i32()?;
+                            backpack_provider = Some((handler.clone(), provider_id, slot));
                             let _from_inv = r.bool()?;
                             backpack_host = Self::backpack_handler_slot(&handler, slot);
                             if handler == "main"
@@ -315,8 +326,9 @@ impl State {
                         }
                         3 => {
                             let handler = r.string(32767)?;
-                            let _id = r.string(32767)?;
+                            let provider_id = r.string(32767)?;
                             let slot = r.i32()?;
+                            backpack_provider = Some((handler.clone(), provider_id, slot));
                             let _from_inv = r.bool()?;
                             let sub = r.i32()?;
                             backpack_subslot = Some(
@@ -336,15 +348,21 @@ impl State {
                         }
                         4 => {
                             target_entity = Some(r.i32()?);
-                            let _handler = r.string(32767)?;
-                            let _id = r.string(32767)?;
-                            let _slot = r.i32()?;
+                            backpack_host_entity = target_entity;
+                            let handler = r.string(32767)?;
+                            let provider_id = r.string(32767)?;
+                            let slot = r.i32()?;
+                            backpack_host = Self::backpack_handler_slot(&handler, slot);
+                            backpack_provider = Some((handler, provider_id, slot));
                         }
                         5 => {
                             target_entity = Some(r.i32()?);
-                            let _handler = r.string(32767)?;
-                            let _id = r.string(32767)?;
-                            let _slot = r.i32()?;
+                            backpack_host_entity = target_entity;
+                            let handler = r.string(32767)?;
+                            let provider_id = r.string(32767)?;
+                            let slot = r.i32()?;
+                            backpack_host = Self::backpack_handler_slot(&handler, slot);
+                            backpack_provider = Some((handler, provider_id, slot));
                             let sub = r.i32()?;
                             backpack_subslot = Some(
                                 usize::try_from(sub)
@@ -407,6 +425,8 @@ impl State {
             backpack_pos,
             backpack_host,
             backpack_subslot,
+            backpack_host_entity,
+            backpack_provider,
             cols_taken,
             cursor_update: None,
             contents_update: None,
@@ -416,6 +436,7 @@ impl State {
             icons: BTreeMap::new(),
             render_page: 0,
             backpack_contents: BTreeMap::new(),
+            backpack_contents_sizes: BTreeMap::new(),
             client_info: None,
             settings_category: "no_sort",
             selected_settings: BTreeMap::new(),
@@ -450,6 +471,11 @@ impl State {
             group_page: 0,
             upgrade_recipes: Vec::new(),
             recipe_page: 0,
+            command_template: 0,
+            command_error: None,
+            curio_stacks: BTreeMap::new(),
+            curio_stack_tags: BTreeMap::new(),
+            curio_registry: None,
         };
         if let Some(contents) = opening_contents {
             state.hydrate_backpack(&contents)?;
@@ -536,7 +562,7 @@ impl State {
     fn fixed_own_slots(&self) -> usize {
         match self.variant {
             Variant::AccessoriesExperimental | Variant::Curios => 5.min(self.own_slots),
-            Variant::AetherAccessories => self.own_slots,
+            Variant::AetherAccessories => 13.min(self.own_slots),
             _ => 0,
         }
     }
@@ -545,6 +571,7 @@ impl State {
         match self.variant {
             Variant::AccessoriesOriginal | Variant::AccessoriesExperimental | Variant::Curios => 20,
             Variant::L2TabsCurios => 54,
+            Variant::AetherAccessories => 20,
             _ => BACKPACK_PAGE_SLOTS,
         }
     }
@@ -597,7 +624,12 @@ impl State {
             };
             return true;
         }
-        if self.backpack_last_page() == 0 || !contains([8.0, 18.0, 162.0, 126.0], point) {
+        let slot_area = if self.variant == Variant::AetherAccessories {
+            [382.0, 18.0, 72.0, 90.0]
+        } else {
+            [8.0, 18.0, 162.0, 126.0]
+        };
+        if self.backpack_last_page() == 0 || !contains(slot_area, point) {
             return false;
         }
         if delta > 0.0 {
@@ -783,10 +815,17 @@ impl State {
                 10 => Some((95.0, 44.0)),
                 11 => Some((77.0, 62.0)),
                 12 => Some((95.0, 62.0)),
-                _ => Some((
-                    134.0 + ((own - 13) % 4) as f32 * 18.0,
-                    8.0 + ((own - 13) / 4) as f32 * 18.0,
-                )),
+                _ => {
+                    let visible = self.backpack_visible();
+                    if !visible.contains(&own) {
+                        return None;
+                    }
+                    let index = own - visible.start;
+                    Some((
+                        382.0 + (index % 4) as f32 * 18.0,
+                        18.0 + (index / 4) as f32 * 18.0,
+                    ))
+                }
             };
         }
         Some((
@@ -805,8 +844,7 @@ impl State {
     }
 
     pub(super) fn backpack_host_slot(&self) -> Option<usize> {
-        self.backpack_subslot
-            .is_none()
+        (self.backpack_subslot.is_none() && self.backpack_host_entity.is_none())
             .then_some(self.backpack_host)
             .flatten()
     }
@@ -816,6 +854,71 @@ impl State {
             .is_none()
             .then_some(self.backpack_pos)
             .flatten()
+    }
+
+    pub(super) fn backpack_host_context(
+        &self,
+    ) -> Option<(Option<i32>, Option<[i32; 3]>, Option<usize>, Option<usize>)> {
+        self.variant.is_backpack().then_some((
+            self.backpack_host_entity,
+            self.backpack_pos,
+            self.backpack_host,
+            self.backpack_subslot,
+        ))
+    }
+
+    pub(super) fn backpack_host_provider(&self) -> Option<(&str, &str, i32)> {
+        self.backpack_provider
+            .as_ref()
+            .map(|(handler, id, slot)| (handler.as_str(), id.as_str(), *slot))
+    }
+
+    pub(super) fn backpack_contents(&self, uuid: u128) -> Option<&Tag> {
+        self.backpack_contents.get(&uuid)
+    }
+
+    pub(super) fn sync_upgrade_items(&mut self, items: Vec<Option<Tag>>) -> Result<()> {
+        if items.len() != self.upg_slots {
+            return Err(Error::new(
+                "upgrade metadata count differs from host layout",
+            ));
+        }
+        let mut parsed = BTreeMap::new();
+        let mut enabled = BTreeMap::new();
+        for (slot, item) in items.into_iter().enumerate() {
+            match item {
+                Some(item @ Tag::Compound(_)) => {
+                    if !matches!(item.get("id"), Some(Tag::String(_))) {
+                        return Err(Error::new("missing upgrade item identifier"));
+                    }
+                    enabled.insert(
+                        slot,
+                        !matches!(
+                            item.get("components")
+                                .and_then(|tag| tag.get("sophisticatedcore:enabled")),
+                            Some(Tag::Byte(0))
+                        ),
+                    );
+                    parsed.insert(slot, item);
+                }
+                Some(_) => return Err(Error::new("invalid upgrade item metadata")),
+                None => {}
+            }
+        }
+        let unchanged = self.upgrade_items.len() == parsed.len()
+            && self.upgrade_items.iter().all(|(slot, stored)| {
+                parsed.get(slot).is_some_and(|item| {
+                    stored.get("id") == item.get("id")
+                        && stored.get("components") == item.get("components")
+                })
+            });
+        if unchanged {
+            return Ok(());
+        }
+        self.upgrade_items = parsed;
+        self.upgrade_enabled = enabled;
+        self.upgrade_recipes.clear();
+        Ok(())
     }
 
     pub(super) fn set_backpack_item_layout(
@@ -907,6 +1010,7 @@ impl State {
         self.inv_slots..self.inv_slots + self.upg_slots
     }
 
+    #[cfg(test)]
     pub(super) fn sync_upgrade_names(&mut self, names: Vec<Option<String>>) {
         if names.len() != self.upg_slots {
             return;
@@ -936,24 +1040,69 @@ impl State {
         }
     }
 
-    pub(super) fn upgrade_recipe_source(&self) -> Option<(usize, &'static str)> {
-        if self.variant != Variant::SophisticatedBackpack
-            || self.upgrade_items.len() != 1
-            || self.own_slots != self.inv_slots + self.upg_slots + 2
-        {
-            return None;
+    pub(super) fn upgrade_child_spans(&self) -> Vec<(usize, std::ops::Range<usize>)> {
+        if self.variant != Variant::SophisticatedBackpack {
+            return Vec::new();
         }
-        let item = self.upgrade_items.get(&self.selected_upgrade)?;
-        let Tag::String(id) = item.get("id")? else {
-            return None;
-        };
-        if id.to_string_lossy() == "sophisticatedbackpacks:stonecutter_upgrade" {
-            Some((
-                own_slot_id(self.inv_slots + self.upg_slots),
-                "minecraft:stonecutting",
-            ))
-        } else {
-            None
+        let mut first = self.inv_slots + self.upg_slots;
+        let mut spans = Vec::new();
+        // UpgradeHandler iterates installed slots in ascending order; menu appends each container's children.
+        for (&slot, item) in &self.upgrade_items {
+            let Some(Tag::String(id)) = item.get("id") else {
+                return Vec::new();
+            };
+            let count = match id.to_string_lossy().as_str() {
+                "sophisticatedbackpacks:stonecutter_upgrade" => 2,
+                "sophisticatedbackpacks:tank_upgrade" => 4,
+                "sophisticatedbackpacks:battery_upgrade" => 2,
+                "sophisticatedbackpacks:anvil_upgrade" => 3,
+                "sophisticatedbackpacks:smithing_upgrade" => 4,
+                "sophisticatedbackpacks:smelting_upgrade"
+                | "sophisticatedbackpacks:smoking_upgrade"
+                | "sophisticatedbackpacks:blasting_upgrade" => 3,
+                "sophisticatedbackpacks:pump_upgrade"
+                | "sophisticatedbackpacks:advanced_pump_upgrade"
+                | "sophisticatedbackpacks:xp_pump_upgrade"
+                | "sophisticatedbackpacks:inception_upgrade" => 0,
+                // Filter/disc counts are server-configurable. Never infer their span from an item name.
+                _ => return Vec::new(),
+            };
+            let end = first + count;
+            if end > self.own_slots {
+                return Vec::new();
+            }
+            spans.push((slot, first..end));
+            first = end;
+        }
+        if first != self.own_slots {
+            return Vec::new();
+        }
+        spans
+    }
+
+    pub(super) fn upgrade_recipe_sources(&self) -> Vec<(usize, usize, &'static str)> {
+        self.upgrade_child_spans().into_iter().filter_map(|(slot, span)| {
+            let item = self.upgrade_items.get(&slot)?;
+            matches!(item.get("id"), Some(Tag::String(id)) if id.to_string_lossy() == "sophisticatedbackpacks:stonecutter_upgrade")
+                .then_some((slot, own_slot_id(span.start), "minecraft:stonecutting"))
+        }).collect()
+    }
+
+    pub(super) fn upgrade_recipe_source(&self) -> Option<(usize, &'static str)> {
+        self.upgrade_recipe_sources()
+            .into_iter()
+            .find_map(|(upgrade, input, recipe_type)| {
+                (upgrade == self.selected_upgrade).then_some((input, recipe_type))
+            })
+    }
+
+    pub(super) fn set_upgrade_recipes_for(
+        &mut self,
+        upgrade: usize,
+        recipes: Vec<(i32, String, Stack)>,
+    ) {
+        if upgrade == self.selected_upgrade && self.upgrade_recipe_source().is_some() {
+            self.set_upgrade_recipes(recipes);
         }
     }
 
@@ -1139,6 +1288,75 @@ impl State {
         filters
     }
 
+    fn upgrade_command_templates(&self) -> Vec<&'static str> {
+        let id = self
+            .upgrade_items
+            .get(&self.selected_upgrade)
+            .and_then(|item| item.get("id"));
+        let name = match id {
+            Some(Tag::String(id)) => id.to_string_lossy(),
+            _ => String::new(),
+        };
+        let mut commands = vec!["{}"];
+        if name.contains("jukebox") {
+            commands.extend([
+                "{action:play}",
+                "{action:stop}",
+                "{action:next}",
+                "{action:previous}",
+                "{shuffle:1b}",
+                "{repeat:all}",
+            ]);
+        } else if name.contains("xp_pump") {
+            commands.extend([
+                "{level:0}",
+                "{levelsToStore:1}",
+                "{levelsToTake:1}",
+                "{mendItems:1b}",
+                "{action:take}",
+                "{action:store}",
+                "{action:takeAll}",
+                "{action:storeAll}",
+                "{direction:input}",
+            ]);
+        } else if name.contains("pump") {
+            commands.extend([
+                "{isInput:1b}",
+                "{interactWithHand:1b}",
+                "{interactWithWorld:1b}",
+                "{interactWithFluidHandlers:1b}",
+                "{setFluid:{index:0,fluid:{}}}",
+            ]);
+        } else if name.contains("alchemy") {
+            commands.extend([
+                "{matchAll:1b}",
+                "{matchDuration:1b}",
+                "{matchAmplifier:1b}",
+                "{slot:0,condition:always,value:-1.0f}",
+                "{entityMatch:players}",
+            ]);
+        } else if name.contains("compacting") {
+            commands.extend(["{shouldWorkdInGUI:1b}", "{shouldCompactNonUncraftable:1b}"]);
+        } else if name.contains("void") {
+            commands.extend(["{shouldWorkdInGUI:1b}", "{setFluid:{index:0,fluid:{}}}"]);
+        } else if name.contains("magnet") {
+            commands.extend(["{pickupItems:1b}", "{pickupXp:1b}"]);
+        } else if name.contains("feeding") {
+            commands.push("{feedImmediatelyWhenHurt:1b}");
+        } else if name.contains("tool_swapper") {
+            commands.push("{shouldSwapWeapon:1b}");
+        } else if name.contains("anvil") {
+            commands.extend([r#"{itemName:""}"#, "{shiftClickIntoStorage:1b}"]);
+        } else if name.contains("crafting") {
+            commands.extend(["{shiftClickIntoStorage:1b}", "{refill_crafting_grid:1b}"]);
+        } else if name.contains("stonecutter") {
+            commands.extend(["{shiftClickIntoStorage:1b}", "{refill_input:1b}"]);
+        } else if name.contains("smithing") {
+            commands.push("{shiftClickIntoStorage:1b}");
+        }
+        commands
+    }
+
     fn backpack_extra_controls(&self) -> Vec<(String, String, [f32; 4])> {
         let mut controls = Vec::new();
         if self.variant == Variant::SophisticatedSettings {
@@ -1202,6 +1420,23 @@ impl State {
                 ));
             }
         } else if self.variant == Variant::SophisticatedBackpack {
+            if self.upgrade_items.contains_key(&self.selected_upgrade) {
+                controls.push((
+                    "upgrade-command".into(),
+                    "Edit upgrade command (NBT)".into(),
+                    [178.0, 162.0, 204.0, 15.0],
+                ));
+                controls.push((
+                    "command-prev".into(),
+                    "Prev command".into(),
+                    [246.0, 180.0, 66.0, 15.0],
+                ));
+                controls.push((
+                    "command-next".into(),
+                    "Next command".into(),
+                    [316.0, 180.0, 66.0, 15.0],
+                ));
+            }
             if !self.upgrade_recipes.is_empty() && self.upgrade_recipe_source().is_some() {
                 for (index, (_, label, _)) in self
                     .upgrade_recipes
@@ -1293,6 +1528,18 @@ impl State {
             .backpack_extra_controls()
             .into_iter()
             .find(|(_, _, rect)| contains(*rect, point))?;
+        if id == "upgrade-command" || id == "command-prev" || id == "command-next" {
+            let templates = self.upgrade_command_templates();
+            if id == "command-prev" {
+                self.command_template = self.command_template.saturating_sub(1);
+            } else if id == "command-next" {
+                self.command_template = (self.command_template + 1) % templates.len();
+            }
+            self.edit_property = Some("upgrade-command".into());
+            self.edit_text = templates[self.command_template.min(templates.len() - 1)].into();
+            self.command_error = None;
+            return Some(Action::Consumed);
+        }
         if id == "recipe-prev" {
             self.recipe_page = self.recipe_page.saturating_sub(1);
             return Some(Action::Consumed);
@@ -1495,6 +1742,18 @@ impl State {
     }
 
     pub(super) fn inherit_sync(&mut self, previous: &Self) {
+        if self.variant.is_backpack() && previous.variant.is_backpack() {
+            self.backpack_contents = previous.backpack_contents.clone();
+            self.backpack_contents_sizes = previous.backpack_contents_sizes.clone();
+        }
+        if matches!(self.variant, Variant::Curios | Variant::AetherAccessories) {
+            self.curio_registry = previous.curio_registry.clone();
+            if self.target_entity == previous.target_entity {
+                self.curio_tags = previous.curio_tags.clone();
+                self.curio_stacks = previous.curio_stacks.clone();
+                self.curio_stack_tags = previous.curio_stack_tags.clone();
+            }
+        }
         if !self.uses_accessories() {
             return;
         }
@@ -1628,7 +1887,16 @@ impl State {
                     return Ok(false);
                 }
                 let mut next = self.clone();
-                next.accessory_containers.extend(containers);
+                for (name, update) in containers {
+                    if let (Some(Tag::Compound(previous)), Tag::Compound(fields)) =
+                        (next.accessory_containers.get_mut(&name), &update)
+                    {
+                        previous.extend(fields.clone());
+                    } else {
+                        next.accessory_containers.insert(name, update);
+                    }
+                }
+                next.apply_accessory_dirty_items(&dirty, &cosmetics)?;
                 next.accessory_dirty_items.extend(dirty);
                 next.accessory_dirty_cosmetics.extend(cosmetics);
                 if next.accessory_containers.len() > MAX_OWN_SLOTS
@@ -1741,6 +2009,57 @@ impl State {
             }
             _ => Ok(false),
         }
+    }
+
+    fn apply_accessory_dirty_items(
+        &mut self,
+        dirty: &BTreeMap<String, Vec<u8>>,
+        cosmetics: &BTreeMap<String, Vec<u8>>,
+    ) -> Result<()> {
+        for (cosmetic, entries) in [(false, dirty), (true, cosmetics)] {
+            for (key, bytes) in entries {
+                let Some((name, index)) = key.rsplit_once('/') else {
+                    return Err(Error::new("invalid Accessories dirty slot key"));
+                };
+                let index = index
+                    .parse::<usize>()
+                    .ok()
+                    .filter(|index| *index < MAX_OWN_SLOTS)
+                    .ok_or_else(|| Error::new("invalid Accessories dirty slot index"))?;
+                let mut reader = Reader::new(bytes);
+                let item = reader.nbt()?;
+                if reader.remaining() != 0 || !matches!(item, Tag::Compound(_)) {
+                    return Err(Error::new("invalid Accessories dirty item NBT"));
+                }
+                let Some(Tag::Compound(container)) = self.accessory_containers.get_mut(name) else {
+                    continue;
+                };
+                let field = if cosmetic { "cosmetics" } else { "items" };
+                if matches!(container.get("current_size"), Some(Tag::Int(size)) if *size < 0 || index >= *size as usize)
+                {
+                    continue;
+                }
+                let list = container
+                    .entry(field.into())
+                    .or_insert_with(|| Tag::List(Vec::new()));
+                let Tag::List(items) = list else {
+                    return Err(Error::new("invalid Accessories item list"));
+                };
+                // ExpandedSimpleContainer.createTag uses an explicit Slot integer on each nonempty item.
+                items.retain(|entry| !matches!(entry.get("Slot"), Some(Tag::Int(slot)) if *slot == index as i32));
+                let Tag::Compound(mut fields) = item else {
+                    unreachable!();
+                };
+                if !fields.is_empty() {
+                    fields.insert("Slot".into(), Tag::Int(index as i32));
+                    items.push(Tag::Compound(fields));
+                }
+                if items.len() > MAX_OWN_SLOTS {
+                    return Err(Error::new("too many Accessories item entries"));
+                }
+            }
+        }
+        Ok(())
     }
 
     fn refresh_accessory_renders(&mut self) -> Result<()> {
@@ -1874,7 +2193,7 @@ impl State {
             return Action::Ignored;
         }
         for ch in text.chars().filter(|ch| !ch.is_control()) {
-            if self.edit_text.len() < 2048 {
+            if self.edit_text.len() + ch.len_utf8() <= 8192 {
                 self.edit_text.push(ch);
             }
         }
@@ -1896,6 +2215,26 @@ impl State {
             }
             KeyCode::Enter => {
                 let property = self.edit_property.take().unwrap();
+                if self.variant == Variant::SophisticatedBackpack && property == "upgrade-command" {
+                    let text = self.edit_text.trim();
+                    let parsed = horizon_world::nbt::parse_snbt(text);
+                    let Ok((Tag::Compound(mut fields), used)) = parsed else {
+                        self.command_error = Some("Enter a compound NBT command".into());
+                        self.edit_property = Some(property);
+                        return (true, Action::Consumed);
+                    };
+                    if used != text.len()
+                        || !self.upgrade_items.contains_key(&self.selected_upgrade)
+                    {
+                        self.command_error =
+                            Some("Command has trailing data or no installed upgrade".into());
+                        self.edit_property = Some(property);
+                        return (true, Action::Consumed);
+                    }
+                    fields.insert("containerId".into(), Tag::Int(self.selected_upgrade as i32));
+                    self.command_error = None;
+                    return (true, Self::backpack_packet(Tag::Compound(fields)));
+                }
                 if self.variant == Variant::SophisticatedBackpack {
                     if let Some((command, parent)) = property.split_once(':') {
                         let text = self.edit_text.trim();
@@ -1964,15 +2303,32 @@ impl State {
         match channel {
             ACCESSORIES_MAIN_CHANNEL => self.accessory_payload(&mut r),
             CURIOS_SYNC_STACK_CHANNEL => {
-                let _entity = r.i32()?;
-                let _id = r.string(32767)?;
-                let _slot = r.i32()?;
-                let _stack = decode_slot_767(&mut r)?;
-                let _handler = r.i32()?;
-                let _tag = r.nbt()?;
+                let entity = r.i32()?;
+                let id = r.string(32767)?;
+                let slot = r.i32()?;
+                let stack = decode_slot_767(&mut r)?;
+                let handler = r.i32()?;
+                let tag = r.nbt()?;
                 if r.remaining() != 0 {
                     return Err(Error::new("trailing curios:sync_stack bytes"));
                 }
+                if slot < 0
+                    || slot as usize >= MAX_OWN_SLOTS
+                    || !(0..=1).contains(&handler)
+                    || !matches!(tag, Tag::Compound(_))
+                {
+                    return Err(Error::new("invalid Curios stack delta"));
+                }
+                if self.target_entity != Some(entity) {
+                    return Ok(false);
+                }
+                let key = (id, slot, handler);
+                if self.curio_stacks.len() >= MAX_OWN_SLOTS && !self.curio_stacks.contains_key(&key)
+                {
+                    return Err(Error::new("too many Curios stack deltas"));
+                }
+                self.curio_stacks.insert(key.clone(), stack);
+                self.curio_stack_tags.insert(key, tag);
                 Ok(true)
             }
             CURIOS_GRABBED_ITEM_CHANNEL | AETHER_GRAB_CHANNEL => {
@@ -2035,10 +2391,22 @@ impl State {
                 Ok(true)
             }
             CURIOS_SYNC_DATA_CHANNEL => {
-                let _tag = r.nbt()?;
-                if r.remaining() != 0 {
-                    return Err(Error::new("trailing curios:sync_data bytes"));
+                let tag = match r.nbt()? {
+                    Tag::End => Tag::Compound(Default::default()),
+                    tag => tag,
+                };
+                if r.remaining() != 0 || !matches!(tag, Tag::Compound(_)) {
+                    return Err(Error::new("invalid curios:sync_data bytes"));
                 }
+                for name in ["SlotData", "EntityData"] {
+                    if let Some(value) = tag.get(name) {
+                        if !matches!(value, Tag::List(entries) if entries.len() <= MAX_OWN_SLOTS && entries.iter().all(|entry| matches!(entry, Tag::Compound(_))))
+                        {
+                            return Err(Error::new("invalid Curios registry list"));
+                        }
+                    }
+                }
+                self.curio_registry = Some(tag);
                 Ok(true)
             }
             CURIOS_SYNC_RENDER_CHANNEL | CURIOS_SYNC_ACTIVE_CHANNEL => {
@@ -2112,6 +2480,9 @@ impl State {
                 Ok(true)
             }
             SB_BACKPACK_CONTENTS_CHANNEL => {
+                if bytes.len() > 16 * 1024 * 1024 {
+                    return Err(Error::new("backpack contents exceed cache limit"));
+                }
                 let uuid = r.uuid()?;
                 let tag = if r.bool()? { Some(r.nbt()?) } else { None };
                 if r.remaining() != 0 {
@@ -2125,10 +2496,40 @@ impl State {
                         next.hydrate_backpack(&tag)?;
                         *self = next;
                     }
-                    self.backpack_contents.clear();
+                    if bytes.len() > 16 * 1024 * 1024 {
+                        return Err(Error::new("backpack contents exceed cache limit"));
+                    }
+                    while (self.backpack_contents.len() >= 32
+                        && !self.backpack_contents.contains_key(&uuid))
+                        || self
+                            .backpack_contents_sizes
+                            .values()
+                            .sum::<usize>()
+                            .saturating_sub(
+                                self.backpack_contents_sizes
+                                    .get(&uuid)
+                                    .copied()
+                                    .unwrap_or(0),
+                            )
+                            + bytes.len()
+                            > 16 * 1024 * 1024
+                    {
+                        let evict = self
+                            .backpack_contents
+                            .keys()
+                            .copied()
+                            .find(|key| *key != uuid);
+                        let Some(evict) = evict else {
+                            break;
+                        };
+                        self.backpack_contents.remove(&evict);
+                        self.backpack_contents_sizes.remove(&evict);
+                    }
                     self.backpack_contents.insert(uuid, tag);
+                    self.backpack_contents_sizes.insert(uuid, bytes.len());
                 } else {
                     self.backpack_contents.remove(&uuid);
+                    self.backpack_contents_sizes.remove(&uuid);
                 }
                 Ok(true)
             }
@@ -2500,6 +2901,12 @@ impl State {
             "render_flags": self.render_flags.iter().map(|((id,slot),render)| json!({"id":id,"slot":slot,"render":render})).collect::<Vec<_>>(),
             "settings_category": self.settings_category, "selected_settings": self.selected_settings,
             "selected_upgrade": self.selected_upgrade, "sort_by": self.sort_by,
+            "upgrade_metadata":self.upgrade_items.iter().map(|(slot, item)| json!({"slot":slot,"item":horizon_client::scoreboard::tag_to_json(item)})).collect::<Vec<_>>(),
+            "command_error": self.command_error, "command_text":self.edit_text,
+            "curio_types_metadata":self.curio_tags.iter().map(|(id, tag)| json!({"id":id,"data":horizon_client::scoreboard::tag_to_json(tag)})).collect::<Vec<_>>(),
+            "accessory_containers":self.accessory_containers.iter().map(|(id, tag)| json!({"id":id,"data":horizon_client::scoreboard::tag_to_json(tag)})).collect::<Vec<_>>(),
+            "curio_stack_updates":self.curio_stacks.iter().map(|((id,slot,handler),stack)| json!({"id":id,"slot":slot,"handler":handler,"item":stack.as_ref().map(|stack| stack.item),"count":stack.as_ref().map(|stack| stack.count)})).collect::<Vec<_>>(),
+            "curio_registry":self.curio_registry.as_ref().map(horizon_client::scoreboard::tag_to_json),
             "accessory_slot_types":self.accessory_slot_types,"accessory_groups":self.accessory_groups,
             "accessory_entity_slots":self.accessory_entity_slots,"accessory_extra_properties":self.accessory_extra_properties,
         })
@@ -2534,7 +2941,13 @@ impl State {
         for (id, label, [x, y, w, h]) in self.backpack_extra_controls() {
             nodes.push(Node {
                 id: format!("{}-{id}", self.variant.id()),
-                kind: Kind::Button,
+                kind: if id == "upgrade-command"
+                    && self.edit_property.as_deref() == Some("upgrade-command")
+                {
+                    Kind::Field
+                } else {
+                    Kind::Button
+                },
                 label: Some(label),
                 rect: [ox + x, oy + y, w, h],
                 enabled: true,
@@ -2580,14 +2993,25 @@ impl State {
         if self.variant.is_backpack() && self.focused() {
             batch.text(
                 atlas,
-                &self.edit_text,
+                &self
+                    .edit_text
+                    .chars()
+                    .rev()
+                    .take(30)
+                    .collect::<String>()
+                    .chars()
+                    .rev()
+                    .collect::<String>(),
                 ox + 178.0,
-                oy + 148.0,
+                oy + 214.0,
                 0xff202020,
                 false,
             );
         }
 
+        if let Some(error) = &self.command_error {
+            batch.text(atlas, error, ox + 178.0, oy + 234.0, 0xffcc3333, false);
+        }
         for (property, label, [x, y, w, h]) in self.accessory_settings_controls() {
             recessed_panel(batch, atlas, [ox + x, oy + y, w, h], 0xffaaaaaa);
             let text = if self.edit_property.as_deref() == Some(&property) {
@@ -3247,5 +3671,243 @@ mod tests {
                 .is_err()
         );
         assert_eq!(menu.selected_settings, before);
+    }
+
+    #[test]
+    fn backpack_command_editor_preserves_types_and_uses_actual_selected_container() {
+        let mut menu = State::open(
+            "sophisticatedbackpacks:backpack",
+            &linked_backpack_extra(27, 2),
+        )
+        .unwrap()
+        .unwrap();
+        menu.sync_upgrade_names(vec![
+            None,
+            Some("sophisticatedbackpacks:alchemy_upgrade".into()),
+        ]);
+        menu.selected_upgrade = 1;
+        menu.edit_property = Some("upgrade-command".into());
+        menu.edit_text = "{containerId:99,slot:2,condition:hurt,value:0.75f}".into();
+        let (true, Action::Send(SB_SETTINGS_ACTION_CHANNEL, bytes)) = menu.key(KeyCode::Enter)
+        else {
+            panic!("missing typed command");
+        };
+        let mut reader = Reader::new(&bytes);
+        assert!(reader.bool().unwrap());
+        let tag = reader.nbt().unwrap();
+        assert_eq!(tag.get("containerId"), Some(&Tag::Int(1)));
+        assert_eq!(tag.get("value"), Some(&Tag::Float(0.75f32.to_bits())));
+        assert_eq!(reader.remaining(), 0);
+        menu.edit_property = Some("upgrade-command".into());
+        menu.edit_text = "{slot:2} garbage".into();
+        assert!(matches!(menu.key(KeyCode::Enter), (true, Action::Consumed)));
+        assert!(menu.focused());
+    }
+
+    #[test]
+    fn multiple_converter_child_spans_follow_installed_upgrade_slot_order() {
+        let mut menu = State::open(
+            "sophisticatedbackpacks:backpack",
+            &linked_backpack_extra(27, 3),
+        )
+        .unwrap()
+        .unwrap();
+        menu.sync_contents_count(27 + 36 + 3 + 4 + 2 + 2).unwrap();
+        menu.sync_upgrade_names(vec![
+            Some("sophisticatedbackpacks:tank_upgrade".into()),
+            Some("sophisticatedbackpacks:stonecutter_upgrade".into()),
+            Some("sophisticatedbackpacks:stonecutter_upgrade".into()),
+        ]);
+        assert_eq!(
+            menu.upgrade_recipe_sources(),
+            [
+                (1, own_slot_id(34), "minecraft:stonecutting"),
+                (2, own_slot_id(36), "minecraft:stonecutting")
+            ]
+        );
+        menu.sync_upgrade_names(vec![
+            Some("sophisticatedbackpacks:filter_upgrade".into()),
+            Some("sophisticatedbackpacks:stonecutter_upgrade".into()),
+            Some("sophisticatedbackpacks:stonecutter_upgrade".into()),
+        ]);
+        assert!(menu.upgrade_recipe_sources().is_empty());
+    }
+
+    #[test]
+    fn aether_additional_slots_are_paged_outside_player_and_native_slots() {
+        let mut menu = State::open("aether:accessories", &[]).unwrap().unwrap();
+        menu.sync_contents_count(41 + 113).unwrap();
+        let mut seen = BTreeSet::new();
+        for page in 0..=menu.backpack_last_page() {
+            menu.backpack_page = page;
+            for own in menu.backpack_visible() {
+                let (x, y) = menu.slot_position(own_slot_id(own)).unwrap();
+                assert!(x >= 382.0 && x + 16.0 <= menu.variant.size().0);
+                assert!(y + 16.0 <= 108.0);
+                seen.insert(own);
+            }
+        }
+        assert_eq!(seen, (13..113).collect());
+    }
+
+    fn upgrade_item(id: &str, slot: i32, count: i32, enabled: Option<i8>) -> Tag {
+        let mut components = vec![(
+            "sophisticatedcore:upgrade_marker",
+            Tag::String("kept".into()),
+        )];
+        if let Some(enabled) = enabled {
+            components.push(("sophisticatedcore:enabled", Tag::Byte(enabled)));
+        }
+        Tag::compound([
+            ("id", Tag::String(id.into())),
+            ("Slot", Tag::Int(slot)),
+            ("count", Tag::Int(count)),
+            ("components", Tag::compound(components)),
+        ])
+    }
+
+    fn backpack_with_stonecutter_recipes() -> State {
+        let mut menu = State::open(
+            "sophisticatedbackpacks:backpack",
+            &linked_backpack_extra(27, 2),
+        )
+        .unwrap()
+        .unwrap();
+        menu.sync_upgrade_items(vec![
+            Some(upgrade_item(
+                "sophisticatedbackpacks:stonecutter_upgrade",
+                0,
+                1,
+                None,
+            )),
+            Some(upgrade_item(
+                "sophisticatedbackpacks:pickup_upgrade",
+                1,
+                1,
+                None,
+            )),
+        ])
+        .unwrap();
+        let mut stack = Writer::new();
+        stack.varint(1);
+        stack.varint(7);
+        stack.varint(0);
+        stack.varint(0);
+        let result = decode_slot_767(&mut Reader::new(&stack.data))
+            .unwrap()
+            .unwrap();
+        menu.set_upgrade_recipes(vec![(4, "Polished stone".into(), result)]);
+        assert_eq!(menu.upgrade_recipes.len(), 1);
+        menu
+    }
+
+    #[test]
+    fn sync_upgrade_items_with_same_id_and_components_but_other_slot_and_count_keeps_recipes() {
+        let mut menu = backpack_with_stonecutter_recipes();
+        menu.sync_upgrade_items(vec![
+            Some(upgrade_item(
+                "sophisticatedbackpacks:stonecutter_upgrade",
+                9,
+                64,
+                None,
+            )),
+            Some(upgrade_item(
+                "sophisticatedbackpacks:pickup_upgrade",
+                12,
+                3,
+                None,
+            )),
+        ])
+        .unwrap();
+        assert_eq!(menu.upgrade_recipes.len(), 1);
+        assert_eq!(menu.upgrade_items.len(), 2);
+    }
+
+    #[test]
+    fn sync_upgrade_items_with_changed_components_resets_recipes_and_enabled_flags() {
+        let mut menu = backpack_with_stonecutter_recipes();
+        assert_eq!(menu.upgrade_enabled.get(&0), Some(&true));
+        menu.sync_upgrade_items(vec![
+            Some(upgrade_item(
+                "sophisticatedbackpacks:stonecutter_upgrade",
+                0,
+                1,
+                Some(0),
+            )),
+            Some(upgrade_item(
+                "sophisticatedbackpacks:pickup_upgrade",
+                1,
+                1,
+                None,
+            )),
+        ])
+        .unwrap();
+        assert!(menu.upgrade_recipes.is_empty());
+        assert_eq!(menu.upgrade_enabled.get(&0), Some(&false));
+        assert_eq!(menu.upgrade_enabled.get(&1), Some(&true));
+    }
+
+    #[test]
+    fn sync_upgrade_items_with_changed_item_id_or_emptied_slot_resets_recipes() {
+        let mut menu = backpack_with_stonecutter_recipes();
+        menu.sync_upgrade_items(vec![
+            Some(upgrade_item(
+                "sophisticatedbackpacks:crafting_upgrade",
+                0,
+                1,
+                None,
+            )),
+            Some(upgrade_item(
+                "sophisticatedbackpacks:pickup_upgrade",
+                1,
+                1,
+                None,
+            )),
+        ])
+        .unwrap();
+        assert!(menu.upgrade_recipes.is_empty());
+        let mut menu = backpack_with_stonecutter_recipes();
+        menu.sync_upgrade_items(vec![
+            Some(upgrade_item(
+                "sophisticatedbackpacks:stonecutter_upgrade",
+                0,
+                1,
+                None,
+            )),
+            None,
+        ])
+        .unwrap();
+        assert!(menu.upgrade_recipes.is_empty());
+        assert_eq!(menu.upgrade_items.len(), 1);
+    }
+
+    #[test]
+    fn sync_upgrade_items_rejects_wrong_count_and_leaves_state_untouched() {
+        let mut menu = backpack_with_stonecutter_recipes();
+        assert!(menu.sync_upgrade_items(Vec::new()).is_err());
+        assert!(
+            menu.sync_upgrade_items(vec![
+                None,
+                None,
+                Some(upgrade_item("a:b", 2, 1, None))
+            ])
+            .is_err()
+        );
+        assert_eq!(menu.upgrade_recipes.len(), 1);
+        assert_eq!(menu.upgrade_items.len(), 2);
+    }
+
+    #[test]
+    fn sync_upgrade_items_rejects_items_without_an_id_or_that_are_not_compounds() {
+        let mut menu = backpack_with_stonecutter_recipes();
+        assert!(
+            menu.sync_upgrade_items(vec![Some(Tag::compound([("Slot", Tag::Int(0))])), None])
+                .is_err()
+        );
+        assert!(
+            menu.sync_upgrade_items(vec![Some(Tag::Int(1)), None])
+                .is_err()
+        );
+        assert_eq!(menu.upgrade_recipes.len(), 1);
     }
 }

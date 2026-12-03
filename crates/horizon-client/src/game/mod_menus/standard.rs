@@ -838,6 +838,17 @@ fn titanium_layout(provider: &str) -> &'static [(i16, i16, usize, usize)] {
 // Shared button IDs are assigned by MultiButtonComponent in superclass constructor order.
 fn titanium_buttons(provider: &str) -> &'static [(i32, &'static str)] {
     match provider {
+        "industrialforegoing:infinity_drill"
+        | "industrialforegoing:infinity_saw"
+        | "industrialforegoing:infinity_hammer"
+        | "industrialforegoing:infinity_trident"
+        | "industrialforegoing:infinity_launcher"
+        | "industrialforegoing:infinity_nuke" => &[
+            (1, "Previous tier"),
+            (2, "Next tier"),
+            (3, "Toggle charging"),
+            (-10, "Toggle special mode"),
+        ],
         "industrialforegoing:animal_baby_separator" => &[
             (0, "Cycle redstone mode"),
             (1, "Show/hide work area"),
@@ -1020,6 +1031,28 @@ pub(super) struct State {
 }
 
 impl State {
+    pub(super) fn titanium_host_slot(&self, selected: usize) -> Option<usize> {
+        if self.spec.extra != ExtraCodec::TitaniumLocator {
+            return None;
+        }
+        let mut r = Reader::new(&self.titanium_locator);
+        match r.string(64).ok()?.as_str() {
+            "held_stack" => Some(if r.bool().ok()? { selected } else { 504 }),
+            "inventory_slot" => {
+                let slot = r.i32().ok()?;
+                if r.string(32767).ok()? != "main_inventory" {
+                    return None;
+                }
+                match slot {
+                    0..=35 => Some(slot as usize),
+                    36..=39 => Some(500 + (slot - 36) as usize),
+                    40 => Some(504),
+                    _ => None,
+                }
+            }
+            _ => None,
+        }
+    }
     pub(super) fn context_target(&self) -> Option<[i32; 3]> {
         self.target_pos
     }
@@ -1342,9 +1375,6 @@ impl State {
 
     fn titanium_controls(&self) -> Vec<TitaniumControl> {
         let mut controls = Vec::new();
-        let Some(fields) = &self.titanium_fields else {
-            return controls;
-        };
         for &(button, label) in titanium_buttons(&self.titanium_provider) {
             controls.push(TitaniumControl {
                 label: label.into(),
@@ -1352,6 +1382,9 @@ impl State {
                 data: Tag::Compound(Default::default()),
             });
         }
+        let Some(fields) = &self.titanium_fields else {
+            return controls;
+        };
         for &(field, name, kind) in titanium_components(&self.titanium_provider) {
             let Some(value) = titanium_field(fields, field) else {
                 continue;
@@ -1781,6 +1814,52 @@ pub(super) fn fixture_extra(id: &str) -> Option<Vec<u8>> {
 mod tests {
     use super::*;
     use horizon_protocol::buf::{Writer, pack_block_pos};
+
+    #[test]
+    fn titanium_held_and_inventory_hosts_resolve_without_guessing_foreign_finders() {
+        let mut w = Writer::new();
+        w.string("held_stack");
+        w.bool(false);
+        let mut state = State::open("titanium:addon_container", &w.data)
+            .unwrap()
+            .unwrap();
+        assert_eq!(state.titanium_host_slot(4), Some(504));
+        state.set_titanium_provider("industrialforegoing:infinity_drill");
+        assert_eq!(
+            state
+                .titanium_controls()
+                .iter()
+                .map(|c| c.button)
+                .collect::<Vec<_>>(),
+            [1, 2, 3, -10]
+        );
+        let rect = [220.0, 44.0 + 19.0 * 3.0];
+        let Action::Send(channel, bytes) = state.click_action((rect[0], rect[1]), 0) else {
+            panic!("expected inherited infinity control");
+        };
+        assert_eq!(channel, "titanium:button_click");
+        let mut r = Reader::new(&bytes[w.data.len()..]);
+        assert_eq!(r.varint().unwrap(), -10);
+        let mut w = Writer::new();
+        w.string("inventory_slot");
+        w.i32(12);
+        w.string("main_inventory");
+        let state = State::open("titanium:addon_container", &w.data)
+            .unwrap()
+            .unwrap();
+        assert_eq!(state.titanium_host_slot(4), Some(12));
+        let mut w = Writer::new();
+        w.string("inventory_slot");
+        w.i32(12);
+        w.string("unknown:finder");
+        assert_eq!(
+            State::open("titanium:addon_container", &w.data)
+                .unwrap()
+                .unwrap()
+                .titanium_host_slot(4),
+            None
+        );
+    }
 
     fn click_titanium_control(
         state: &mut State,

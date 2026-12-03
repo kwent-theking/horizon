@@ -134,6 +134,9 @@ enum Received {
 }
 
 pub(super) struct Remote {
+    pub(super) menu_registries: super::mod_menus::MenuRegistryGlobals,
+    pub(super) server_sync: super::mod_menus::ServerSync,
+    pub(super) transporter_filters: HashMap<i32, (Option<bool>, Option<String>)>,
     pub(super) waystones: super::mod_menus::WaystonesGlobals,
     pub(super) equipment_sync: Option<super::mod_menus::Menu>,
     pub(super) menu_target: Option<[i32; 3]>,
@@ -646,6 +649,9 @@ impl Game<'_> {
         self.boss_overlay.reset();
         self.remote = Some(Remote {
             waystones: Default::default(),
+            menu_registries: Default::default(),
+            server_sync: Default::default(),
+            transporter_filters: HashMap::new(),
             equipment_sync: None,
             menu_target: None,
             menu_tiles: HashMap::new(),
@@ -1484,6 +1490,7 @@ impl Game<'_> {
         let r = self.remote.as_mut().unwrap();
         if !same || !same_name {
             r.menu_tiles.clear();
+            r.transporter_filters.clear();
         }
         r.sable_dimension = Some(spawn.dimension.clone());
         r.chunk_format = Arc::new(r.chunk_format.with_dimension(&dimension));
@@ -1653,6 +1660,8 @@ impl Game<'_> {
                 name.starts_with("industrialforegoing:")
                     || name.starts_with("occultism:")
                     || name.starts_with("sophisticatedbackpacks:")
+                    || name.starts_with("apothic_enchanting:")
+                    || name.starts_with("apotheosis:")
                     || matches!(
                         name,
                         "create:redstone_requester"
@@ -1671,6 +1680,7 @@ impl Game<'_> {
                 remote.menu_tiles.insert(pos, (state, tag.clone()));
             }
             self.sync_machine_menu_context();
+            self.sync_mod_menu_items();
         } else if let Some(remote) = self.remote.as_mut() {
             remote.menu_tiles.remove(&pos);
         }
@@ -2803,6 +2813,9 @@ impl Game<'_> {
                 }
             }
             C::AddEntity(p) => {
+                if let Some(remote) = self.remote.as_mut() {
+                    remote.transporter_filters.remove(&p.id);
+                }
                 let kind = self
                     .remote
                     .as_ref()
@@ -2927,6 +2940,7 @@ impl Game<'_> {
                 for id in p.ids {
                     if let Some(r) = self.remote.as_mut() {
                         r.level_players.remove(&id);
+                        r.transporter_filters.remove(&id);
                         r.level_player_names.remove(&id);
                         r.level_player_textures.remove(&id);
                     }
@@ -3037,6 +3051,29 @@ impl Game<'_> {
                 }
             }
             C::SetEntityData(p) => {
+                if let Some(remote) = self.remote.as_mut()
+                    && remote.entities.get(&p.id).is_some_and(|entity| entity.kind.starts_with("occultism:"))
+                {
+                    let blacklist = p.values.iter().find_map(|(index, _, value)| match (index, value) {
+                        (30, Value::Bool(value)) => Some(*value),
+                        _ => None,
+                    });
+                    let tag = p.values.iter().find_map(|(index, _, value)| match (index, value) {
+                        (32, Value::String(value)) if value.chars().count() <= 255 => Some(value.clone()),
+                        _ => None,
+                    });
+                    if blacklist.is_some() || tag.is_some() {
+                        if remote.transporter_filters.len() >= 256 && !remote.transporter_filters.contains_key(&p.id) {
+                            if let Some(id) = remote.transporter_filters.keys().next().copied() {
+                                remote.transporter_filters.remove(&id);
+                            }
+                        }
+                        let entry = remote.transporter_filters.entry(p.id).or_default();
+                        if blacklist.is_some() { entry.0 = blacklist; }
+                        if tag.is_some() { entry.1 = tag; }
+                    }
+                }
+                self.sync_transporter_context();
                 // Create's first field after Entity's vanilla fields is STALLED.
                 if let Some(r) = self.remote.as_mut()
                     && let Some((_, _, Value::Bool(stalled))) =

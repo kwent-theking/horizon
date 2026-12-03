@@ -15,6 +15,7 @@ use horizon_protocol::{
     item::decode_slot_767,
 };
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use winit::keyboard::KeyCode;
 
 pub(super) const COMPUTER_TERMINAL_CHANNEL: &str = "computercraft:computer_terminal";
@@ -23,6 +24,7 @@ const COMPUTER_ACTION_CHANNEL: &str = "computercraft:computer_action";
 const KEY_EVENT_CHANNEL: &str = "computercraft:key_event";
 const MOUSE_EVENT_CHANNEL: &str = "computercraft:mouse_event";
 const PASTE_EVENT_CHANNEL: &str = "computercraft:paste_event";
+const UPLOAD_FILE_CHANNEL: &str = "computercraft:upload_file";
 
 pub(super) const IDS: [&str; 7] = [
     "computercraft:computer",
@@ -188,6 +190,7 @@ pub(super) struct State {
     pub(super) current_page: i32,
     pub(super) focused: bool,
     pub(super) last_upload_msg: Option<String>,
+    upload_result: Option<i32>,
     document_title: String,
     document_lines: Vec<(String, String)>,
     document_received: bool,
@@ -237,6 +240,7 @@ impl State {
             current_page: 0,
             focused: false,
             last_upload_msg: None,
+            upload_result: None,
             document_title: String::new(),
             document_lines: Vec::new(),
             document_received: false,
@@ -413,7 +417,10 @@ impl State {
                 Ok(true)
             }
             UPLOAD_RESULT_CHANNEL => {
-                let _result = r.varint()?;
+                let result = r.varint()?;
+                if !(0..=2).contains(&result) {
+                    return Err(Error::new("invalid ComputerCraft upload result"));
+                }
                 let msg = if r.bool()? {
                     Some(comp_text(&tag_to_json(&r.nbt()?)).resolve_legacy().plain())
                 } else {
@@ -423,6 +430,7 @@ impl State {
                     return Err(Error::new("trailing upload_result bytes"));
                 }
                 self.last_upload_msg = msg;
+                self.upload_result = Some(result);
                 Ok(true)
             }
             _ => Ok(false),
@@ -431,6 +439,64 @@ impl State {
 
     pub(super) fn focused(&self) -> bool {
         self.focused
+    }
+
+    pub(super) fn upload_files(
+        &mut self,
+        container_id: i32,
+        upload_id: u128,
+        files: &[(String, Vec<u8>)],
+    ) -> Result<Vec<Action>> {
+        if !self.variant.has_terminal() || self.upload_max_size <= 0 {
+            return Err(Error::new("this computer does not accept file uploads"));
+        }
+        if files.is_empty() || files.len() > 32 {
+            return Err(Error::new("ComputerCraft accepts between 1 and 32 files"));
+        }
+        let total = files.iter().try_fold(0usize, |total, (name, bytes)| {
+            if name.is_empty() || name.encode_utf16().count() > 128 {
+                return Err(Error::new("invalid ComputerCraft upload filename"));
+            }
+            total
+                .checked_add(bytes.len())
+                .ok_or_else(|| Error::new("upload size overflow"))
+        })?;
+        if total > self.upload_max_size as usize {
+            return Err(Error::new("ComputerCraft upload exceeds server size limit"));
+        }
+        // Metadata and slices use the exact UploadFileMessage codec. Keeping the
+        // metadata in its own packet leaves a fixed bound for all data packets.
+        let mut first = Writer::new();
+        first.varint(container_id);
+        first.uuid(upload_id);
+        first.u8(if total == 0 { 3 } else { 1 });
+        first.varint(files.len() as i32);
+        for (name, bytes) in files {
+            first.string(name);
+            first.varint(bytes.len() as i32);
+            first.bytes(&Sha256::digest(bytes));
+        }
+        first.varint(0);
+        let mut packets = vec![Action::Send(UPLOAD_FILE_CHANNEL, first.data)];
+        let mut remaining = total;
+        for (file_id, (_, bytes)) in files.iter().enumerate() {
+            for (part, slice) in bytes.chunks(30 * 1024 - 64).enumerate() {
+                remaining -= slice.len();
+                let mut w = Writer::new();
+                w.varint(container_id);
+                w.uuid(upload_id);
+                w.u8(if remaining == 0 { 2 } else { 0 });
+                w.varint(1);
+                w.u8(file_id as u8);
+                w.varint((part * (30 * 1024 - 64)) as i32);
+                w.bytes(&(slice.len() as u16).to_be_bytes());
+                w.bytes(slice);
+                packets.push(Action::Send(UPLOAD_FILE_CHANNEL, w.data));
+            }
+        }
+        self.upload_result = None;
+        self.last_upload_msg = Some("Uploading files".into());
+        Ok(packets)
     }
 
     fn terminal_rect(&self) -> [f32; 4] {
@@ -750,6 +816,8 @@ impl State {
             "is_printing": self.is_printing,
             "current_page": self.current_page,
             "upload_max_size": self.upload_max_size,
+            "upload_result": self.upload_result,
+            "upload_message": self.last_upload_msg,
             "document_title": self.document_title,
             "document_pages": self.page_count(),
             "document_lines": self.document_lines.len(),
@@ -990,6 +1058,64 @@ mod tests {
     use horizon_protocol::buf::pack_block_pos;
     use horizon_world::nbt::Tag;
 
+    #[test]
+    fn uploads_use_sha256_metadata_and_bounded_ordered_slices() {
+        let mut state = State::open("computercraft:computer", &terminal_extra(false))
+            .unwrap()
+            .unwrap();
+        state.upload_max_size = 100_000;
+        let bytes: Vec<_> = (0..70_000).map(|i| i as u8).collect();
+        let packets = state
+            .upload_files(8, 37, &[("program.lua".into(), bytes.clone())])
+            .unwrap();
+        let Action::Send(channel, metadata) = &packets[0] else {
+            panic!("missing metadata")
+        };
+        assert_eq!(*channel, UPLOAD_FILE_CHANNEL);
+        let mut r = Reader::new(metadata);
+        assert_eq!(r.varint().unwrap(), 8);
+        assert_eq!(r.uuid().unwrap(), 37);
+        assert_eq!(r.u8().unwrap(), 1);
+        assert_eq!(r.varint().unwrap(), 1);
+        assert_eq!(r.string(128).unwrap(), "program.lua");
+        assert_eq!(r.varint().unwrap(), 70_000);
+        assert_eq!(r.bytes(32).unwrap(), Sha256::digest(&bytes).as_slice());
+        assert_eq!(r.varint().unwrap(), 0);
+        assert_eq!(r.remaining(), 0);
+        let mut rebuilt = Vec::new();
+        for (index, packet) in packets.iter().enumerate().skip(1) {
+            let Action::Send(_, data) = packet else {
+                panic!("missing slice")
+            };
+            assert!(data.len() <= 30 * 1024);
+            let mut r = Reader::new(data);
+            assert_eq!(r.varint().unwrap(), 8);
+            assert_eq!(r.uuid().unwrap(), 37);
+            assert_eq!(
+                r.u8().unwrap(),
+                if index + 1 == packets.len() { 2 } else { 0 }
+            );
+            assert_eq!(r.varint().unwrap(), 1);
+            assert_eq!(r.u8().unwrap(), 0);
+            assert_eq!(r.varint().unwrap() as usize, rebuilt.len());
+            let size = r.u16().unwrap() as usize;
+            rebuilt.extend_from_slice(r.bytes(size).unwrap());
+            assert_eq!(r.remaining(), 0);
+        }
+        assert_eq!(rebuilt, bytes);
+        assert!(
+            state
+                .upload_files(8, 38, &[("x".repeat(129), vec![])])
+                .is_err()
+        );
+        state.upload_max_size = 1;
+        assert!(
+            state
+                .upload_files(8, 38, &[("x".into(), vec![0; 2])])
+                .is_err()
+        );
+    }
+
     pub(super) fn terminal_extra(lectern: bool) -> Vec<u8> {
         let mut w = Writer::new();
         w.varint(0); // family
@@ -1163,5 +1289,127 @@ mod tests {
         assert_eq!(r.remaining(), 0);
         state.focused = false;
         assert!(matches!(state.paste("A", 8), Action::Ignored));
+    }
+
+    fn uploading_computer(max_size: i32) -> State {
+        let mut state = State::open("computercraft:computer", &terminal_extra(false))
+            .unwrap()
+            .unwrap();
+        state.upload_max_size = max_size;
+        state
+    }
+
+    fn slice_flag_and_file(packet: &Action) -> (u8, u8, usize) {
+        let Action::Send(_, data) = packet else {
+            panic!("expected a send action");
+        };
+        let mut r = Reader::new(data);
+        r.varint().unwrap();
+        r.uuid().unwrap();
+        let flag = r.u8().unwrap();
+        assert_eq!(r.varint().unwrap(), 1);
+        let file = r.u8().unwrap();
+        let offset = r.varint().unwrap() as usize;
+        (flag, file, offset)
+    }
+
+    #[test]
+    fn upload_rejects_empty_and_more_than_32_files() {
+        let mut state = uploading_computer(100_000);
+        assert!(state.upload_files(8, 1, &[]).is_err());
+        let files = (0..33)
+            .map(|index| (format!("f{index}.lua"), vec![1u8]))
+            .collect::<Vec<_>>();
+        assert!(state.upload_files(8, 1, &files).is_err());
+        let accepted = state.upload_files(8, 1, &files[..32]).unwrap();
+        assert_eq!(accepted.len(), 1 + 32);
+    }
+
+    #[test]
+    fn upload_filename_limit_counts_utf16_units_and_rejects_empty_names() {
+        let mut state = uploading_computer(100_000);
+        assert!(
+            state
+                .upload_files(8, 1, &[("x".repeat(128), vec![1])])
+                .is_ok()
+        );
+        assert!(
+            state
+                .upload_files(8, 1, &[("x".repeat(129), vec![1])])
+                .is_err()
+        );
+        assert!(
+            state
+                .upload_files(8, 1, &[("\u{1F600}".repeat(64), vec![1])])
+                .is_ok()
+        );
+        assert!(
+            state
+                .upload_files(8, 1, &[("\u{1F600}".repeat(65), vec![1])])
+                .is_err()
+        );
+        assert!(state.upload_files(8, 1, &[(String::new(), vec![1])]).is_err());
+    }
+
+    #[test]
+    fn upload_total_size_is_summed_across_files_against_the_server_limit() {
+        let mut state = uploading_computer(4);
+        let over = [("a".to_string(), vec![0; 2]), ("b".to_string(), vec![0; 3])];
+        assert!(state.upload_files(8, 1, &over).is_err());
+        let exact = [("a".to_string(), vec![0; 2]), ("b".to_string(), vec![0; 2])];
+        assert!(state.upload_files(8, 1, &exact).is_ok());
+        state.upload_max_size = 0;
+        assert!(state.upload_files(8, 1, &exact).is_err());
+    }
+
+    #[test]
+    fn upload_slices_over_several_files_stay_under_30_kib_and_only_the_final_one_is_last() {
+        let mut state = uploading_computer(100_000);
+        let first = vec![7u8; 40_000];
+        let second = vec![9u8; 50_000];
+        let packets = state
+            .upload_files(
+                8,
+                5,
+                &[("a.lua".into(), first.clone()), ("b.lua".into(), second.clone())],
+            )
+            .unwrap();
+        let slice_size = 30 * 1024 - 64;
+        assert_eq!(
+            packets.len(),
+            1 + first.len().div_ceil(slice_size) + second.len().div_ceil(slice_size)
+        );
+        for packet in &packets {
+            let Action::Send(_, data) = packet else {
+                panic!("expected a send action");
+            };
+            assert!(data.len() < 30 * 1024);
+        }
+        let slices = &packets[1..];
+        for (index, packet) in slices.iter().enumerate() {
+            let (flag, _, _) = slice_flag_and_file(packet);
+            assert_eq!(flag, if index + 1 == slices.len() { 2 } else { 0 });
+        }
+        let (_, first_file, first_offset) = slice_flag_and_file(&slices[0]);
+        assert_eq!((first_file, first_offset), (0, 0));
+        let (_, last_file, last_offset) = slice_flag_and_file(slices.last().unwrap());
+        assert_eq!(last_file, 1);
+        assert_eq!(last_offset, (second.len().div_ceil(slice_size) - 1) * slice_size);
+    }
+
+    #[test]
+    fn upload_of_only_empty_files_sends_metadata_with_the_last_flag_and_no_slices() {
+        let mut state = uploading_computer(10);
+        let packets = state
+            .upload_files(8, 6, &[("empty.lua".into(), Vec::new())])
+            .unwrap();
+        assert_eq!(packets.len(), 1);
+        let Action::Send(_, metadata) = &packets[0] else {
+            panic!("missing metadata");
+        };
+        let mut r = Reader::new(metadata);
+        r.varint().unwrap();
+        r.uuid().unwrap();
+        assert_eq!(r.u8().unwrap(), 3);
     }
 }

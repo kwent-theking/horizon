@@ -162,6 +162,10 @@ pub(in crate::game) struct State {
     scrollbar_dragging: bool,
     embedded: bool,
     pattern_terminal: bool,
+    pub(super) encoding_mode: i16,
+    pub(super) substitute: bool,
+    pub(super) substitute_fluids: bool,
+    pub(super) stonecutting_recipe: Option<String>,
 }
 
 #[derive(serde::Serialize)]
@@ -383,6 +387,10 @@ impl State {
                 trailing(&reader)?;
                 let mut jobs = self.crafting_jobs;
                 let mut key_types = None;
+                let mut mode = self.encoding_mode;
+                let mut substitute = self.substitute;
+                let mut substitute_fluids = self.substitute_fluids;
+                let mut stonecutting_recipe = self.stonecutting_recipe.clone();
                 loop {
                     match fields.i16()? {
                         -1 => break,
@@ -396,19 +404,28 @@ impl State {
                             key_types = Some(types);
                         }
                         94 if self.pattern_terminal => {
-                            if fields.bool()? {
-                                fields.string(32767)?;
-                            }
+                            stonecutting_recipe = if fields.bool()? {
+                                Some(fields.string(32767)?)
+                            } else {
+                                None
+                            };
                         }
-                        95..=96 if self.pattern_terminal => {
-                            fields.bool()?;
-                        }
+                        95 if self.pattern_terminal => substitute_fluids = fields.bool()?,
+                        96 if self.pattern_terminal => substitute = fields.bool()?,
                         97 if self.pattern_terminal => {
-                            fields.i16()?;
+                            mode = fields.i16()?;
+                            if !(0..=3).contains(&mode) {
+                                return Err(Error::new("invalid AE2 pattern encoding mode"));
+                            }
                         }
                         id => return Err(Error::new(format!("unknown AE2 terminal field {id}"))),
                     }
                 }
+                trailing(&fields)?;
+                self.encoding_mode = mode;
+                self.substitute = substitute;
+                self.substitute_fluids = substitute_fluids;
+                self.stonecutting_recipe = stonecutting_recipe;
                 self.crafting_jobs = jobs;
                 if let Some(key_types) = key_types {
                     self.key_types = key_types;

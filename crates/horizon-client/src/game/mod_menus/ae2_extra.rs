@@ -287,6 +287,11 @@ struct Details {
     offset: usize,
     pattern_group: usize,
     pattern_offset: usize,
+    machine_fields: BTreeMap<i16, i16>,
+    key_types: BTreeMap<i32, bool>,
+    connected_to: Option<String>,
+    unlock_stack: Option<(Key, i64)>,
+    stonecutting_recipes: Vec<String>,
 }
 struct PlanEntry {
     key: Key,
@@ -524,6 +529,36 @@ impl State {
         if own >= self.slot_count() {
             return None;
         }
+        if self.variant == Variant::PatternTerm && own >= self.before_player() {
+            let tail = own - self.before_player();
+            let mode = self.terminal.as_ref().map_or(0, |t| t.encoding_mode);
+            let visible = match tail {
+                0..=9 => mode == 0,
+                10..=117 => mode == 1,
+                118 => mode == 3,
+                119..=121 => mode == 2,
+                122..=123 => true,
+                _ => false,
+            };
+            if !visible {
+                return Some((-10000.0, -10000.0));
+            }
+            return Some(match tail {
+                0..=8 => (
+                    8.0 + (tail % 3) as f32 * 18.0,
+                    66.0 + (tail / 3) as f32 * 18.0,
+                ),
+                9 => (80.0, 84.0),
+                10..=117 => {
+                    let i = tail - 10;
+                    (8.0 + (i % 18) as f32 * 18.0, 66.0 + (i / 18) as f32 * 18.0)
+                }
+                118 => (8.0, 84.0),
+                119..=121 => (8.0 + (tail - 119) as f32 * 36.0, 84.0),
+                122 => (350.0, 160.0),
+                _ => (386.0, 160.0),
+            });
+        }
         if matches!(self.variant, Variant::CraftAmount | Variant::SetStockAmount) {
             return Some((34.0, 70.0));
         }
@@ -632,6 +667,101 @@ impl State {
         }
     }
 
+    pub(super) fn contains_extension(&self, point: (f32, f32)) -> bool {
+        self.configuration_controls()
+            .iter()
+            .any(|(_, _, rect)| contains(*rect, point))
+    }
+
+    pub(super) fn stonecutting_input_slot(&self) -> Option<usize> {
+        let stonecutting = self
+            .terminal
+            .as_ref()
+            .is_some_and(|terminal| terminal.encoding_mode == 3);
+        (self.variant == Variant::PatternTerm && stonecutting).then(|| self.before_player() + 118)
+    }
+
+    pub(super) fn set_stonecutting_recipes(&mut self, recipes: Vec<String>) {
+        if self.variant == Variant::PatternTerm {
+            self.details.stonecutting_recipes = recipes.into_iter().take(65536).collect();
+        }
+    }
+
+    fn configuration_controls(&self) -> Vec<(&'static str, String, [f32; 4])> {
+        let mut controls = Vec::new();
+        if self.variant == Variant::PatternTerm {
+            let terminal = self.terminal.as_ref().unwrap();
+            controls.push((
+                "setMode",
+                ["CRAFTING", "PROCESSING", "SMITHING_TABLE", "STONECUTTING"]
+                    [terminal.encoding_mode as usize]
+                    .to_string(),
+            ));
+            controls.push((
+                "setSubstitution",
+                format!("Substitute: {}", terminal.substitute),
+            ));
+            controls.push((
+                "setFluidSubstitution",
+                format!("Fluids: {}", terminal.substitute_fluids),
+            ));
+            if terminal.encoding_mode == 3 {
+                controls.push((
+                    "setStonecuttingRecipeId",
+                    terminal
+                        .stonecutting_recipe
+                        .clone()
+                        .unwrap_or_else(|| "Choose recipe".into()),
+                ));
+            }
+        } else {
+            for &(id, setting) in machine_settings(self.variant) {
+                let value = self
+                    .details
+                    .machine_fields
+                    .get(&id)
+                    .map_or("Waiting".into(), |v| machine_setting_label(setting, *v));
+                controls.push((setting, format!("{}: {value}", setting.replace('_', " "))));
+            }
+            for (kind, enabled) in &self.details.key_types {
+                controls.push((
+                    "keytype",
+                    format!(
+                        "Type {kind}: {}",
+                        if *enabled { "enabled" } else { "disabled" }
+                    ),
+                ));
+            }
+            if self.variant == Variant::Interface {
+                for (i, id) in [
+                    "amount1", "amount2", "amount3", "amount4", "amount5", "amount6", "amount7",
+                    "amount8", "amount9",
+                ]
+                .into_iter()
+                .enumerate()
+                {
+                    controls.push((id, format!("Set amount {}", i + 1)));
+                }
+            }
+        }
+        controls
+            .into_iter()
+            .enumerate()
+            .map(|(i, (id, label))| {
+                (
+                    id,
+                    label,
+                    [
+                        self.variant.size().0 + 8.0,
+                        18.0 + i as f32 * 19.0,
+                        152.0,
+                        17.0,
+                    ],
+                )
+            })
+            .collect()
+    }
+
     fn has_amount_field(&self) -> bool {
         matches!(
             self.variant,
@@ -689,6 +819,88 @@ impl State {
     }
 
     pub(super) fn click(&mut self, point: (f32, f32), button: u8, container_id: i32) -> Click {
+        for (action, _, rect) in self.configuration_controls() {
+            if button <= 1 && contains(rect, point) {
+                if action == "keytype" {
+                    let index =
+                        ((rect[1] - 18.0) / 19.0) as usize - machine_settings(self.variant).len();
+                    let Some((&kind, &enabled)) = self.details.key_types.iter().nth(index) else {
+                        return Click::Consumed;
+                    };
+                    let mut w = Writer::new();
+                    w.varint(kind);
+                    w.bool(!enabled);
+                    return Click::Send("ae2:select_key_type", w.data);
+                }
+                if self.variant == Variant::Interface
+                    && let Some(index) = action
+                        .strip_prefix("amount")
+                        .and_then(|n| n.parse::<usize>().ok())
+                {
+                    return gui_action_opt(
+                        container_id,
+                        "setAmount",
+                        Some(&(index - 1).to_string()),
+                    );
+                }
+                if self.variant == Variant::PatternTerm {
+                    let terminal = self.terminal.as_ref().unwrap();
+                    let argument = match action {
+                        "setMode" => {
+                            let next =
+                                (terminal.encoding_mode + if button == 0 { 1 } else { 3 }) % 4;
+                            format!(
+                                "\"{}\"",
+                                ["CRAFTING", "PROCESSING", "SMITHING_TABLE", "STONECUTTING"]
+                                    [next as usize]
+                            )
+                        }
+                        "setSubstitution" => (!terminal.substitute).to_string(),
+                        "setFluidSubstitution" => (!terminal.substitute_fluids).to_string(),
+                        "setStonecuttingRecipeId" => {
+                            let recipes = &self.details.stonecutting_recipes;
+                            if recipes.is_empty() {
+                                return Click::Consumed;
+                            }
+                            let current = terminal
+                                .stonecutting_recipe
+                                .as_ref()
+                                .and_then(|id| recipes.iter().position(|r| r == id));
+                            let next = current.map_or(0, |i| {
+                                (i + if button == 0 { 1 } else { recipes.len() - 1 })
+                                    % recipes.len()
+                            });
+                            serde_json::to_string(&recipes[next]).unwrap_or_default()
+                        }
+                        _ => return Click::Consumed,
+                    };
+                    return gui_action_opt(container_id, action, Some(&argument));
+                }
+                if self.variant == Variant::CellWorkbench && action == "fuzzy_mode" {
+                    let old = self.details.machine_fields.get(&1).copied().unwrap_or(0);
+                    if !(0..=4).contains(&old) {
+                        return Click::Consumed;
+                    }
+                    let next = (old + if button == 0 { 1 } else { 4 }) % 5;
+                    let values = [
+                        "IGNORE_ALL",
+                        "PERCENT_99",
+                        "PERCENT_75",
+                        "PERCENT_50",
+                        "PERCENT_25",
+                    ];
+                    return gui_action_opt(
+                        container_id,
+                        "setFuzzyMode",
+                        Some(&format!("\"{}\"", values[next as usize])),
+                    );
+                }
+                let mut w = Writer::new();
+                w.string(action);
+                w.bool(button == 1);
+                return Click::Send("ae2:config_button", w.data);
+            }
+        }
         if self.variant == Variant::PatternAccessTerm {
             if point.1 >= 36.0 && point.1 < 126.0 && point.0 >= 8.0 && point.0 < 170.0 {
                 if let Some(group) = self.pattern_groups.get(self.details.pattern_group) {
@@ -773,7 +985,7 @@ impl State {
                     let current = self
                         .details
                         .settings
-                        .get("terminal_show_pattern_providers")
+                        .get("show_pattern_providers")
                         .map(String::as_str)
                         .unwrap_or("VISIBLE");
                     let next = match current {
@@ -782,7 +994,7 @@ impl State {
                         _ => "VISIBLE",
                     };
                     let mut w = Writer::new();
-                    w.string("terminal_show_pattern_providers");
+                    w.string("show_pattern_providers");
                     w.string(next);
                     return Click::Send(AE2_CONFIG_VALUE, w.data);
                 }
@@ -1139,7 +1351,7 @@ impl State {
                             (_, 0, Field::Enum(v)) => self.details.scheduling = v,
                             (Variant::PatternAccessTerm, 1, Field::Enum(v)) => {
                                 self.details.settings.insert(
-                                    "terminal_show_pattern_providers".into(),
+                                    "show_pattern_providers".into(),
                                     ["VISIBLE", "NOT_FULL", "ALL"]
                                         .get(v as usize)
                                         .unwrap_or(&"VISIBLE")
@@ -1152,6 +1364,47 @@ impl State {
                             _ => {}
                         }
                     }
+                } else if !machine_settings(self.variant).is_empty() {
+                    let mut settings = self.details.machine_fields.clone();
+                    let mut key_types = self.details.key_types.clone();
+                    let mut connected_to = self.details.connected_to.clone();
+                    let mut unlock_stack = self.details.unlock_stack.clone();
+                    loop {
+                        let id = fields.i16()?;
+                        if id == -1 {
+                            break;
+                        }
+                        match (self.variant, id) {
+                            (Variant::PatternProvider, 7) => {
+                                unlock_stack = generic_stack(&mut fields, &mut decode_key)?
+                            }
+                            (Variant::StorageBus, 8) => {
+                                connected_to = optional_component(&mut fields)?
+                            }
+                            (Variant::ImportBus | Variant::ExportBus, 20) => {
+                                let count = fields.count(128)?;
+                                key_types.clear();
+                                for _ in 0..count {
+                                    key_types.insert(fields.varint()?, fields.bool()?);
+                                }
+                            }
+                            (_, 0 | 1 | 5 | 6) if self.variant != Variant::PatternProvider => {
+                                settings.insert(id, fields.i16()?);
+                            }
+                            (Variant::CellWorkbench, 2)
+                            | (Variant::StorageBus, 3 | 4 | 7)
+                            | (Variant::FormationPlane, 7)
+                            | (Variant::PatternProvider, 3..=6) => {
+                                settings.insert(id, fields.i16()?);
+                            }
+                            _ => return Err(Error::new(format!("unknown AE2 machine field {id}"))),
+                        }
+                    }
+                    end(&fields)?;
+                    self.details.machine_fields = settings;
+                    self.details.key_types = key_types;
+                    self.details.connected_to = connected_to;
+                    self.details.unlock_stack = unlock_stack;
                 }
                 Ok(true)
             }
@@ -1451,6 +1704,15 @@ impl State {
                 enabled: true,
             });
         }
+        for (id, label, [x, y, w, h]) in self.configuration_controls() {
+            nodes.push(Node {
+                id: format!("{}-config-{id}", self.variant.id()),
+                kind: Kind::Button,
+                label: Some(label),
+                rect: [ox + x, oy + y, w, h],
+                enabled: true,
+            });
+        }
         nodes
     }
 
@@ -1602,6 +1864,12 @@ impl State {
             batch.clip_since(start, ox + x + 2.0, oy + y, ox + x + w - 2.0, oy + y + h);
         }
         let point = (cursor.0 - ox, cursor.1 - oy);
+        for (_, label, [x, y, w, h]) in self.configuration_controls() {
+            recessed_panel(batch, atlas, [ox + x, oy + y, w, h], 0xffaaaaaa);
+            let start = batch.vertices.len();
+            batch.text(atlas, &label, ox + x + 3.0, oy + y + 4.0, 0xff202020, false);
+            batch.clip_since(start, ox + x, oy + y, ox + x + w, oy + y + h);
+        }
         for (idx, (_, label)) in self.action_buttons().iter().enumerate() {
             let rect @ [x, y, bw, bh] = self.button_rect(idx);
             let fill = if contains(rect, point) {
@@ -1634,6 +1902,63 @@ enum Field {
     Text(Option<String>),
     Enum(i16),
     Cpus(Vec<CpuEntry>),
+}
+fn machine_settings(variant: Variant) -> &'static [(i16, &'static str)] {
+    match variant {
+        Variant::CellWorkbench => &[(1, "fuzzy_mode"), (2, "copy_mode")],
+        Variant::ImportBus => &[(0, "redstone_controlled"), (1, "fuzzy_mode")],
+        Variant::ExportBus => &[
+            (0, "redstone_controlled"),
+            (1, "fuzzy_mode"),
+            (5, "craft_only"),
+            (6, "scheduling_mode"),
+        ],
+        Variant::StorageBus => &[
+            (1, "fuzzy_mode"),
+            (3, "access"),
+            (4, "storage_filter"),
+            (7, "filter_on_extract"),
+        ],
+        Variant::Interface => &[(1, "fuzzy_mode")],
+        Variant::PatternProvider => &[
+            (3, "blocking_mode"),
+            (4, "pattern_access_terminal"),
+            (5, "lock_crafting_mode"),
+        ],
+        Variant::FormationPlane => &[(1, "fuzzy_mode"), (7, "place_block")],
+        Variant::StorageLevelEmitter => &[
+            (0, "redstone_emitter"),
+            (1, "fuzzy_mode"),
+            (5, "craft_via_redstone"),
+        ],
+        Variant::EnergyLevelEmitter => &[(0, "redstone_emitter")],
+        _ => &[],
+    }
+}
+fn machine_setting_label(setting: &str, ordinal: i16) -> String {
+    let values: &[&str] = match setting {
+        "fuzzy_mode" => &["Ignore all", "99%", "75%", "50%", "25%"],
+        "redstone_controlled" | "redstone_emitter" => {
+            &["Ignore", "Low signal", "High signal", "Pulse"]
+        }
+        "copy_mode" => &["Clear on remove", "Keep on remove"],
+        "access" => &["No access", "Read", "Write", "Read/write"],
+        "storage_filter" => &["All", "Extractable"],
+        "scheduling_mode" => &["Default", "Round robin", "Random"],
+        "lock_crafting_mode" => &[
+            "Unlocked",
+            "Until pulse",
+            "While high",
+            "While low",
+            "Until result",
+        ],
+        _ => &["Yes", "No", "Undecided"],
+    };
+    usize::try_from(ordinal)
+        .ok()
+        .and_then(|i| values.get(i))
+        .unwrap_or(&"Unknown")
+        .to_string()
 }
 fn end(r: &Reader<'_>) -> Result<()> {
     if r.remaining() != 0 {
@@ -1728,6 +2053,55 @@ mod tests {
     use super::*;
     use horizon_protocol::buf::pack_block_pos;
     use horizon_world::nbt::Tag;
+
+    #[test]
+    fn pattern_modes_retain_sync_fields_and_hide_inactive_slots() {
+        let mut state = State::open(
+            Variant::PatternTerm,
+            &open_extra(Variant::PatternTerm),
+            None,
+        )
+        .unwrap();
+        let mut fields = Writer::new();
+        fields.i16(94);
+        fields.bool(true);
+        fields.string("minecraft:stone_slab");
+        fields.i16(95);
+        fields.bool(true);
+        fields.i16(96);
+        fields.bool(true);
+        fields.i16(97);
+        fields.i16(3);
+        fields.i16(-1);
+        let mut w = Writer::new();
+        w.varint(8);
+        w.byte_array(&fields.data);
+        assert!(
+            state
+                .payload(8, "ae2:", &w.data, |_, _| unreachable!())
+                .unwrap()
+        );
+        let terminal = state.terminal.as_ref().unwrap();
+        assert_eq!(terminal.encoding_mode, 3);
+        assert!(terminal.substitute && terminal.substitute_fluids);
+        assert_eq!(
+            terminal.stonecutting_recipe.as_deref(),
+            Some("minecraft:stone_slab")
+        );
+        let start = 300 + state.before_player();
+        assert_eq!(state.slot_position(start), Some((-10000.0, -10000.0)));
+        assert_eq!(state.slot_position(start + 118), Some((8.0, 84.0)));
+        let [x, y, _, _] = state.configuration_controls()[0].2;
+        let Click::Send(channel, bytes) = state.click((x + 1.0, y + 1.0), 0, 8) else {
+            panic!("missing mode action")
+        };
+        assert_eq!(channel, "ae2:gui_action");
+        let mut r = Reader::new(&bytes);
+        assert_eq!(r.varint().unwrap(), 8);
+        assert_eq!(r.string(128).unwrap(), "setMode");
+        assert!(r.bool().unwrap());
+        assert_eq!(r.string(128).unwrap(), "\"CRAFTING\"");
+    }
 
     fn block_locator() -> Vec<u8> {
         let mut w = Writer::new();

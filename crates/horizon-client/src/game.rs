@@ -13739,6 +13739,10 @@ impl ApplicationHandler for Game<'_> {
             return;
         }
         follow_keymap(&mut event);
+        if let WindowEvent::DroppedFile(path) = &event {
+            self.mod_menu_dropped_file(path);
+            return;
+        }
         if let WindowEvent::KeyboardInput { event, .. } = &event
             && let PhysicalKey::Code(key) = event.physical_key
         {

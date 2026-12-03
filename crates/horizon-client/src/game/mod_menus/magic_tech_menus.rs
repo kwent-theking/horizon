@@ -20,6 +20,111 @@ use horizon_protocol::{
 };
 use horizon_world::nbt::Tag;
 use serde_json::{Value, json};
+use std::{collections::BTreeMap, sync::Arc};
+
+type ReloadEntries = BTreeMap<String, (String, Tag)>;
+
+#[derive(Clone, Debug)]
+struct L2Filter {
+    priorities: Vec<i32>,
+    selection: i64,
+    order: i32,
+}
+
+fn l2_present(r: &mut Reader) -> Result<()> {
+    if r.u8()?==1 {Ok(())} else {Err(Error::new("unsupported L2serial object marker"))}
+}
+
+impl L2Filter {
+    fn read(r: &mut Reader) -> Result<Self> {
+        l2_present(r)?;
+        l2_present(r)?;
+        let count=r.count(4096)?;
+        let priorities=(0..count).map(|_|r.varint()).collect::<Result<Vec<_>>>()?;
+        l2_present(r)?;let selection=r.i64()?;
+        l2_present(r)?;let order=r.i32()?;
+        Ok(Self{priorities,selection,order})
+    }
+
+    fn write(&self, w: &mut Writer) {
+        w.u8(1);w.u8(1);w.varint(self.priorities.len() as i32);
+        for priority in &self.priorities {w.varint(*priority);}
+        w.u8(1);w.i64(self.selection);w.u8(1);w.i32(self.order);
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+pub(in crate::game) struct RegistryGlobals {
+    staging: BTreeMap<String, (usize, ReloadEntries)>,
+    live: BTreeMap<String, Arc<ReloadEntries>>,
+    revision: u64,
+    category_overrides: Arc<BTreeMap<String,String>>,
+    l2_filters: Option<Arc<[L2Filter;4]>>,
+}
+
+impl RegistryGlobals {
+    pub(in crate::game) fn payload(&mut self, channel: &str, bytes: &[u8]) -> Result<bool> {
+        if channel=="l2core:playercaptoclient" {
+            if bytes.len()>262144 {return Err(Error::new("oversized L2 capability sync"));}
+            let mut r=Reader::new(bytes);l2_present(&mut r)?;
+            if !r.string(32767)?.is_empty() {return Ok(false);}
+            l2_present(&mut r)?;let action=r.string(64)?;
+            l2_present(&mut r)?;let holder=r.string(32767)?;
+            if action!="CLIENT" || holder!="l2artifacts:filter" {return Ok(false);}
+            l2_present(&mut r)?;let data=r.byte_array(262144)?;
+            l2_present(&mut r)?;let _player=r.string(64)?;finish(&r)?;
+            let mut r=Reader::new(&data);l2_present(&mut r)?;l2_present(&mut r)?;
+            let filters=[L2Filter::read(&mut r)?,L2Filter::read(&mut r)?,L2Filter::read(&mut r)?,L2Filter::read(&mut r)?];finish(&r)?;
+            self.l2_filters=Some(Arc::new(filters));self.revision=self.revision.wrapping_add(1);
+            return Ok(true);
+        }
+        if channel=="neoforge:registry_data_map_sync" {
+            if bytes.len()>8*1024*1024 {return Err(Error::new("oversized data map sync"));}
+            let mut r=Reader::new(bytes);let registry=r.string(32767)?;let count=r.count(4096)?;
+            let mut overrides=BTreeMap::new();let mut seen=false;
+            for _ in 0..count {
+                let map=r.string(32767)?;let count=r.count(65536)?;
+                let target=registry=="minecraft:item"&&map=="apotheosis:loot_category_overrides";
+                seen|=target;
+                for _ in 0..count {
+                    let item=r.string(32767)?;let json=r.string(32767)?;
+                    if target {
+                        let category: String=serde_json::from_str(&json).map_err(|_|Error::new("invalid loot category data map JSON"))?;
+                        if !valid_resource(&item)||!valid_resource(&category) {return Err(Error::new("invalid loot category data map key"));}
+                        overrides.insert(item,category);
+                    }
+                }
+            }
+            finish(&r)?;
+            if seen {self.category_overrides=Arc::new(overrides);self.revision=self.revision.wrapping_add(1);}
+            return Ok(true);
+        }
+        if !matches!(channel,"placebo:reload_sync_start"|"placebo:reload_sync_content"|"placebo:reload_sync_end") { return Ok(false); }
+        if bytes.len()>262144 { return Err(Error::new("oversized Placebo registry payload")); }
+        let mut r=Reader::new(bytes);
+        let path=r.string(if channel=="placebo:reload_sync_content" {50} else {32767})?;
+        if !matches!(path.as_str(),"affixes"|"gems"|"rarities") { return Ok(false); }
+        match channel {
+            "placebo:reload_sync_start" => { finish(&r)?;self.staging.insert(path,(0,BTreeMap::new())); }
+            "placebo:reload_sync_content" => {
+                let key=r.string(32767)?;let subtype=r.string(32767)?;let tag=r.nbt()?;finish(&r)?;
+                if !valid_resource(&key)||!valid_resource(&subtype) { return Err(Error::new("invalid Placebo registry key")); }
+                let Some((size,entries))=self.staging.get_mut(&path) else { return Err(Error::new("Placebo content outside reload")); };
+                if entries.len()>=4096 || size.saturating_add(bytes.len())>16*1024*1024 { return Err(Error::new("Placebo registry limit exceeded")); }
+                *size+=bytes.len();entries.insert(key,(subtype,tag));
+            }
+            _ => {
+                finish(&r)?;
+                let Some((_,entries))=self.staging.remove(&path) else { return Err(Error::new("Placebo end outside reload")); };
+                self.live.insert(path,Arc::new(entries));self.revision=self.revision.wrapping_add(1);
+            }
+        }
+        Ok(true)
+    }
+
+    pub(in crate::game) fn revision(&self) -> u64 { self.revision }
+    pub(in crate::game) fn item_category(&self, item: &str) -> Option<&str> {self.category_overrides.get(item).map(String::as_str)}
+}
 
 pub(super) const APOTHEOSIS_REROLL_CHANNEL: &str = "apotheosis:reroll_result";
 pub(super) const APOTHIC_STATS_CHANNEL: &str = "apothic_enchanting:stats";
@@ -161,6 +266,45 @@ fn valid_resource(value: &str) -> bool {
         && path
             .bytes()
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b"_.-/".contains(&b))
+}
+
+fn registry_name(value: &str) -> String {
+    if value.contains(':') {value.into()} else {format!("apotheosis:{value}")}
+}
+
+fn named_list(tag: &Tag, field: &str) -> Option<Vec<String>> {
+    let Tag::List(values)=tag.get(field)? else {return None;};
+    values.iter().map(|value|match value {Tag::String(s)=>Some(registry_name(&s.to_string_lossy())),_=>None}).collect()
+}
+
+fn affix_applies(kind: &str, tag: &Tag, category: &str, rarity: &str) -> Option<bool> {
+    let kind=kind.strip_prefix("apotheosis:")?;
+    let category=registry_name(category);let rarity=registry_name(rarity);
+    let has_values=|tag:&Tag|->Option<bool>{let Tag::Compound(values)=tag.get("values")? else {return None;};Some(values.keys().any(|key|registry_name(&key.to_string_lossy())==rarity))};
+    let has_rarity=||->Option<bool>{Some(named_list(tag,"rarities")?.contains(&rarity))};
+    let category_list=|field:&str,empty_all:bool|->Option<bool>{let values=named_list(tag,field)?;Some((empty_all&&values.is_empty())||values.contains(&category))};
+    let ranged=matches!(category.as_str(),"apotheosis:bow"|"apotheosis:trident");
+    let melee=matches!(category.as_str(),"apotheosis:melee_weapon"|"apotheosis:trident");
+    let breaker=category=="apotheosis:breaker";
+    Some(match kind {
+        "attribute"|"damage_reduction"|"enchantment" => category!="apotheosis:none"&&category_list("categories",true)?&&has_values(tag)?,
+        "multi_attr" => {
+            let Tag::List(modifiers)=tag.get("modifiers")? else {return None;};
+            category!="apotheosis:none"&&category_list("categories",true)?&&modifiers.first().map(&has_values).unwrap_or(Some(false))?
+        }
+        "mob_effect"=>category_list("types",true)?&&has_values(tag)?,
+        "attribute_toggle"=>category=="apotheosis:boots"&&has_rarity()?,
+        "magical"=>ranged&&has_rarity()?,
+        "retreating"=>category=="apotheosis:shield"&&has_rarity()?,
+        "telepathic"=>(ranged||melee||breaker)&&has_rarity()?,
+        "catalyzing"|"psychic"=>category=="apotheosis:shield"&&has_values(tag)?,
+        "cleaving"=>melee&&has_values(tag)?,
+        "enlightened"=>breaker&&has_values(tag)?,
+        "spectral"=>ranged&&has_values(tag)?,
+        "executing"|"festive"|"omnetic"|"radial"|"thunderstruck"=>category_list("categories",false)?&&has_values(tag)?,
+        "stoneforming"=>category_list("categories",false)?,
+        _=>return None,
+    })
 }
 
 #[derive(Clone, Debug, Default)]
@@ -397,7 +541,9 @@ impl Variant {
     pub(super) fn size(self) -> (f32, f32) {
         match self {
             Self::ApothSalvage => (176.0, 174.0),
-            Self::ApothGemCase | Self::ApothLibrary => (176.0, 230.0),
+            Self::ApothGemCase | Self::ApothLibrary => (360.0, 230.0),
+            Self::SuppNoticeBoard => (360.0, 240.0),
+            Self::MahouMysticCode => (176.0, 133.0),
             Self::L2Filtered | Self::L2Recycle | Self::L2Dissolve | Self::L2Shape => (210.0, 220.0),
             Self::SuppRedMerchant => (276.0, 166.0),
             Self::SuppCannon => (336.0, 200.0),
@@ -475,9 +621,192 @@ pub(super) struct State {
     selected_filter: Option<usize>,
     pipe_modes: [u8; 3],
     pipe_types: &'static [&'static str],
+    notice_pages: Vec<String>,
+    notice_page: usize,
+    notice_line: usize,
+    cannon_released: bool,
+    gem_ids: Vec<String>,
+    affixes_validated: bool,
+    raw_affixes: Vec<(String,f32)>,
+    registry_revision: u64,
+    affix_registry: Arc<ReloadEntries>,
+    rarity_registry: Arc<ReloadEntries>,
+    augment_category: Option<String>,
+    augment_rarity: Option<String>,
+    l2_filters: Option<[L2Filter;4]>,
+    l2_group: usize,
+    l2_offset: usize,
 }
 
 impl State {
+    pub(super) fn set_registry_globals(&mut self, globals: &RegistryGlobals) {
+        if self.registry_revision==globals.revision { return; }
+        self.registry_revision=globals.revision;
+        self.affix_registry=globals.live.get("affixes").cloned().unwrap_or_default();
+        self.rarity_registry=globals.live.get("rarities").cloned().unwrap_or_default();
+        self.l2_filters=globals.l2_filters.as_ref().map(|filters|(**filters).clone());
+        self.validate_affixes();
+    }
+
+    pub(super) fn set_augment_context(&mut self, category: Option<&str>, rarity: Option<&str>) {
+        if self.augment_category.as_deref()==category && self.augment_rarity.as_deref()==rarity { return; }
+        self.augment_category=category.map(str::to_owned);self.augment_rarity=rarity.map(str::to_owned);
+        self.validate_affixes();
+    }
+
+    fn validate_affixes(&mut self) {
+        if self.variant!=Variant::ApothAugmenting {return;}
+        self.affixes_validated=false;
+        let (Some(category),Some(rarity))=(&self.augment_category,&self.augment_rarity) else {return;};
+        if !self.rarity_registry.contains_key(rarity) {return;}
+        let mut valid=Vec::new();
+        for (id,level) in &self.raw_affixes {
+            let Some((kind,data))=self.affix_registry.get(id) else {continue;};
+            let Some(applies)=affix_applies(kind,data,category,rarity) else {return;};
+            if applies {valid.push((id.clone(),*level));}
+        }
+        self.set_valid_affixes(valid);
+    }
+    pub(super) fn set_notice_pages(&mut self, pages: Vec<String>) {
+        if self.variant != Variant::SuppNoticeBoard || self.notice_pages == pages {
+            return;
+        }
+        self.notice_pages = pages.into_iter().take(1024).collect();
+        self.notice_page = 0;
+        self.notice_line = 0;
+    }
+
+    fn notice_lines(&self) -> Vec<String> {
+        let Some(page) = self.notice_pages.get(self.notice_page) else {
+            return Vec::new();
+        };
+        page.split('\n')
+            .flat_map(|line| {
+                let chars: Vec<char> = line.chars().collect();
+                if chars.is_empty() {
+                    vec![String::new()]
+                } else {
+                    chars
+                        .chunks(27)
+                        .map(|chunk| chunk.iter().collect())
+                        .collect()
+                }
+            })
+            .collect()
+    }
+
+    pub(super) fn set_affixes_component(&mut self, bytes: &[u8]) -> Result<()> {
+        if self.variant != Variant::ApothAugmenting {
+            return Ok(());
+        }
+        let mut r = Reader::new(bytes);
+        let count = r.count(4096)?;
+        let mut affixes = Vec::with_capacity(count);
+        for _ in 0..count {
+            let id = r.string(32767)?;
+            if !valid_resource(&id) {
+                return Err(Error::new("invalid affix resource"));
+            }
+            let level = finite_f32(&mut r)?;
+            affixes.push((id, level));
+        }
+        finish(&r)?;
+        // ResourceLocation.compareTo orders by path, then namespace.
+        self.raw_affixes=affixes.clone();
+        self.set_valid_affixes(affixes);
+        self.affixes_validated = false;
+        self.validate_affixes();
+        Ok(())
+    }
+
+    pub(super) fn set_valid_affixes(&mut self, mut affixes: Vec<(String, f32)>) {
+        affixes.sort_by(|a, b| {
+            let (an, ap) = a.0.split_once(':').unwrap();
+            let (bn, bp) = b.0.split_once(':').unwrap();
+            (ap, an).cmp(&(bp, bn))
+        });
+        self.set_candidates(
+            affixes
+                .into_iter()
+                .enumerate()
+                .map(|(i, (id, level))| (i as i32, format!("{id} {level:.2}"), None))
+                .collect(),
+        );
+        self.affixes_validated = true;
+    }
+
+    pub(super) fn set_library_tag(&mut self, tag: &Tag, enchantments: &[(i32, String)]) {
+        if self.variant != Variant::ApothLibrary {
+            return;
+        }
+        let mut rows = Vec::new();
+        if let Some(Tag::Compound(points)) = tag.get("points") {
+            for (name, value) in points {
+                let Tag::Int(points) = value else {
+                    continue;
+                };
+                if *points <= 0 {
+                    continue;
+                }
+                let name = name.to_string_lossy();
+                let Some((id, _)) = enchantments.iter().find(|(_, key)| *key == name) else {
+                    continue;
+                };
+                let level = match tag.get("levels").and_then(|levels| levels.get(&name)) {
+                    Some(Tag::Int(n)) => *n,
+                    _ => 1,
+                };
+                rows.push((*id, format!("{name} {points}p max {level}"), None));
+            }
+        }
+        self.set_candidates(rows);
+    }
+
+    pub(super) fn set_gem_catalogue(&mut self, mut ids: Vec<String>) {
+        if self.variant != Variant::ApothGemCase {
+            return;
+        }
+        ids.retain(|id| valid_resource(id));
+        ids.sort();
+        ids.dedup();
+        ids.truncate(65536);
+        let selected = self
+            .selected_candidate
+            .and_then(|id| self.gem_ids.get(id as usize))
+            .cloned();
+        self.set_candidates(
+            ids.iter()
+                .enumerate()
+                .map(|(i, id)| (i as i32, id.clone(), None))
+                .collect(),
+        );
+        self.selected_candidate = selected
+            .and_then(|selected| ids.iter().position(|id| *id == selected))
+            .map(|i| i as i32);
+        self.gem_ids = ids;
+    }
+
+    pub(super) fn set_gem_tag(&mut self, tag: &Tag) {
+        if self.variant != Variant::ApothGemCase {
+            return;
+        }
+        let Some(Tag::Compound(gems)) = tag.get("gems") else {
+            self.set_gem_catalogue(Vec::new());
+            return;
+        };
+        let ids=gems.iter().filter(|(_,value)|matches!(value,Tag::Compound(counts) if counts.values().any(|v|matches!(v,Tag::Int(n) if *n>0))))
+            .map(|(key,_)|key.to_string_lossy()).collect();
+        self.set_gem_catalogue(ids);
+    }
+
+    pub(super) fn close_action(&mut self) -> Action {
+        if self.variant != Variant::SuppCannon || self.cannon_released {
+            return Action::Ignored;
+        }
+        self.cannon_released = true;
+        self.cannon_packet_flags(false, true)
+    }
+
     pub(super) fn context_target(&self) -> Option<[i32; 3]> {
         self.pos
     }
@@ -759,13 +1088,17 @@ impl State {
     }
 
     fn cannon_packet(&self, ignite: bool) -> Action {
+        self.cannon_packet_flags(ignite, false)
+    }
+
+    fn cannon_packet_flags(&self, ignite: bool, release: bool) -> Action {
         let mut w = Writer::new();
         for value in self.cannon_rotation {
             w.f32(value);
         }
         w.u8(self.cannon_power);
         w.bool(ignite);
-        w.bool(false);
+        w.bool(release);
         w.bool(false); // Ballistic data is server-authoritative.
         if let Some(pos) = self.pos_raw {
             w.bool(true);
@@ -1006,6 +1339,17 @@ impl State {
             selected_filter: None,
             pipe_modes: [0; 3],
             pipe_types: &[],
+            notice_pages: Vec::new(),
+            notice_page: 0,
+            notice_line: 0,
+            cannon_released: false,
+            gem_ids: Vec::new(),
+            affixes_validated: false,
+            raw_affixes:Vec::new(),
+            registry_revision:u64::MAX,
+            affix_registry:Arc::default(),rarity_registry:Arc::default(),
+            augment_category:None,augment_rarity:None,
+            l2_filters:None,l2_group:0,l2_offset:0,
         })
     }
 
@@ -1113,6 +1457,7 @@ impl State {
         if (0..36).contains(&slot) {
             let (_, h) = self.variant.size();
             let (px, my, hy) = match self.variant {
+                Variant::ApothAugmenting => (8.0, 140.0, 198.0),
                 Variant::SuppRedMerchant => (108.0, 84.0, 142.0),
                 Variant::SolsAsterTable => (154.0, 184.0, 242.0),
                 Variant::ChippedWorkbench => (86.0, 167.0, 225.0),
@@ -1132,6 +1477,30 @@ impl State {
             return None;
         }
         match self.variant {
+            Variant::MahouMysticCode => [(44.0, 20.0), (80.0, 20.0), (116.0, 20.0)]
+                .get(own)
+                .copied(),
+            Variant::ApothAugmenting => [(16.0, 16.0), (16.0, 41.0)].get(own).copied(),
+            Variant::ApothLibrary => [(142.0, 77.0), (142.0, 106.0), (142.0, 18.0)]
+                .get(own)
+                .copied(),
+            Variant::ApothGemCase => match own {
+                0 => Some((142.0, 99.0)),
+                1 => Some((142.0, 18.0)),
+                2..=7 => Some((21.0 + (own - 2) as f32 * 18.0, 91.0)),
+                _ => Some((
+                    -45.0 + ((own - 8) % 2) as f32 * 18.0,
+                    37.0 + ((own - 8) / 2) as f32 * 18.0,
+                )),
+            },
+            Variant::L2Shape => match own {
+                0 => Some((103.0, 94.0)),
+                1 => Some((103.0, 40.0)),
+                2 => Some((135.0, 36.0)),
+                3..=6 => Some((9.0 + (own - 3) as f32 * 18.0, 36.0)),
+                7..=10 => Some((9.0 + (own - 7) as f32 * 18.0, 18.0)),
+                _ => Some((9.0 + (own - 11) as f32 * 18.0, 54.0)),
+            },
             Variant::IronsInscription => [(17.0, 21.0), (17.0, 53.0), (208.0, 136.0)]
                 .get(own)
                 .copied(),
@@ -1191,6 +1560,20 @@ impl State {
     ) -> Result<bool> {
         let mut r = Reader::new(bytes);
         match channel {
+            "apotheosis:gem_case_select" if self.variant == Variant::ApothGemCase => {
+                let id = r.string(32767)?;
+                finish(&r)?;
+                if !valid_resource(&id) {
+                    return Err(Error::new("invalid selected gem"));
+                }
+                self.selected_candidate = self
+                    .gem_ids
+                    .iter()
+                    .position(|name| *name == id)
+                    .map(|i| i as i32);
+                self.details = vec![format!("Selected gem: {id}")];
+                Ok(true)
+            }
             APOTHEOSIS_REROLL_CHANNEL if self.variant == Variant::ApothAugmenting => {
                 let affix = r.string(32767)?;
                 finish(&r)?;
@@ -1376,6 +1759,7 @@ impl State {
                 self.pos_raw = pos;
                 self.pos = pos.map(unpack_block_pos);
                 self.target_entity = entity;
+                self.cannon_released = false;
                 Ok(true)
             }
             IF_CONVEYOR_SYNC_CHANNEL if self.variant == Variant::IfConveyor => {
@@ -1429,8 +1813,21 @@ impl State {
         match self.variant {
             Variant::ApothSalvage => &[("salvage", "Salvage")],
             Variant::ApothGemCutting => &[("cut", "Cut")],
-            Variant::ApothAugmenting => &[("upgrade", "Upgrade"), ("reroll", "Reroll")],
-            Variant::ApothGemCase => &[("upgrade", "Upgrade Gem")],
+            Variant::ApothAugmenting => &[
+                ("upgrade", "Upgrade"),
+                ("reroll", "Reroll"),
+                ("cprev", "Previous"),
+                ("cnext", "Next"),
+            ],
+            Variant::ApothGemCase => &[
+                ("gem1", "Upgrade chipped"),
+                ("gem2", "Upgrade flawed"),
+                ("gem3", "Upgrade normal"),
+                ("gem4", "Upgrade flawless"),
+                ("gem5", "Upgrade perfect"),
+                ("cprev", "Previous"),
+                ("cnext", "Next"),
+            ],
             Variant::ApothEnchanting => &[("e0", "Ench #1"), ("e1", "Ench #2"), ("e2", "Ench #3")],
             Variant::ApothRavenEnchanting => &[
                 ("e0", "Enchant 1"),
@@ -1443,7 +1840,12 @@ impl State {
                 ("arcana+", "Arcana +"),
                 ("arcana-", "Arcana -"),
             ],
-            Variant::ApothLibrary => &[("extract", "Extract")],
+            Variant::ApothLibrary => &[
+                ("extract", "Extract +1"),
+                ("extract_max", "Extract max"),
+                ("cprev", "Previous"),
+                ("cnext", "Next"),
+            ],
             Variant::IronsInscription => &[
                 ("inscribe", "Inscribe"),
                 ("cprev", "Previous"),
@@ -1457,10 +1859,26 @@ impl State {
                 ("cnext", "Next"),
             ],
             Variant::L2Filtered => &[("up", "Up"), ("down", "Down")],
-            Variant::L2Recycle => &[("recycle", "Recycle"), ("all", "All"), ("none", "None")],
+            Variant::L2Recycle => &[
+                ("recycle", "Recycle"),
+                ("all", "All"),
+                ("none", "None"),
+                ("up", "Up"),
+                ("down", "Down"),
+            ],
             Variant::L2Upgrade | Variant::L2Augment => &[("apply", "Apply")],
             Variant::L2Dissolve => &[("up", "Up"), ("down", "Down")],
-            Variant::MahouMysticCode => &[("switch", "Switch Slot")],
+            Variant::MahouMysticCode => &[
+                ("switch0", "Select slot 1"),
+                ("switch1", "Select slot 2"),
+                ("switch2", "Select slot 3"),
+            ],
+            Variant::SuppNoticeBoard => &[
+                ("page_prev", "Previous page"),
+                ("page_next", "Next page"),
+                ("line_prev", "Scroll up"),
+                ("line_next", "Scroll down"),
+            ],
             Variant::SuppTrappedPresent => &[("pack", "Pack")],
             Variant::PipezExtract => &[
                 ("dist", "Distribution"),
@@ -1550,6 +1968,21 @@ impl State {
 
     fn button_rect(&self, idx: usize) -> [f32; 4] {
         let (w, _) = self.variant.size();
+        if self.variant == Variant::ApothGemCase {
+            return [182.0, 132.0 + idx as f32 * 12.0, 170.0, 11.0];
+        }
+        if self.variant == Variant::MahouMysticCode {
+            return [8.0 + idx as f32 * 54.0, 38.0, 52.0, 12.0];
+        }
+        if matches!(
+            self.variant,
+            Variant::ApothAugmenting
+                | Variant::ApothLibrary
+                | Variant::ApothGemCase
+                | Variant::SuppNoticeBoard
+        ) {
+            return [8.0, 62.0 + idx as f32 * 12.0, 124.0, 11.0];
+        }
         if matches!(
             self.variant,
             Variant::IronsInscription | Variant::IronsScrollForge | Variant::IronsTransmog
@@ -1676,6 +2109,19 @@ impl State {
     }
 
     pub(super) fn click(&mut self, point: (f32, f32), button: u8, container_id: i32) -> Action {
+        if self.variant == Variant::ApothGemCase && button == 1 {
+            if self.selected_candidate.is_some() {
+                for purity in 1..=5 {
+                    if contains(self.button_rect(purity - 1), point) {
+                        let mut w = Writer::new();
+                        w.i32(container_id);
+                        w.i32(purity as i32 | 0x1000);
+                        return Action::Send(PLACEBO_BUTTON_CLICK_CHANNEL, w.data);
+                    }
+                }
+            }
+            return Action::Ignored;
+        }
         if self.variant == Variant::ChippedWorkbench && button <= 1 {
             if let Some(slot) = (0..36).find(|slot| {
                 self.slot_position(*slot)
@@ -1779,8 +2225,18 @@ impl State {
                 }
                 w.string(&label);
                 Action::Send("irons_spellbooks:scroll_forge_select_spell", w.data)
-            } else if self.variant == Variant::ChippedWorkbench {
+            } else if matches!(
+                self.variant,
+                Variant::ChippedWorkbench | Variant::ApothAugmenting | Variant::ApothLibrary
+            ) {
                 Action::Consumed
+            } else if self.variant == Variant::ApothGemCase {
+                let Some(gem) = self.gem_ids.get(id as usize) else {
+                    return Action::Consumed;
+                };
+                let mut w = Writer::new();
+                w.string(gem);
+                Action::Send("apotheosis:gem_case_select", w.data)
             } else {
                 Action::Button(id)
             };
@@ -1812,12 +2268,32 @@ impl State {
                 }
                 return match (self.variant, act) {
                     (Variant::ApothSalvage | Variant::ApothGemCutting, _) => Action::Button(0),
-                    (Variant::ApothAugmenting, "upgrade") => Action::Button(0),
-                    (Variant::ApothAugmenting, "reroll") => Action::Button(1),
+                    (Variant::ApothAugmenting, "upgrade" | "reroll") => {
+                        if !self.affixes_validated { return Action::Consumed; }
+                        let Some(index) = self.selected_candidate else {
+                            return Action::Consumed;
+                        };
+                        Action::Button((index << 1) | i32::from(act == "reroll"))
+                    }
                     (Variant::ApothGemCase, _) | (Variant::ApothLibrary, _) => {
+                        let Some(index) = self.selected_candidate else {
+                            return Action::Consumed;
+                        };
+                        let button = if self.variant == Variant::ApothLibrary {
+                            index | if act == "extract_max" { i32::MIN } else { 0 }
+                        } else {
+                            match act {
+                                "gem1" => 1,
+                                "gem2" => 2,
+                                "gem3" => 3,
+                                "gem4" => 4,
+                                "gem5" => 5,
+                                _ => return Action::Consumed,
+                            }
+                        };
                         let mut w = Writer::new();
                         w.i32(container_id);
-                        w.i32(1);
+                        w.i32(button);
                         Action::Send(PLACEBO_BUTTON_CLICK_CHANNEL, w.data)
                     }
                     (Variant::ApothEnchanting | Variant::ApothRavenEnchanting, "e0") => {
@@ -1865,8 +2341,12 @@ impl State {
                         }
                         Action::Button(-color)
                     }
-                    (Variant::L2Filtered | Variant::L2Dissolve, "up") => Action::Button(100),
-                    (Variant::L2Filtered | Variant::L2Dissolve, "down") => Action::Button(101),
+                    (Variant::L2Filtered | Variant::L2Dissolve | Variant::L2Recycle, "up") => {
+                        Action::Button(100)
+                    }
+                    (Variant::L2Filtered | Variant::L2Dissolve | Variant::L2Recycle, "down") => {
+                        Action::Button(101)
+                    }
                     (Variant::L2Recycle, "recycle") => Action::Button(50),
                     (Variant::L2Recycle, "all") => Action::Button(51),
                     (Variant::L2Recycle, "none") => Action::Button(52),
@@ -1926,10 +2406,35 @@ impl State {
                         Action::Consumed
                     }
                     (Variant::SuppCannon, "capply" | "fire") => self.cannon_packet(act == "fire"),
-                    (Variant::MahouMysticCode, _) => {
+                    (Variant::MahouMysticCode, act) => {
                         let mut w = Writer::new();
-                        w.i32(0);
+                        w.i32(match act {
+                            "switch0" => 0,
+                            "switch1" => 1,
+                            "switch2" => 2,
+                            _ => return Action::Consumed,
+                        });
                         Action::Send(MAHOU_SWITCH_CHANNEL, w.data)
+                    }
+                    (Variant::SuppNoticeBoard, act) => {
+                        match act {
+                            "page_prev" => {
+                                self.notice_page = self.notice_page.saturating_sub(1);
+                                self.notice_line = 0;
+                            }
+                            "page_next" => {
+                                self.notice_page = (self.notice_page + 1)
+                                    .min(self.notice_pages.len().saturating_sub(1));
+                                self.notice_line = 0;
+                            }
+                            "line_prev" => self.notice_line = self.notice_line.saturating_sub(1),
+                            "line_next" => {
+                                self.notice_line = (self.notice_line + 1)
+                                    .min(self.notice_lines().len().saturating_sub(16))
+                            }
+                            _ => {}
+                        }
+                        Action::Consumed
                     }
                     (Variant::SuppTrappedPresent, _) => {
                         let Some(raw) = self.pos_raw else {
@@ -2107,6 +2612,7 @@ impl State {
             "filter_slot":self.machine_filter_slot,
             "pipe_modes":self.pipe_modes,
             "pipe_types":self.pipe_types,
+            "notice_pages":self.notice_pages,"notice_page":self.notice_page,"notice_line":self.notice_line,
             "pipe_filters":self.pipe_filters.iter().map(|f|json!({"id":f.id.to_string(),"item":f.item,"exact":f.exact,"invert":f.invert,"destination":f.destination})).collect::<Vec<_>>(),
             "uncrafting":{"costs":self.uncraft_config.costs,"flags":self.uncraft_config.flags,"recipes":self.uncraft_config.recipes,"recipe_whitelist":self.uncraft_config.recipe_whitelist,"namespaces":self.uncraft_config.namespaces,"namespace_whitelist":self.uncraft_config.namespace_whitelist},
         })
@@ -2292,6 +2798,30 @@ impl State {
             title
         };
         batch.text(atlas, heading, ox + 8.0, oy + 6.0, 0xff404040, false);
+        if self.variant == Variant::SuppNoticeBoard {
+            let page = format!(
+                "Page {}/{}",
+                self.notice_page + usize::from(!self.notice_pages.is_empty()),
+                self.notice_pages.len()
+            );
+            batch.text(atlas, &page, ox + 182.0, oy + 18.0, 0xff404040, false);
+            for (line, text) in self
+                .notice_lines()
+                .iter()
+                .skip(self.notice_line)
+                .take(16)
+                .enumerate()
+            {
+                batch.text(
+                    atlas,
+                    text,
+                    ox + 182.0,
+                    oy + 32.0 + line as f32 * 12.0,
+                    0xff202020,
+                    false,
+                );
+            }
+        }
         let point = (cursor.0 - ox, cursor.1 - oy);
         if self.variant == Variant::PipezExtract {
             for (index, name) in self.pipe_types.iter().enumerate() {
@@ -2873,6 +3403,104 @@ mod tests {
     use horizon_protocol::buf::pack_block_pos;
 
     #[test]
+    fn remaining_catalogues_use_actual_affix_and_enchantment_identity() {
+        let mut state = State::open("apotheosis:augmenting", &[]).unwrap().unwrap();
+        let mut affixes = Writer::new();
+        affixes.varint(2);
+        affixes.string("aaa:z");
+        affixes.f32(0.25);
+        affixes.string("zzz:a");
+        affixes.f32(0.5);
+        state.set_affixes_component(&affixes.data).unwrap();
+        state.affixes_validated = true;
+        assert_eq!(state.candidates[0].1, "zzz:a 0.50");
+        assert!(matches!(state.click((184.0, 38.0), 0, 9), Action::Consumed));
+        let rect = state.button_rect(1);
+        assert!(matches!(
+            state.click((rect[0] + 1.0, rect[1] + 1.0), 0, 9),
+            Action::Button(3)
+        ));
+        let mut library = State::open("apothic_enchanting:library", &[])
+            .unwrap()
+            .unwrap();
+        library.set_library_tag(
+            &Tag::compound([
+                (
+                    "points",
+                    Tag::compound([("minecraft:mending", Tag::Int(16))]),
+                ),
+                (
+                    "levels",
+                    Tag::compound([("minecraft:mending", Tag::Int(1))]),
+                ),
+            ]),
+            &[(7, "minecraft:mending".into())],
+        );
+        library.click((184.0, 20.0), 0, 9);
+        let rect = library.button_rect(1);
+        let Action::Send(channel, bytes) = library.click((rect[0] + 1.0, rect[1] + 1.0), 0, 9)
+        else {
+            panic!("expected max extract");
+        };
+        assert_eq!(channel, PLACEBO_BUTTON_CLICK_CHANNEL);
+        let mut r = Reader::new(&bytes);
+        assert_eq!(r.i32().unwrap(), 9);
+        assert_eq!(r.i32().unwrap(), i32::MIN | 7);
+        assert_eq!(r.remaining(), 0);
+    }
+
+    #[test]
+    fn cannon_close_releases_once_and_mahou_selects_actual_third_slot() {
+        let mut cannon = State::open("supplementaries:cannon", &extra_for(Variant::SuppCannon))
+            .unwrap()
+            .unwrap();
+        let Action::Send(channel, bytes) = cannon.close_action() else {
+            panic!("expected release");
+        };
+        assert_eq!(channel, SUPP_SYNC_CANNON_CHANNEL);
+        let mut r = Reader::new(&bytes);
+        for _ in 0..4 {
+            r.f32().unwrap();
+        }
+        r.u8().unwrap();
+        assert!(!r.bool().unwrap());
+        assert!(r.bool().unwrap());
+        assert!(!r.bool().unwrap());
+        assert!(matches!(cannon.close_action(), Action::Ignored));
+        let mut mahou = State::open("mahoutsukai:mystic_code_inventory", &[])
+            .unwrap()
+            .unwrap();
+        let rect = mahou.button_rect(2);
+        let Action::Send(channel, bytes) = mahou.click((rect[0] + 1.0, rect[1] + 1.0), 0, 2) else {
+            panic!("expected actual slot");
+        };
+        assert_eq!(channel, MAHOU_SWITCH_CHANNEL);
+        assert_eq!(bytes, 2_i32.to_be_bytes());
+        assert_eq!(mahou.slot_position(302), Some((116.0, 20.0)));
+    }
+
+    #[test]
+    fn notice_pages_keep_long_documents_and_reset_on_replacement() {
+        let mut board = State::open(
+            "supplementaries:notice_board",
+            &extra_for(Variant::SuppNoticeBoard),
+        )
+        .unwrap()
+        .unwrap();
+        board.set_notice_pages(vec!["x".repeat(900), "Second page".into()]);
+        assert_eq!(
+            board.notice_lines().iter().map(String::len).sum::<usize>(),
+            900
+        );
+        let rect = board.button_rect(1);
+        board.click((rect[0] + 1.0, rect[1] + 1.0), 0, 1);
+        assert_eq!(board.notice_lines(), vec!["Second page"]);
+        board.set_notice_pages(Vec::new());
+        assert_eq!(board.notice_page, 0);
+        assert!(board.notice_lines().is_empty());
+    }
+
+    #[test]
     fn cannon_apply_and_fire_preserve_the_current_controller() {
         let state = State::open("supplementaries:cannon", &extra_for(Variant::SuppCannon))
             .unwrap()
@@ -3392,5 +4020,301 @@ mod tests {
         assert_eq!(ch, TF_SWITCH_UNCRAFTING_CHANNEL);
 
         assert!(State::open("l2artifacts:upgrade", &[1]).unwrap().is_err());
+    }
+
+    const PLACEBO_START: &str = "placebo:reload_sync_start";
+    const PLACEBO_CONTENT: &str = "placebo:reload_sync_content";
+    const PLACEBO_END: &str = "placebo:reload_sync_end";
+    const DATA_MAP_SYNC: &str = "neoforge:registry_data_map_sync";
+
+    fn placebo_path(path: &str) -> Vec<u8> {
+        let mut w = Writer::new();
+        w.string(path);
+        w.data
+    }
+
+    fn placebo_content(path: &str, key: &str, subtype: &str, value: i32) -> Vec<u8> {
+        let mut w = Writer::new();
+        w.string(path);
+        w.string(key);
+        w.string(subtype);
+        w.nbt(&Tag::compound([("value", Tag::Int(value))]));
+        w.data
+    }
+
+    fn data_map_sync(registry: &str, map: &str, entries: &[(&str, &str)]) -> Vec<u8> {
+        let mut w = Writer::new();
+        w.string(registry);
+        w.varint(1);
+        w.string(map);
+        w.varint(entries.len() as i32);
+        for (item, json) in entries {
+            w.string(item);
+            w.string(json);
+        }
+        w.data
+    }
+
+    fn live_keys(globals: &RegistryGlobals, path: &str) -> Vec<String> {
+        globals
+            .live
+            .get(path)
+            .map(|entries| entries.keys().cloned().collect())
+            .unwrap_or_default()
+    }
+
+    #[test]
+    fn placebo_reload_data_is_visible_only_after_the_end_packet() {
+        let mut globals = RegistryGlobals::default();
+        assert!(
+            globals
+                .payload(PLACEBO_START, &placebo_path("affixes"))
+                .unwrap()
+        );
+        assert!(
+            globals
+                .payload(
+                    PLACEBO_CONTENT,
+                    &placebo_content("affixes", "apotheosis:crit", "apotheosis:attribute", 1)
+                )
+                .unwrap()
+        );
+        assert!(globals.live.is_empty());
+        assert_eq!(globals.revision(), 0);
+        assert!(
+            globals
+                .payload(PLACEBO_END, &placebo_path("affixes"))
+                .unwrap()
+        );
+        assert_eq!(live_keys(&globals, "affixes"), ["apotheosis:crit"]);
+        assert_eq!(globals.revision(), 1);
+        assert!(globals.staging.is_empty());
+    }
+
+    #[test]
+    fn placebo_second_reload_replaces_the_previous_registry_only_when_it_ends() {
+        let mut globals = RegistryGlobals::default();
+        for (key, value) in [("apotheosis:old", 1)] {
+            globals
+                .payload(PLACEBO_START, &placebo_path("gems"))
+                .unwrap();
+            globals
+                .payload(
+                    PLACEBO_CONTENT,
+                    &placebo_content("gems", key, "apotheosis:gem", value),
+                )
+                .unwrap();
+            globals
+                .payload(PLACEBO_END, &placebo_path("gems"))
+                .unwrap();
+        }
+        globals
+            .payload(PLACEBO_START, &placebo_path("gems"))
+            .unwrap();
+        globals
+            .payload(
+                PLACEBO_CONTENT,
+                &placebo_content("gems", "apotheosis:new", "apotheosis:gem", 2),
+            )
+            .unwrap();
+        assert_eq!(live_keys(&globals, "gems"), ["apotheosis:old"]);
+        globals
+            .payload(PLACEBO_END, &placebo_path("gems"))
+            .unwrap();
+        assert_eq!(live_keys(&globals, "gems"), ["apotheosis:new"]);
+        assert_eq!(globals.revision(), 2);
+    }
+
+    #[test]
+    fn placebo_new_start_discards_an_unfinished_staging_registry() {
+        let mut globals = RegistryGlobals::default();
+        globals
+            .payload(PLACEBO_START, &placebo_path("rarities"))
+            .unwrap();
+        globals
+            .payload(
+                PLACEBO_CONTENT,
+                &placebo_content("rarities", "apotheosis:stale", "apotheosis:rarity", 1),
+            )
+            .unwrap();
+        globals
+            .payload(PLACEBO_START, &placebo_path("rarities"))
+            .unwrap();
+        globals
+            .payload(
+                PLACEBO_CONTENT,
+                &placebo_content("rarities", "apotheosis:fresh", "apotheosis:rarity", 2),
+            )
+            .unwrap();
+        globals
+            .payload(PLACEBO_END, &placebo_path("rarities"))
+            .unwrap();
+        assert_eq!(live_keys(&globals, "rarities"), ["apotheosis:fresh"]);
+    }
+
+    #[test]
+    fn placebo_content_or_end_outside_a_reload_is_rejected_without_changing_state() {
+        let mut globals = RegistryGlobals::default();
+        assert!(
+            globals
+                .payload(
+                    PLACEBO_CONTENT,
+                    &placebo_content("affixes", "apotheosis:a", "apotheosis:b", 1)
+                )
+                .is_err()
+        );
+        assert!(
+            globals
+                .payload(PLACEBO_END, &placebo_path("affixes"))
+                .is_err()
+        );
+        assert!(globals.live.is_empty());
+        assert_eq!(globals.revision(), 0);
+    }
+
+    #[test]
+    fn placebo_rejects_invalid_keys_trailing_bytes_and_oversized_payloads() {
+        let mut globals = RegistryGlobals::default();
+        globals
+            .payload(PLACEBO_START, &placebo_path("affixes"))
+            .unwrap();
+        assert!(
+            globals
+                .payload(
+                    PLACEBO_CONTENT,
+                    &placebo_content("affixes", "Bad Key", "apotheosis:b", 1)
+                )
+                .is_err()
+        );
+        assert!(
+            globals
+                .payload(
+                    PLACEBO_CONTENT,
+                    &placebo_content("affixes", "apotheosis:a", "no_namespace", 1)
+                )
+                .is_err()
+        );
+        let mut trailing = placebo_path("affixes");
+        trailing.push(0);
+        assert!(globals.payload(PLACEBO_START, &trailing).is_err());
+        assert!(
+            globals
+                .payload(PLACEBO_START, &vec![0; 262_145])
+                .is_err()
+        );
+        assert!(
+            globals
+                .payload(PLACEBO_CONTENT, &placebo_path(&"x".repeat(51)))
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn placebo_staging_rejects_more_than_4096_entries_per_registry() {
+        let mut globals = RegistryGlobals::default();
+        globals
+            .payload(PLACEBO_START, &placebo_path("gems"))
+            .unwrap();
+        for index in 0..4096 {
+            let key = format!("apotheosis:gem_{index}");
+            assert!(
+                globals
+                    .payload(
+                        PLACEBO_CONTENT,
+                        &placebo_content("gems", &key, "apotheosis:gem", index)
+                    )
+                    .unwrap()
+            );
+        }
+        assert!(
+            globals
+                .payload(
+                    PLACEBO_CONTENT,
+                    &placebo_content("gems", "apotheosis:one_too_many", "apotheosis:gem", 0)
+                )
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn placebo_unknown_registry_path_or_channel_is_not_handled() {
+        let mut globals = RegistryGlobals::default();
+        assert!(
+            !globals
+                .payload(PLACEBO_START, &placebo_path("unknown_registry"))
+                .unwrap()
+        );
+        assert!(
+            !globals
+                .payload(
+                    PLACEBO_CONTENT,
+                    &placebo_content("unknown_registry", "a:b", "c:d", 1)
+                )
+                .unwrap()
+        );
+        assert!(
+            !globals
+                .payload("placebo:reload_sync_other", &placebo_path("affixes"))
+                .unwrap()
+        );
+        assert!(
+            !globals
+                .payload("minecraft:brand", &placebo_path("affixes"))
+                .unwrap()
+        );
+        assert!(globals.staging.is_empty());
+        assert_eq!(globals.revision(), 0);
+    }
+
+    #[test]
+    fn registry_data_map_sync_applies_loot_category_overrides_and_bumps_the_revision() {
+        let mut globals = RegistryGlobals::default();
+        let bytes = data_map_sync(
+            "minecraft:item",
+            "apotheosis:loot_category_overrides",
+            &[("minecraft:stick", "\"apotheosis:tool\"")],
+        );
+        assert!(globals.payload(DATA_MAP_SYNC, &bytes).unwrap());
+        assert_eq!(
+            globals.item_category("minecraft:stick"),
+            Some("apotheosis:tool")
+        );
+        assert_eq!(globals.item_category("minecraft:dirt"), None);
+        assert_eq!(globals.revision(), 1);
+    }
+
+    #[test]
+    fn registry_data_map_sync_for_other_maps_is_handled_without_changing_overrides() {
+        let mut globals = RegistryGlobals::default();
+        let bytes = data_map_sync(
+            "minecraft:item",
+            "neoforge:furnace_fuels",
+            &[("minecraft:coal", "{\"burn_time\":1600}")],
+        );
+        assert!(globals.payload(DATA_MAP_SYNC, &bytes).unwrap());
+        assert_eq!(globals.item_category("minecraft:coal"), None);
+        assert_eq!(globals.revision(), 0);
+    }
+
+    #[test]
+    fn registry_data_map_sync_rejects_bad_json_keys_trailing_bytes_and_oversize() {
+        let mut globals = RegistryGlobals::default();
+        let map = "apotheosis:loot_category_overrides";
+        let bad_json = data_map_sync("minecraft:item", map, &[("minecraft:stick", "{not json")]);
+        assert!(globals.payload(DATA_MAP_SYNC, &bad_json).is_err());
+        let bad_item = data_map_sync("minecraft:item", map, &[("Stick", "\"apotheosis:tool\"")]);
+        assert!(globals.payload(DATA_MAP_SYNC, &bad_item).is_err());
+        let bad_category = data_map_sync("minecraft:item", map, &[("minecraft:stick", "\"Tool\"")]);
+        assert!(globals.payload(DATA_MAP_SYNC, &bad_category).is_err());
+        let mut trailing = data_map_sync("minecraft:item", map, &[]);
+        trailing.push(0);
+        assert!(globals.payload(DATA_MAP_SYNC, &trailing).is_err());
+        assert!(
+            globals
+                .payload(DATA_MAP_SYNC, &vec![0; 8 * 1024 * 1024 + 1])
+                .is_err()
+        );
+        assert_eq!(globals.item_category("minecraft:stick"), None);
+        assert_eq!(globals.revision(), 0);
     }
 }

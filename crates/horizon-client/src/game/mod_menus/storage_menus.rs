@@ -34,6 +34,7 @@ const CATALOG_CELL: f32 = 18.0;
 const OCCULTISM_REQUEST_ORDER_CHANNEL: &str = "occultism:request_order";
 const OCCULTISM_CLEAR_CRAFTING_CHANNEL: &str = "occultism:clear_crafting_matrix";
 const OCCULTISM_FILTER_MODE_CHANNEL: &str = "occultism:set_filter_mode";
+const OCCULTISM_TAG_FILTER_CHANNEL: &str = "occultism:set_tag_filter_text";
 
 pub(super) const IDS: [&str; 19] = [
     "toms_storage:storage_terminal",
@@ -167,8 +168,8 @@ impl Variant {
 
     pub(super) fn size(self) -> (f32, f32) {
         match self {
-            Self::TomsStorageTerminal => (196.0, 202.0),
-            Self::TomsCraftingTerminal => (196.0, 256.0),
+            Self::TomsStorageTerminal => (310.0, 202.0),
+            Self::TomsCraftingTerminal => (310.0, 256.0),
             Self::TomsFilingCabinet => (250.0, 203.0),
             Self::TomsInventoryLink
             | Self::TomsInventoryConfigurator
@@ -208,6 +209,7 @@ struct CatalogEntry {
     count: i64,
     name: String,
     search_name: String,
+    used_slots: i32,
 }
 
 impl CatalogEntry {
@@ -220,6 +222,7 @@ impl CatalogEntry {
             count,
             name,
             search_name,
+            used_slots: 0,
         }
     }
 }
@@ -362,6 +365,8 @@ pub(super) struct State {
     search: String,
     focused: bool,
     blacklist: bool,
+    toms_sort_metadata: BTreeMap<i32, (String, Option<String>, Option<i32>)>,
+    toms_sort_generation: u64,
     scroll_row: i32,
     storage_tabs: Vec<String>,
     selected_tab: Option<String>,
@@ -477,6 +482,8 @@ impl State {
             search: String::new(),
             focused: false,
             blacklist: false,
+            toms_sort_metadata: BTreeMap::new(),
+            toms_sort_generation: 0,
             scroll_row: 0,
             storage_tabs: Vec::new(),
             selected_tab: None,
@@ -561,6 +568,9 @@ impl State {
             self.data[idx] = value;
             if self.variant == Variant::TomsLevelEmitter && idx == 0 && !self.focused {
                 self.search = value.to_string();
+            }
+            if self.toms_terminal() && idx <= 2 {
+                self.refresh_catalog_view();
             }
         }
     }
@@ -726,6 +736,49 @@ impl State {
                 }
                 .then_with(|| ka.cmp(kb));
                 if self.settings.reverse {
+                    order.reverse()
+                } else {
+                    order
+                }
+            });
+        }
+        if self.toms_terminal() && self.toms_sort_available() {
+            let mode = self.data[0] & 255;
+            entries.sort_by(|(_, a), (_, b)| {
+                let ma = self.toms_sort_metadata.get(&a.stack.item);
+                let mb = self.toms_sort_metadata.get(&b.stack.item);
+                let name = || a.name.cmp(&b.name);
+                let order = match mode {
+                    0 => b.count.cmp(&a.count).then_with(name),
+                    1 => name(),
+                    2 => match (ma, mb) {
+                        (Some((a, _, _)), Some((b, _, _))) => a
+                            .split(':')
+                            .next()
+                            .cmp(&b.split(':').next())
+                            .then_with(name),
+                        _ => std::cmp::Ordering::Equal,
+                    },
+                    3 => b
+                        .used_slots
+                        .cmp(&a.used_slots)
+                        .then_with(|| b.count.cmp(&a.count))
+                        .then_with(name),
+                    4 => match (
+                        ma.and_then(|(_, id, _)| id.as_ref()),
+                        mb.and_then(|(_, id, _)| id.as_ref()),
+                    ) {
+                        (Some(a), Some(b)) => a.cmp(b),
+                        _ => std::cmp::Ordering::Equal,
+                    },
+                    5 => ma
+                        .and_then(|(_, _, order)| *order)
+                        .unwrap_or(i32::MAX)
+                        .cmp(&mb.and_then(|(_, _, order)| *order).unwrap_or(i32::MAX))
+                        .then_with(name),
+                    _ => std::cmp::Ordering::Equal,
+                };
+                if self.data[0] & 256 != 0 {
                     order.reverse()
                 } else {
                     order
@@ -1014,15 +1067,20 @@ impl State {
                     .stack
                     .clone()
             };
-            let count = if flags & 1 == 0 {
+            let (count, used_slots) = if flags & 1 == 0 {
                 let count = reader.varlong()?;
-                reader.varint()?; // Number of physical slots used by this item.
-                count
+                let used = reader.varint()?;
+                if used < 0 {
+                    return Err(Error::new("negative Tom's Storage physical slot count"));
+                }
+                (count, used)
             } else {
-                0
+                (0, 0)
             };
             // Removed entries retain their key for later abbreviated updates.
-            updates.insert(key, CatalogEntry::new(stack, count, name));
+            let mut entry = CatalogEntry::new(stack, count, name);
+            entry.used_slots = used_slots;
+            updates.insert(key, entry);
         }
         if reader.remaining() != 0 {
             return Err(Error::new("trailing Tom's Storage catalog bytes"));
@@ -1045,8 +1103,105 @@ impl State {
             || self.variant.occultism_terminal()
             || matches!(
                 self.variant,
-                Variant::TomsTagItemFilter | Variant::TomsLevelEmitter | Variant::TomsInventoryLink
+                Variant::TomsTagItemFilter
+                    | Variant::TomsLevelEmitter
+                    | Variant::TomsInventoryLink
+                    | Variant::OccSpiritTransporter
             )
+    }
+
+    fn toms_terminal(&self) -> bool {
+        matches!(
+            self.variant,
+            Variant::TomsStorageTerminal | Variant::TomsCraftingTerminal
+        )
+    }
+
+    pub(super) fn needs_toms_sort_metadata(&self) -> bool {
+        self.toms_terminal() && self.toms_sort_metadata.is_empty()
+    }
+
+    /// Also true when synchronized item metadata (generation > 0) is newer than what was supplied.
+    pub(super) fn wants_toms_sort_metadata(&self, generation: u64) -> bool {
+        self.needs_toms_sort_metadata()
+            || (self.toms_terminal() && generation != 0 && generation != self.toms_sort_generation)
+    }
+
+    pub(super) fn set_toms_sort_generation(&mut self, generation: u64) {
+        self.toms_sort_generation = generation;
+    }
+
+    pub(super) fn set_toms_sort_metadata(
+        &mut self,
+        items: Vec<(i32, String, Option<String>, Option<i32>)>,
+    ) {
+        if items.len() > 1_000_000 {
+            return;
+        }
+        self.toms_sort_metadata = items
+            .into_iter()
+            .map(|(id, name, description, order)| (id, (name, description, order)))
+            .collect();
+        self.refresh_catalog_view();
+    }
+
+    pub(super) fn transporter_entity(&self) -> Option<i32> {
+        (self.variant == Variant::OccSpiritTransporter)
+            .then_some(self.entity_id)
+            .flatten()
+    }
+
+    pub(super) fn set_transporter_filter(
+        &mut self,
+        entity: i32,
+        blacklist: Option<bool>,
+        tag: Option<&str>,
+    ) -> bool {
+        if self.transporter_entity() != Some(entity)
+            || tag.is_some_and(|tag| tag.chars().count() > 255)
+        {
+            return false;
+        }
+        if let Some(blacklist) = blacklist {
+            self.blacklist = blacklist;
+        }
+        if let Some(tag) = tag.filter(|_| !self.focused) {
+            self.search = tag.into();
+        }
+        true
+    }
+
+    fn toms_sort_available(&self) -> bool {
+        let mode = self.data[0] & 255;
+        self.catalog
+            .values()
+            .filter(|entry| entry.count > 0)
+            .all(|entry| match mode {
+                0 | 1 | 3 => true,
+                2 => self.toms_sort_metadata.contains_key(&entry.stack.item),
+                4 => self
+                    .toms_sort_metadata
+                    .get(&entry.stack.item)
+                    .is_some_and(|(_, id, _)| id.is_some()),
+                5 => self
+                    .toms_sort_metadata
+                    .get(&entry.stack.item)
+                    .is_some_and(|(_, _, order)| order.is_some()),
+                _ => false,
+            })
+    }
+
+    fn send_toms_profile(&self) -> Action {
+        let mut writer = Writer::new();
+        writer.nbt(&Tag::compound([(
+            "c",
+            Tag::compound([
+                ("s", Tag::Int(self.data[0])),
+                ("m", Tag::Int(self.data[1])),
+                ("st", Tag::Int(self.data[2])),
+            ]),
+        )]));
+        Action::Send(TOMS_DATA_CHANNEL, writer.data)
     }
 
     pub(super) fn clear_linked_controller(&mut self) {
@@ -1083,7 +1238,69 @@ impl State {
 
     fn extra_controls(&self) -> Vec<(String, String, [f32; 4])> {
         let mut controls = Vec::new();
-        if self.variant == Variant::TomsInventoryLink {
+        if self.toms_terminal() {
+            let mode = (self.data[0] & 255) as usize;
+            for (index, (id, label)) in [
+                (
+                    "toms-sort",
+                    format!(
+                        "Sort: {}{}",
+                        [
+                            "Amount",
+                            "Name",
+                            "Mod",
+                            "Space used",
+                            "Description ID",
+                            "Creative order"
+                        ]
+                        .get(mode)
+                        .unwrap_or(&"Unknown"),
+                        if self.toms_sort_available() {
+                            ""
+                        } else {
+                            " (unavailable)"
+                        }
+                    ),
+                ),
+                (
+                    "toms-reverse",
+                    format!("Reverse: {}", self.data[0] & 256 != 0),
+                ),
+                (
+                    "toms-ghost",
+                    format!("Ghost items: {}", self.data[0] & 512 == 0),
+                ),
+                (
+                    "toms-controls",
+                    format!(
+                        "Controls: {}",
+                        ["AE", "RS", "Default"][(self.data[1] & 15) as usize % 3]
+                    ),
+                ),
+                ("toms-tall", format!("Tall: {}", self.data[1] & 16 != 0)),
+                (
+                    "toms-search-auto",
+                    format!("Autofill search: {}", self.data[2] & 1 != 0),
+                ),
+                (
+                    "toms-search-keep",
+                    format!("Keep search: {}", self.data[2] & 2 != 0),
+                ),
+                (
+                    "toms-search-sync",
+                    format!("Sync search: {}", self.data[2] & 4 != 0),
+                ),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                controls.push((
+                    id.into(),
+                    label,
+                    [204.0, 18.0 + index as f32 * 18.0, 102.0, 15.0],
+                ));
+            }
+        } else if self.variant == Variant::TomsInventoryLink {
             for (i, (id, label)) in [
                 ("link-public", format!("Public: {}", self.new_link_public)),
                 ("link-create", "Create channel".into()),
@@ -1233,6 +1450,26 @@ impl State {
             .extra_controls()
             .into_iter()
             .find(|(_, _, rect)| contains(*rect, point))?;
+        if self.toms_terminal() {
+            match id.as_str() {
+                "toms-sort" => {
+                    self.data[0] = (self.data[0] & !255) | ((self.data[0] & 255) + 1) % 6
+                }
+                "toms-reverse" => self.data[0] ^= 256,
+                "toms-ghost" => self.data[0] ^= 512,
+                "toms-controls" => {
+                    self.data[1] = (self.data[1] & !15) | ((self.data[1] & 15) + 1) % 3
+                }
+                "toms-tall" => self.data[1] ^= 16,
+                "toms-search-auto" => self.data[2] ^= 1,
+                "toms-search-keep" => self.data[2] ^= 2,
+                "toms-search-sync" => self.data[2] ^= 4,
+                _ => return Some(Action::Consumed),
+            }
+            self.catalog_row = 0;
+            self.refresh_catalog_view();
+            return Some(self.send_toms_profile());
+        }
         if self.variant == Variant::TomsInventoryLink {
             let tag = match id.as_str() {
                 "link-public" => {
@@ -1355,7 +1592,9 @@ impl State {
     }
 
     fn search_rect(&self) -> [f32; 4] {
-        if self.variant.occultism_terminal() {
+        if self.variant == Variant::OccSpiritTransporter {
+            [8.0, 119.0, 160.0, 12.0]
+        } else if self.variant.occultism_terminal() {
             [8.0, 46.0, 74.0, 12.0]
         } else if self.variant == Variant::TomsInventoryLink {
             [8.0, 10.0, 160.0, 12.0]
@@ -1393,7 +1632,9 @@ impl State {
 
     fn button_rect(&self, idx: usize) -> [f32; 4] {
         let (w, _) = self.variant.size();
-        if self.variant == Variant::ArsStorageLectern {
+        if self.variant == Variant::TomsCraftingTerminal {
+            [204.0, 180.0 + idx as f32 * 18.0, 102.0, 15.0]
+        } else if self.variant == Variant::ArsStorageLectern {
             [130.0, 17.0, 64.0, 15.0]
         } else if matches!(
             self.variant,
@@ -1508,10 +1749,13 @@ impl State {
                     }
                     (Variant::ArsStorageLectern, "clear") => Action::Button(0),
                     (Variant::OccSpiritTransporter, "mode") => {
+                        let Some(entity) = self.entity_id else {
+                            return Action::Consumed;
+                        };
                         self.blacklist = !self.blacklist;
                         let mut w = Writer::new();
                         w.bool(self.blacklist);
-                        w.i32(self.entity_id.unwrap_or(0));
+                        w.i32(entity);
                         Action::Send(OCCULTISM_FILTER_MODE_CHANNEL, w.data)
                     }
                     _ => Action::Consumed,
@@ -1630,6 +1874,18 @@ impl State {
     }
 
     fn send_search(&self) -> Action {
+        if self.variant == Variant::OccSpiritTransporter {
+            let Some(entity) = self.entity_id else {
+                return Action::Consumed;
+            };
+            if self.search.chars().count() > 255 {
+                return Action::Consumed;
+            }
+            let mut writer = Writer::new();
+            writer.string(&self.search);
+            writer.i32(entity);
+            return Action::Send(OCCULTISM_TAG_FILTER_CHANNEL, writer.data);
+        }
         if self.variant == Variant::TomsInventoryLink {
             return Action::Consumed;
         }
@@ -1682,6 +1938,9 @@ impl State {
             "pos": self.pos,
             "entity_id": self.entity_id,
             "search": self.search,
+            "filter_blacklist":self.blacklist,
+            "toms_profile": {"sort":self.data[0],"modes":self.data[1],"search":self.data[2]},
+            "toms_sort_metadata":self.toms_sort_metadata.len(), "toms_sort_available":self.toms_sort_available(),
             "used_types": self.used_types,
             "stored_total": self.stored_total,
             "tabs": self.storage_tabs,
@@ -2371,5 +2630,183 @@ mod tests {
                 .is_err()
         );
         assert_eq!(menu.link_channels.len(), 1);
+    }
+
+    #[test]
+    fn toms_profile_sends_all_current_source_fields_and_keeps_physical_slot_sorting() {
+        for id in [
+            "toms_storage:storage_terminal",
+            "toms_storage:crafting_terminal",
+        ] {
+            let mut menu = State::open(id, &[]).unwrap().unwrap();
+            menu.set_data(0, 3 | 512);
+            menu.set_data(1, 17);
+            menu.set_data(2, 5);
+            let (_, _, [x, y, _, _]) = menu
+                .extra_controls()
+                .into_iter()
+                .find(|(id, _, _)| id == "toms-reverse")
+                .unwrap();
+            let Action::Send(TOMS_DATA_CHANNEL, bytes) =
+                menu.click((x + 1.0, y + 1.0), 0, false, false, false, false)
+            else {
+                panic!("missing profile");
+            };
+            let tag = Reader::new(&bytes).nbt().unwrap();
+            let profile = tag.get("c").unwrap();
+            assert_eq!(profile.get("s"), Some(&Tag::Int(3 | 512 | 256)));
+            assert_eq!(profile.get("m"), Some(&Tag::Int(17)));
+            assert_eq!(profile.get("st"), Some(&Tag::Int(5)));
+            let mut packet = Writer::new();
+            for (key, item, quantity, used) in [(1, 7, 100, 1), (2, 8, 2, 10)] {
+                packet.u8(0);
+                packet.varint(key);
+                write_item(&mut packet, item, 1);
+                packet.varlong(quantity);
+                packet.varint(used);
+            }
+            menu.payload(TOMS_DATA_CHANNEL, &toms_data(packet.data, 2), item_name)
+                .unwrap();
+            menu.set_data(0, 3);
+            assert_eq!(menu.visible_entries().next().unwrap().1.item, 8);
+        }
+    }
+
+    #[test]
+    fn transporter_filter_hydrates_only_opening_entity_and_sends_exact_tag_packet() {
+        let mut menu = State::open(
+            "occultism:spirit_transporter",
+            &fixture_extra("occultism:spirit_transporter").unwrap(),
+        )
+        .unwrap()
+        .unwrap();
+        assert!(!menu.set_transporter_filter(99, Some(true), Some("c:logs")));
+        assert!(menu.set_transporter_filter(42, Some(true), Some("c:ingots")));
+        assert!(menu.blacklist);
+        let Action::Send(OCCULTISM_TAG_FILTER_CHANNEL, bytes) = menu.send_search() else {
+            panic!("missing tag filter");
+        };
+        let mut reader = Reader::new(&bytes);
+        assert_eq!(reader.string(255).unwrap(), "c:ingots");
+        assert_eq!(reader.i32().unwrap(), 42);
+        assert_eq!(reader.remaining(), 0);
+        assert!(!menu.set_transporter_filter(42, None, Some(&"a".repeat(256))));
+    }
+
+    fn toms_terminal_with_catalog() -> State {
+        let mut menu = State::open("toms_storage:storage_terminal", &[])
+            .unwrap()
+            .unwrap();
+        let mut packet = Writer::new();
+        for (key, item) in [(1, 7), (2, 8)] {
+            packet.u8(0);
+            packet.varint(key);
+            write_item(&mut packet, item, 1);
+            packet.varlong(10);
+            packet.varint(1);
+        }
+        menu.payload(TOMS_DATA_CHANNEL, &toms_data(packet.data, 2), item_name)
+            .unwrap();
+        assert!(menu.catalog.values().any(|entry| entry.count > 0));
+        menu
+    }
+
+    #[test]
+    fn toms_sort_metadata_is_needed_only_by_terminals_that_have_none() {
+        for id in [
+            "toms_storage:storage_terminal",
+            "toms_storage:crafting_terminal",
+        ] {
+            let mut menu = State::open(id, &[]).unwrap().unwrap();
+            assert!(menu.needs_toms_sort_metadata(), "{id}");
+            menu.set_toms_sort_metadata(vec![(7, "minecraft:stone".into(), None, None)]);
+            assert!(!menu.needs_toms_sort_metadata(), "{id}");
+        }
+        for id in [
+            "toms_storage:level_emitter",
+            "toms_storage:inventory_link",
+            "toms_storage:item_filter",
+            "toms_storage:filing_cabinet",
+        ] {
+            let menu = State::open(id, &fixture_extra(id).unwrap())
+                .unwrap()
+                .unwrap();
+            assert!(!menu.needs_toms_sort_metadata(), "{id}");
+        }
+    }
+
+    #[test]
+    fn toms_sort_metadata_stays_needed_while_the_supplied_list_is_empty() {
+        let mut menu = State::open("toms_storage:storage_terminal", &[])
+            .unwrap()
+            .unwrap();
+        menu.set_toms_sort_metadata(Vec::new());
+        assert!(menu.needs_toms_sort_metadata());
+    }
+
+    #[test]
+    fn toms_sort_modes_needing_description_ids_or_creative_order_are_unavailable_without_them() {
+        let mut menu = toms_terminal_with_catalog();
+        menu.set_toms_sort_metadata(vec![
+            (7, "minecraft:stone".into(), None, None),
+            (8, "create:cogwheel".into(), None, None),
+        ]);
+        for (mode, available) in [
+            (0, true),
+            (1, true),
+            (2, true),
+            (3, true),
+            (4, false),
+            (5, false),
+        ] {
+            menu.set_data(0, mode);
+            assert_eq!(menu.toms_sort_available(), available, "mode {mode}");
+        }
+    }
+
+    #[test]
+    fn toms_sort_modes_become_available_only_when_every_catalog_entry_has_the_metadata() {
+        let mut menu = toms_terminal_with_catalog();
+        menu.set_toms_sort_metadata(vec![
+            (
+                7,
+                "minecraft:stone".into(),
+                Some("block.minecraft.stone".into()),
+                Some(3),
+            ),
+            (8, "create:cogwheel".into(), None, None),
+        ]);
+        menu.set_data(0, 4);
+        assert!(!menu.toms_sort_available());
+        menu.set_data(0, 5);
+        assert!(!menu.toms_sort_available());
+        menu.set_toms_sort_metadata(vec![
+            (
+                7,
+                "minecraft:stone".into(),
+                Some("block.minecraft.stone".into()),
+                Some(3),
+            ),
+            (
+                8,
+                "create:cogwheel".into(),
+                Some("block.create.cogwheel".into()),
+                Some(9),
+            ),
+        ]);
+        for mode in [4, 5] {
+            menu.set_data(0, mode);
+            assert!(menu.toms_sort_available(), "mode {mode}");
+        }
+    }
+
+    #[test]
+    fn toms_sort_by_mod_is_unavailable_when_an_entry_has_no_metadata_row() {
+        let mut menu = toms_terminal_with_catalog();
+        menu.set_toms_sort_metadata(vec![(7, "minecraft:stone".into(), None, None)]);
+        menu.set_data(0, 2);
+        assert!(!menu.toms_sort_available());
+        menu.set_data(0, 6);
+        assert!(!menu.toms_sort_available());
     }
 }

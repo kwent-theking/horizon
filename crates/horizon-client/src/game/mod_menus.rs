@@ -23,16 +23,21 @@ mod apotheosis;
 mod arcane_anvil;
 mod cbc_fuzes;
 mod computercraft;
+mod create_bridge;
 mod create_menus;
 mod equipment_menus;
 mod farmers_delight;
 mod magic_tech_menus;
+mod server_sync;
 mod standard;
+mod storage_bridge;
 mod storage_menus;
 mod supplementaries;
 mod waystones;
 
 pub(super) use equipment_menus::{own_slot_id, own_slot_index};
+pub(in crate::game) use magic_tech_menus::RegistryGlobals as MenuRegistryGlobals;
+pub(in crate::game) use server_sync::ServerSync;
 pub(super) use waystones::Globals as WaystonesGlobals;
 
 fn apply_storage_link(state: &mut storage_menus::State, tag: &Tag) {
@@ -512,6 +517,9 @@ impl Game<'_> {
             Some(Menu::Equipment(state)) => state.backpack_host_slot(),
             _ => None,
         };
+        if host.is_none() {
+            self.sync_nested_backpack_host();
+        }
         let stack = match host {
             Some(504) => self.offhand.as_ref(),
             Some(slot @ 500..=503) => self.armor.get(slot - 500).and_then(Option::as_ref),
@@ -705,6 +713,20 @@ impl Game<'_> {
         }
     }
 
+    pub(super) fn sync_transporter_context(&mut self) {
+        let entity = match self.mod_menu() {
+            Some(Menu::StorageMenu(state)) => state.transporter_entity(),
+            _ => None,
+        };
+        let context = entity.and_then(|entity| {
+            let filter = self.remote.as_ref()?.transporter_filters.get(&entity)?;
+            Some((entity, filter.0, filter.1.clone()))
+        });
+        if let (Some((entity, blacklist, tag)), Some(Menu::StorageMenu(state))) = (context, self.mod_menu_mut()) {
+            state.set_transporter_filter(entity, blacklist, tag.as_deref());
+        }
+    }
+
     fn refresh_chipped_candidates(&mut self) {
         let Some(Menu::MagicTech(state)) = self.mod_menu() else {
             return;
@@ -786,9 +808,61 @@ impl Game<'_> {
     }
 
     pub(super) fn sync_mod_menu_items(&mut self) {
+        let globals = self.remote.as_ref().map(|remote| remote.menu_registries.clone());
+        if let (Some(globals), Some(Menu::MagicTech(state))) = (globals, self.mod_menu_mut()) {
+            state.set_registry_globals(&globals);
+        }
+        let titanium_host=match self.mod_menu() { Some(Menu::Standard(state))=>state.titanium_host_slot(self.selected),_=>None };
+        if let Some(host)=titanium_host {
+            let provider=match host { 504=>self.offhand.as_ref(),500..=503=>self.armor.get(host-500).and_then(Option::as_ref),_=>self.inventory.get(host).and_then(Option::as_ref) }
+                .map(|stack|stack.item.to_string()).unwrap_or_default();
+            if let Some(Menu::Standard(state))=self.mod_menu_mut() { state.set_titanium_provider(&provider); }
+        }
+        if self.remote_menu_type() == Some("supplementaries:notice_board") {
+            let pages = self.mod_menu_slots().first().and_then(Option::as_ref)
+                .and_then(|stack| stack.data()).map(|data| {
+                    data.written.as_ref().map(|book| book.pages.clone()).unwrap_or_else(|| data.writable_pages.clone())
+                }).unwrap_or_default();
+            if let Some(Menu::MagicTech(state)) = self.mod_menu_mut() { state.set_notice_pages(pages); }
+        }
+        if self.remote_menu_type() == Some("apotheosis:augmenting") {
+            let context = self.mod_menu_slots().first().and_then(Option::as_ref).map(|stack| {
+                let category = self.remote.as_ref().and_then(|remote| remote.menu_registries.item_category(&stack.item)).map(str::to_owned);
+                let rarity = Self::menu_component_value(stack, "apotheosis:rarity").and_then(|bytes| {
+                    let mut reader = Reader::new(&bytes);
+                    let value = reader.string(32767).ok()?.to_owned();
+                    (reader.remaining() == 0).then_some(value)
+                });
+                (category, rarity)
+            }).unwrap_or_default();
+            let affixes = self.mod_menu_slots().first().and_then(Option::as_ref)
+                .and_then(|stack| Self::menu_component_value(stack,"apotheosis:affixes"));
+            if let Some(Menu::MagicTech(state)) = self.mod_menu_mut() {
+                state.set_augment_context(context.0.as_deref(), context.1.as_deref());
+                if state.set_affixes_component(affixes.as_deref().unwrap_or(&[0])).is_err() { state.set_candidates(Vec::new()); }
+            }
+        }
+        if self.remote_menu_type() == Some("apothic_enchanting:library") {
+            let context = self.mod_menu().and_then(Menu::context_target).and_then(|pos| {
+                let remote = self.remote.as_ref()?;
+                let (block,tag)=remote.menu_tiles.get(&pos)?;
+                if !self.world.loaded(pos[0],pos[2]) || *block != self.world.block(pos[0],pos[1],pos[2]) { return None; }
+                let registry = remote.registries.registries.get("minecraft:enchantment")?;
+                Some((tag.clone(),registry.iter().enumerate().map(|(id,(name,_))|(id as i32,name.clone())).collect::<Vec<_>>()))
+            });
+            if let Some(Menu::MagicTech(state)) = self.mod_menu_mut() {
+                if let Some((tag,registry))=context { state.set_library_tag(&tag,&registry); } else { state.set_candidates(Vec::new()); }
+            }
+        }
+        if self.remote_menu_type() == Some("apotheosis:gem_case") {
+            let tag=self.mod_menu().and_then(Menu::context_target).and_then(|pos| self.remote.as_ref()?.menu_tiles.get(&pos).filter(|(block,_)|self.world.loaded(pos[0],pos[2]) && *block==self.world.block(pos[0],pos[1],pos[2])).map(|(_,tag)|tag.clone()));
+            if let Some(Menu::MagicTech(state))=self.mod_menu_mut() {
+                if let Some(tag)=tag { state.set_gem_tag(&tag); } else { state.set_gem_catalogue(Vec::new()); }
+            }
+        }
         self.sync_backpack_layout();
         self.sync_pipez_context();
-        let upgrade_names = match self.mod_menu() {
+        let upgrade_items = match self.mod_menu() {
             Some(Menu::Equipment(state)) => Some(
                 state
                     .upgrade_slot_range()
@@ -796,17 +870,22 @@ impl Game<'_> {
                         self.mod_menu_slots()
                             .get(slot)
                             .and_then(Option::as_ref)
-                            .map(|stack| stack.item.to_string())
+                            .map(horizon_items::item_nbt::item_to_nbt)
                     })
                     .collect::<Vec<_>>(),
             ),
             _ => None,
         };
-        if let (Some(names), Some(Menu::Equipment(state))) = (upgrade_names, self.mod_menu_mut()) {
-            state.sync_upgrade_names(names);
+        if let (Some(items), Some(Menu::Equipment(state))) = (upgrade_items, self.mod_menu_mut()) {
+            if let Err(error) = state.sync_upgrade_items(items) {
+                log::debug!("Backpack upgrade metadata: {error}");
+            }
         }
+        self.sync_toms_sort_context();
+        self.sync_server_sync_context();
         self.sync_create_context();
         self.sync_machine_menu_context();
+        self.resolve_create_categories();
         if self.remote_menu_type() == Some("occultism:storage_remote") {
             let host = match self.mod_menu() {
                 Some(Menu::StorageMenu(state)) => state.controller_host_slot(),
@@ -828,6 +907,7 @@ impl Game<'_> {
             }
         }
         self.sync_equipment_context();
+        self.sync_transporter_context();
         self.refresh_chipped_candidates();
         let document = self
             .mod_menu_slots()
@@ -952,6 +1032,11 @@ impl Game<'_> {
     }
 
     pub(super) fn mod_menu_contains_extension(&self, point: (f32, f32)) -> bool {
+        if let Some(Menu::Ae2Extra(state)) = self.mod_menu()
+            && state.contains_extension(point)
+        {
+            return true;
+        }
         if self
             .mod_menu()
             .and_then(Menu::terminal)
@@ -1224,6 +1309,7 @@ impl Game<'_> {
                         self.draw_item(batch, &item, ox + x, oy + y);
                     }
                 }
+                self.draw_create_ghosts(batch, state, (ox, oy));
             }
             Menu::ComputerCraft(state) => state.draw(batch, atlas, origin, &title, self.cursor),
             Menu::StorageMenu(state) => {
@@ -1295,6 +1381,33 @@ impl Game<'_> {
     }
 
     pub(super) fn mod_menu_payload(&mut self, channel: &str, bytes: &[u8]) {
+        if let Some(remote) = self.remote.as_mut() {
+            match remote.server_sync.payload(channel, bytes) {
+                Ok(server_sync::Handled::Swapped) => {
+                    self.sync_mod_menu_items();
+                    return;
+                }
+                Ok(server_sync::Handled::Consumed) => return,
+                Err(error) => {
+                    log::debug!("horizon_sync payload {channel}: {error}");
+                    return;
+                }
+                Ok(server_sync::Handled::Ignored) => {}
+            }
+        }
+        if let Some(remote) = self.remote.as_mut() {
+            match remote.menu_registries.payload(channel, bytes) {
+                Ok(true) => {
+                    self.sync_mod_menu_items();
+                    return;
+                }
+                Err(error) => {
+                    log::debug!("Menu registry payload {channel}: {error}");
+                    return;
+                }
+                Ok(false) => {}
+            }
+        }
         if channel == "accessories:main" {
             let window = self.remote_menu_id();
             if let Some(remote) = self.remote.as_mut() {
@@ -1679,6 +1792,50 @@ impl Game<'_> {
         }
     }
 
+    pub(super) fn mod_menu_dropped_file(&mut self, path: &std::path::Path) {
+        if self.screen != Screen::Inventory {
+            return;
+        }
+        let limit = match self.mod_menu() {
+            Some(Menu::ComputerCraft(state)) => state.upload_max_size.clamp(0, 16 * 1024 * 1024) as u64,
+            _ => return,
+        };
+        if limit == 0 {
+            return;
+        }
+        let read = || -> std::io::Result<(String, Vec<u8>)> {
+            use std::io::Read;
+            let name = path.file_name().and_then(|name| name.to_str()).filter(|name| !name.is_empty() && name.encode_utf16().count() <= 128)
+                .ok_or_else(|| std::io::Error::other("invalid upload filename"))?.to_owned();
+            let file = std::fs::File::open(path)?;
+            let metadata = file.metadata()?;
+            if !metadata.is_file() || metadata.len() > limit {
+                return Err(std::io::Error::other("file exceeds upload limit"));
+            }
+            let mut bytes = Vec::new();
+            file.take(limit + 1).read_to_end(&mut bytes)?;
+            if bytes.len() as u64 > limit {
+                return Err(std::io::Error::other("file exceeds upload limit"));
+            }
+            Ok((name, bytes))
+        };
+        let result = read();
+        let id = self.remote_menu_id();
+        let upload = self.world.random.next_long() as u64 as u128
+            | ((self.world.random.next_long() as u64 as u128) << 64);
+        if let Some(Menu::ComputerCraft(state)) = self.mod_menu_mut() {
+            match result {
+                Ok(file) => match state.upload_files(id, upload, &[file]) {
+                    Ok(actions) => {
+                        for action in actions { self.handle_cc_action(action); }
+                    }
+                    Err(error) => state.last_upload_msg = Some(error.to_string()),
+                },
+                Err(error) => state.last_upload_msg = Some(error.to_string()),
+            }
+        }
+    }
+
     fn handle_storage_menu_action(&self, action: storage_menus::Action) -> bool {
         match action {
             storage_menus::Action::Ignored => false,
@@ -1801,9 +1958,11 @@ impl Game<'_> {
         {
             return self.send_container_button(btn_id);
         }
+        self.create_ghost_click(pos, button);
         if let Some(Menu::Create(state)) = self.mod_menu_mut() {
             let action = state.click(pos, button);
-            return self.send_storage_action(action);
+            let sent = self.send_storage_action(action);
+            return self.flush_create_categories(false) || sent;
         }
         if let Some(Menu::ComputerCraft(state)) = self.mod_menu_mut() {
             let action = state.click(pos, button, id);
@@ -1942,6 +2101,11 @@ impl Game<'_> {
     }
 
     pub(super) fn submit_mod_menu(&mut self) {
+        if let Some(Menu::MagicTech(state)) = self.mod_menu_mut() {
+            let action = state.close_action();
+            self.handle_magic_tech_action(action);
+        }
+        self.flush_create_categories(true);
         if let Some(Menu::Create(state)) = self.mod_menu_mut() {
             let action = state.before_close();
             self.send_storage_action(action);
@@ -2956,5 +3120,31 @@ mod tests {
             assert!(horizon_client::net::is_mod_menu_channel(ch), "missing {ch}");
         }
         assert!(!horizon_client::net::is_mod_menu_channel("minecraft:brand"));
+    }
+
+    #[test]
+    fn placebo_registry_sync_and_gem_case_channels_are_recognized_exactly() {
+        for ch in [
+            "placebo:reload_sync_start",
+            "placebo:reload_sync_content",
+            "placebo:reload_sync_end",
+            "neoforge:registry_data_map_sync",
+            "apotheosis:gem_case_select",
+        ] {
+            assert!(horizon_client::net::is_mod_menu_channel(ch), "missing {ch}");
+        }
+        for ch in [
+            "placebo:reload_sync",
+            "placebo:reload_sync_other",
+            "neoforge:registry_data_map",
+            "neoforge:registry_data_map_sync_extra",
+            "apotheosis:gem_case",
+            "apotheosis:gem_case_select_extra",
+        ] {
+            assert!(
+                !horizon_client::net::is_mod_menu_channel(ch),
+                "unexpected {ch}"
+            );
+        }
     }
 }

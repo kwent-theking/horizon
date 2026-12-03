@@ -2537,6 +2537,10 @@ pub fn is_mod_menu_channel(channel: &str) -> bool {
     matches!(
         channel,
         AE2_STORAGE_CHANNEL
+            | "horizon_sync:hello"
+            | "horizon_sync:begin"
+            | "horizon_sync:part"
+            | "horizon_sync:end"
             | AE2_GUI_SYNC_CHANNEL
             | AE2_LINK_STATUS_CHANNEL
             | AE2_CONFIG_CHANNEL
@@ -2583,6 +2587,11 @@ pub fn is_mod_menu_channel(channel: &str) -> bool {
             | "sophisticatedbackpacks:sync_client_info"
             | "sophisticatedcore:sync_container_stacks"
             | "apotheosis:reroll_result"
+            | "apotheosis:gem_case_select"
+            | "placebo:reload_sync_start"
+            | "placebo:reload_sync_content"
+            | "placebo:reload_sync_end"
+            | "neoforge:registry_data_map_sync"
             | "apothic_enchanting:stats"
             | "apothic_enchanting:clue"
             | "apothic_enchanting:enchantment_info"
