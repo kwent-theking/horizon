@@ -13,7 +13,7 @@ use horizon_protocol::{
     buf::{Reader, Writer, unpack_block_pos},
     item::{Stack, decode_slot_767},
 };
-use horizon_world::nbt::Tag;
+use horizon_world::nbt::{JavaString, Tag};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 use winit::keyboard::KeyCode;
@@ -2035,7 +2035,7 @@ impl State {
                     continue;
                 };
                 let field = if cosmetic { "cosmetics" } else { "items" };
-                if matches!(container.get("current_size"), Some(Tag::Int(size)) if *size < 0 || index >= *size as usize)
+                if matches!(container.get(&JavaString::from("current_size")), Some(Tag::Int(size)) if *size < 0 || index >= *size as usize)
                 {
                     continue;
                 }
