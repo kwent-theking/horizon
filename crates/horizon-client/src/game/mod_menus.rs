@@ -3,6 +3,7 @@
 use super::{Game, Screen};
 use horizon_client::widgets::{Kind, Node};
 use horizon_client::{hud::HudBatch, items::ItemStack, text::Text};
+use horizon_core::random::RandomSource;
 use horizon_protocol::{
     Result,
     buf::{Codec, Reader, Writer, unpack_block_pos},
