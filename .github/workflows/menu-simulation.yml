@@ -34,6 +34,8 @@ jobs:
           printf '%s\n' 'RUSTC_WRAPPER=sccache' 'CARGO_INCREMENTAL=0' 'SCCACHE_GHA_ENABLED=on' 'SCCACHE_IGNORE_SERVER_IO_ERROR=1' >> "$GITHUB_ENV"
       - name: Compile and run simulation suites
         shell: bash
+        env:
+          HORIZON_MENU_SMOKE_JSON: ${{ runner.temp }}/menu-smoke.json
         run: |
           python3 - <<'PY'
           import json
@@ -51,6 +53,7 @@ jobs:
           suites = [
               ("Mod menus", client_bin, "game::mod_menus::", (
                   "all_157_menus_open_and_round_trip",
+                  "menu_smoke_reports_every_type_by_name",
                   "pattern_access_keeps_nonzero_slots_and_addresses_selected_provider",
                   "schedule_editor_selects_real_waits_and_bounds_source_configuration_fields",
                   "printout_retains_colored_document_and_bounds_page_buttons",
@@ -181,5 +184,41 @@ jobs:
                   print(f"::group::{name} test evidence\n{details}\n::endgroup::", flush=True)
                   summary(f"| {name} | {passed} | {elapsed:.2f} s | {problem or 'Passed'} |")
                   failed |= bool(problem)
+
+          smoke_path = os.environ["HORIZON_MENU_SMOKE_JSON"]
+          if os.path.isfile(smoke_path):
+              with open(smoke_path, encoding="utf-8") as handle:
+                  smoke = json.load(handle)
+              rows = smoke["menus"]
+              opened = sum(1 for row in rows if row.get("ok"))
+              summary(f"\n**Menu smoke: {opened}/{smoke['total']} types open with consistent slots**")
+              per_mod = {}
+              for row in rows:
+                  per_mod.setdefault(row["id"].split(":")[0], []).append(row)
+              summary("\n| Mod | Types | Open | Families |\n| --- | ---: | ---: | --- |")
+              for mod, items in sorted(per_mod.items()):
+                  families = ", ".join(sorted({row.get("family", "-") for row in items}))
+                  summary(f"| {mod} | {len(items)} | {sum(1 for row in items if row.get('ok'))} | {families} |")
+              lines = ["\n<details><summary>All menu types</summary>\n",
+                       "| Type | Result | Family | Wire slots | Placed slots |",
+                       "| --- | --- | --- | ---: | ---: |"]
+              for row in rows:
+                  result = "ok" if row.get("ok") else "fail: " + str(row.get("error", "?"))
+                  lines.append(f"| `{row['id']}` | {result} | {row.get('family', '-')} | "
+                               f"{row.get('wire_slots', '-')} | {row.get('placed_slots', '-')} |")
+                  print(f"menu-smoke {row['id']} {result}", flush=True)
+              lines.append("\n</details>")
+              summary("\n".join(lines))
+          else:
+              summary("\nMenu smoke report is missing")
+              failed = True
           raise SystemExit(int(failed))
           PY
+      - name: Keep the per-type menu smoke report
+        if: ${{ always() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: menu-smoke
+          path: ${{ runner.temp }}/menu-smoke.json
+          retention-days: 7
+          if-no-files-found: warn
