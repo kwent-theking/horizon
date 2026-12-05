@@ -81,6 +81,10 @@ jobs:
                   "pattern_provider_keeps_player_first_and_lock_mode_before_access_toggle",
                   "interface_keeps_its_upgrade_before_player_and_opens_set_amount_per_config_slot",
                   "cell_workbench_cycles_fuzzy_mode_through_its_client_action",
+                  "set_stock_amount_fills_the_synced_amount_and_caps_at_the_synced_limit",
+                  "craft_amount_sends_only_positive_amounts_and_reads_equals_as_craft_missing",
+                  "crafting_cpu_merges_rows_like_the_java_screen_and_toggles_cpu_selection",
+                  "network_status_menus_decode_the_grid_report_and_export_without_arguments",
               )),
               ("Aeronautics", client_bin, "game::kinetics::aeronautics::", ()),
               ("Plot Aeronautics", client_bin, "game::kinetics::plot_aeronautics::", (

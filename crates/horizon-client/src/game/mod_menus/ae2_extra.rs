@@ -265,6 +265,7 @@ struct Details {
     show_cpu_items: bool,
     limited: bool,
     crafting: BTreeMap<i64, CraftingEntry>,
+    crafting_order: Vec<i64>,
     elapsed: i64,
     remaining: i64,
     total: i64,
@@ -292,6 +293,7 @@ struct Details {
     connected_to: Option<String>,
     unlock_stack: Option<(Key, i64)>,
     stonecutting_recipes: Vec<String>,
+    max_stock: Option<i32>,
 }
 struct PlanEntry {
     key: Key,
@@ -633,9 +635,17 @@ impl State {
                 ("previous", "Previous"),
                 ("next", "Next"),
             ],
+            Variant::CraftingCpu if self.details.suspended => {
+                &[("cancelCrafting", "Cancel"), ("toggleScheduling", "Resume")]
+            }
             Variant::CraftingCpu => &[
                 ("cancelCrafting", "Cancel"),
                 ("toggleScheduling", "Suspend"),
+            ],
+            Variant::CraftingStatus if self.details.suspended => &[
+                ("cancelCrafting", "Cancel"),
+                ("toggleScheduling", "Resume"),
+                ("showDetails", "Items/CPUs"),
             ],
             Variant::CraftingStatus => &[
                 ("cancelCrafting", "Cancel"),
@@ -648,12 +658,19 @@ impl State {
             Variant::StorageLevelEmitter | Variant::EnergyLevelEmitter => {
                 &[("setReportingValue", "Apply")]
             }
+            Variant::CraftAmount if self.details.auto_start => &[
+                ("confirm", "Start"),
+                ("missing", "Missing"),
+                ("autoStart", "Auto start"),
+                ("returnToParent", "Back"),
+            ],
             Variant::CraftAmount => &[
                 ("confirm", "Next"),
                 ("missing", "Missing"),
                 ("autoStart", "Auto start"),
+                ("returnToParent", "Back"),
             ],
-            Variant::SetStockAmount => &[("setStockAmount", "Confirm")],
+            Variant::SetStockAmount => &[("setStockAmount", "Set"), ("returnToParent", "Back")],
             _ => &[],
         }
     }
@@ -760,6 +777,53 @@ impl State {
                 )
             })
             .collect()
+    }
+
+    /// `NumberEntryWidget.getIntValue`: the entered whole number when it lies inside the widget's
+    /// bounds, otherwise nothing. A leading `=` is not part of the number.
+    fn entered_amount(&self, min: i64, max: i64) -> Option<i32> {
+        let digits = self
+            .amount_input
+            .strip_prefix('=')
+            .unwrap_or(self.amount_input.as_str());
+        let value = digits.parse::<i64>().ok()?;
+        (min..=max.min(i64::from(i32::MAX)))
+            .contains(&value)
+            .then_some(value as i32)
+    }
+
+    /// `CraftAmountScreen.confirm`: at least one, and `=` asks only for the missing amount.
+    fn craft_amount_action(&self) -> Click {
+        match self.entered_amount(1, i64::from(i32::MAX)) {
+            Some(amount) => Self::confirm_auto_craft_payload(
+                amount,
+                self.amount_input.starts_with('=') || self.details.craft_missing,
+                self.details.auto_start,
+            ),
+            None => Click::Consumed,
+        }
+    }
+
+    /// `SetStockAmountScreen.confirm`: zero clears the slot, the synced limit caps the amount.
+    fn stock_amount_action(&self, container_id: i32) -> Click {
+        let max = self
+            .details
+            .max_stock
+            .filter(|max| *max >= 0)
+            .map_or(i64::from(i32::MAX), i64::from);
+        match self.entered_amount(0, max) {
+            Some(amount) => {
+                gui_action_opt(container_id, "setStockAmount", Some(&amount.to_string()))
+            }
+            None => Click::Consumed,
+        }
+    }
+
+    fn crafting_rows(&self) -> impl Iterator<Item = &CraftingEntry> + '_ {
+        self.details
+            .crafting_order
+            .iter()
+            .filter_map(|serial| self.details.crafting.get(serial))
     }
 
     fn has_amount_field(&self) -> bool {
@@ -956,6 +1020,19 @@ impl State {
                 {
                     return Click::Consumed;
                 }
+                if matches!(action, "cancelCrafting" | "toggleScheduling")
+                    && self.details.crafting.is_empty()
+                {
+                    return Click::Consumed;
+                }
+                if action == "returnToParent" {
+                    let mut w = Writer::new();
+                    w.bool(false);
+                    return Click::Send("ae2:switch_guis", w.data);
+                }
+                if action == "setStockAmount" {
+                    return self.stock_amount_action(container_id);
+                }
                 if action == "showDetails" {
                     self.details.show_cpu_items = !self.details.show_cpu_items;
                     self.details.offset = 0;
@@ -999,15 +1076,10 @@ impl State {
                     return Click::Send(AE2_CONFIG_VALUE, w.data);
                 }
                 if self.variant == Variant::CraftAmount && action == "confirm" {
-                    let amt = self.amount_input.parse::<i32>().unwrap_or(1).max(1);
-                    return Self::confirm_auto_craft_payload(
-                        amt,
-                        self.details.craft_missing,
-                        self.details.auto_start,
-                    );
+                    return self.craft_amount_action();
                 }
                 let json_arg = match action {
-                    "setReportingValue" | "setStockAmount" => Some(self.amount_input.as_str()),
+                    "setReportingValue" => Some(self.amount_input.as_str()),
                     "cycleCpu" => Some("true"),
                     _ => None,
                 };
@@ -1158,21 +1230,32 @@ impl State {
                 end(&r)?;
                 if full {
                     self.details.crafting.clear();
+                    self.details.crafting_order.clear();
                 }
                 for (serial, mut entry) in entries {
                     if entry.active == 0 && entry.stored == 0 && entry.pending == 0 {
                         self.details.crafting.remove(&serial);
+                        self.details.crafting_order.retain(|known| *known != serial);
                         continue;
                     }
-                    if entry.key.is_none() {
-                        entry.key = self
-                            .details
-                            .crafting
-                            .get(&serial)
-                            .and_then(|old| old.key.clone());
+                    match self.details.crafting.get(&serial) {
+                        Some(old) => entry.key = old.key.clone(),
+                        // An update for a row the client never saw carries no key: Java drops it.
+                        None if entry.key.is_none() => continue,
+                        None => self.details.crafting_order.push(serial),
                     }
                     self.details.crafting.insert(serial, entry);
                 }
+                // CraftingStatusEntry.COMPARATOR, reversed: active + pending, then stored. The sort
+                // is stable, so ties keep the order of the LinkedHashMap it sorts.
+                let crafting = &self.details.crafting;
+                self.details.crafting_order.sort_by(|a, b| {
+                    let rank = |serial: &i64| {
+                        let entry = &crafting[serial];
+                        (entry.active + entry.pending, entry.stored)
+                    };
+                    rank(b).cmp(&rank(a))
+                });
                 self.status_entries = self.details.crafting.len();
                 self.details.elapsed = elapsed;
                 self.details.remaining = remaining;
@@ -1262,17 +1345,19 @@ impl State {
                 }
                 if self.variant == Variant::SetStockAmount {
                     let mut initial = None;
+                    let mut max = None;
                     loop {
                         match fields.i16()? {
                             -1 => break,
                             1 => initial = Some(fields.i32()?),
-                            2 => {
-                                fields.i32()?;
-                            }
+                            2 => max = Some(fields.i32()?),
                             id => return Err(Error::new(format!("unknown AE2 stock field {id}"))),
                         }
                     }
                     ae2::gui_sync_end(&mut fields)?;
+                    if max.is_some() {
+                        self.details.max_stock = max;
+                    }
                     if let Some(amount) = initial.filter(|&amount| amount >= 0)
                         && !self.focused
                     {
@@ -1346,7 +1431,12 @@ impl State {
                             (Variant::CraftConfirm, 8, Field::Text(v)) => {
                                 self.details.submit_error = v
                             }
-                            (_, 0, Field::Enum(v)) => self.details.scheduling = v,
+                            (_, 0, Field::Enum(v)) => {
+                                self.details.scheduling = v;
+                                if self.variant == Variant::CraftingCpu {
+                                    self.details.machine_fields.insert(0, v);
+                                }
+                            }
                             (Variant::PatternAccessTerm, 1, Field::Enum(v)) => {
                                 self.details.settings.insert(
                                     "show_pattern_providers".into(),
@@ -1422,14 +1512,9 @@ impl State {
             KeyCode::Enter => {
                 self.focused = false;
                 if self.variant == Variant::CraftAmount {
-                    let amt = self.amount_input.parse::<i32>().unwrap_or(1).max(1);
-                    Self::confirm_auto_craft_payload(
-                        amt,
-                        self.details.craft_missing,
-                        self.details.auto_start,
-                    )
+                    self.craft_amount_action()
                 } else if self.variant == Variant::SetStockAmount {
-                    gui_action_opt(container_id, "setStockAmount", Some(&self.amount_input))
+                    self.stock_amount_action(container_id)
                 } else if matches!(
                     self.variant,
                     Variant::StorageLevelEmitter | Variant::EnergyLevelEmitter
@@ -1456,8 +1541,13 @@ impl State {
         } else {
             10
         };
-        for ch in text.chars().filter(|c| c.is_ascii_digit()) {
-            if self.amount_input.len() < digits {
+        let accepts_equals = matches!(self.variant, Variant::CraftAmount | Variant::SetStockAmount);
+        for ch in text.chars() {
+            if ch == '=' && accepts_equals && self.amount_input.is_empty() {
+                self.amount_input.push(ch);
+            } else if ch.is_ascii_digit()
+                && self.amount_input.trim_start_matches('=').len() < digits
+            {
                 self.amount_input.push(ch);
             }
         }
@@ -1515,24 +1605,16 @@ impl State {
         }
         let keys: Vec<Option<&Key>> = match self.variant {
             Variant::CraftConfirm => self.details.plan.iter().map(|e| Some(&e.key)).collect(),
-            Variant::CraftingStatus if self.details.show_cpu_items => self
-                .details
-                .crafting
-                .values()
-                .map(|e| e.key.as_ref())
-                .collect(),
+            Variant::CraftingStatus if self.details.show_cpu_items => {
+                self.crafting_rows().map(|e| e.key.as_ref()).collect()
+            }
             Variant::CraftingStatus => self
                 .details
                 .cpus
                 .iter()
                 .map(|e| e.job.as_ref().map(|(key, _)| key))
                 .collect(),
-            Variant::CraftingCpu => self
-                .details
-                .crafting
-                .values()
-                .map(|e| e.key.as_ref())
-                .collect(),
+            Variant::CraftingCpu => self.crafting_rows().map(|e| e.key.as_ref()).collect(),
             Variant::NetworkStatus | Variant::ControllerNetworkStatus => self
                 .network_groups
                 .iter()
@@ -1565,9 +1647,7 @@ impl State {
                 })
                 .collect(),
             Variant::CraftingStatus if self.details.show_cpu_items => self
-                .details
-                .crafting
-                .values()
+                .crafting_rows()
                 .map(|e| {
                     format!(
                         "S:{} A:{} P:{} {}",
@@ -1598,9 +1678,7 @@ impl State {
                 })
                 .collect(),
             Variant::CraftingCpu => self
-                .details
-                .crafting
-                .values()
+                .crafting_rows()
                 .map(|e| {
                     format!(
                         "S:{} A:{} P:{} {}",
@@ -1641,10 +1719,15 @@ impl State {
                     kind: Kind::Button,
                     label: Some((*label).to_owned()),
                     rect: [ox + x, oy + y, w, h],
-                    enabled: *action != "startJob"
-                        || self.details.plan_received
-                            && !self.details.limited
-                            && !self.details.no_cpu,
+                    enabled: match *action {
+                        "startJob" => {
+                            self.details.plan_received
+                                && !self.details.limited
+                                && !self.details.no_cpu
+                        }
+                        "cancelCrafting" | "toggleScheduling" => !self.details.crafting.is_empty(),
+                        _ => true,
+                    },
                 }
             })
             .collect();
@@ -1930,6 +2013,7 @@ fn machine_settings(variant: Variant) -> &'static [(i16, &'static str)] {
             (1, "fuzzy_mode"),
         ],
         Variant::EnergyLevelEmitter => &[(0, "redstone_emitter")],
+        Variant::CraftingCpu => &[(0, "crafting_scheduling_mode")],
         _ => &[],
     }
 }
@@ -1940,6 +2024,7 @@ fn machine_setting_label(setting: &str, ordinal: i16) -> String {
             &["Ignore", "Low signal", "High signal", "Pulse"]
         }
         "copy_mode" => &["Clear on remove", "Keep on remove"],
+        "crafting_scheduling_mode" => &["Any", "Players only", "Machines only"],
         "access" => &["No access", "Read", "Write", "Read/write"],
         "storage_filter" => &["All", "Extractable"],
         "scheduling_mode" => &["Default", "Round robin", "Random"],
@@ -2307,10 +2392,12 @@ mod tests {
         cs.varlong(1);
         cs.varlong(0);
         cs.varlong(0);
-        cs.bool(false);
+        cs.bool(true);
+        cs.varint(0);
+        item(&mut cs, 7);
         cs.bool(true); // suspended
         assert!(
-            st.payload(4, CRAFTING_STATUS_CHANNEL, &cs.data, |_, _| unreachable!())
+            st.payload(4, CRAFTING_STATUS_CHANNEL, &cs.data, item_key)
                 .unwrap()
         );
         assert_eq!(st.status_entries, 1);
@@ -2360,7 +2447,7 @@ mod tests {
                 4,
                 CRAFTING_STATUS_CHANNEL,
                 &cs.data[..cs.data.len() - 1],
-                |_, _| unreachable!()
+                item_key
             )
             .is_err()
         );
@@ -2957,5 +3044,435 @@ mod tests {
                 .payload(3, "ae2:", &foreign, |_, _| unreachable!())
                 .is_err()
         );
+    }
+
+    /// `DataSynchronization.writeUpdate` for int fields, closed by `writeVarInt(-1)`.
+    fn int_sync_update(window: i32, int_fields: &[(i16, i32)]) -> Vec<u8> {
+        let mut fields = Writer::new();
+        for &(id, value) in int_fields {
+            fields.i16(id);
+            fields.i32(value);
+        }
+        fields.varint(-1);
+        let mut packet = Writer::new();
+        packet.varint(window);
+        packet.byte_array(&fields.data);
+        packet.data
+    }
+
+    fn press(state: &mut State, action: &str, container_id: i32) -> Click {
+        let index = state
+            .action_buttons()
+            .iter()
+            .position(|(name, _)| *name == action)
+            .unwrap_or_else(|| panic!("no {action} button"));
+        let [x, y, _, _] = state.button_rect(index);
+        state.click((x + 1.0, y + 1.0), 0, container_id)
+    }
+
+    fn typed(state: &mut State, text: &str) {
+        state.amount_input.clear();
+        state.push_text(text);
+    }
+
+    fn enter(state: &mut State, container_id: i32) -> Click {
+        state.focused = true;
+        state.key(KeyCode::Enter, container_id)
+    }
+
+    fn assert_returns_to_parent(click: Click) {
+        let Click::Send(channel, bytes) = click else {
+            panic!("Back must send SwitchGuisPacket.returnToParentMenu")
+        };
+        assert_eq!(channel, "ae2:switch_guis");
+        assert_eq!(bytes, [0_u8]);
+    }
+
+    #[test]
+    fn set_stock_amount_fills_the_synced_amount_and_caps_at_the_synced_limit() {
+        let mut state = State::open(
+            Variant::SetStockAmount,
+            &open_extra(Variant::SetStockAmount),
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            state.action_buttons(),
+            &[("setStockAmount", "Set"), ("returnToParent", "Back")]
+        );
+        let update = int_sync_update(5, &[(1, 32), (2, 64)]);
+        assert!(
+            state
+                .payload(5, "ae2:", &update, |_, _| unreachable!())
+                .unwrap()
+        );
+        assert_eq!(state.amount_input, "32");
+        assert_eq!(state.details.max_stock, Some(64));
+        let sent = |click: Click| {
+            let Click::Send(channel, bytes) = click else {
+                panic!("expected the setStockAmount client action")
+            };
+            assert_eq!(channel, "ae2:gui_action");
+            let (window, action, json) = read_gui_action(&bytes);
+            assert_eq!((window, action.as_str()), (5, "setStockAmount"));
+            json.unwrap()
+        };
+        assert_eq!(sent(press(&mut state, "setStockAmount", 5)), "32");
+        // Minimum 0 clears the config slot; the number is sent as the Integer Gson writes.
+        for (input, json) in [("0", "0"), ("007", "7"), ("64", "64"), ("=12", "12")] {
+            typed(&mut state, input);
+            assert_eq!(
+                sent(press(&mut state, "setStockAmount", 5)),
+                json,
+                "{input}"
+            );
+            typed(&mut state, input);
+            assert_eq!(sent(enter(&mut state, 5)), json, "{input} by Enter");
+        }
+        for input in ["", "=", "65", "4294967296"] {
+            typed(&mut state, input);
+            assert!(
+                matches!(press(&mut state, "setStockAmount", 5), Click::Consumed),
+                "{input:?}"
+            );
+            typed(&mut state, input);
+            assert!(
+                matches!(enter(&mut state, 5), Click::Consumed),
+                "{input:?} by Enter"
+            );
+        }
+        assert_returns_to_parent(press(&mut state, "returnToParent", 5));
+        let foreign = int_sync_update(5, &[(2, 8), (3, 1)]);
+        assert!(
+            state
+                .payload(5, "ae2:", &foreign, |_, _| unreachable!())
+                .is_err()
+        );
+        assert_eq!(state.details.max_stock, Some(64));
+
+        // Before the limit arrives the widget keeps Long.MAX_VALUE; getIntValue stops at int.
+        let mut unsynced = State::open(
+            Variant::SetStockAmount,
+            &open_extra(Variant::SetStockAmount),
+            None,
+        )
+        .unwrap();
+        typed(&mut unsynced, "2147483647");
+        assert_eq!(
+            sent(press(&mut unsynced, "setStockAmount", 5)),
+            "2147483647"
+        );
+        typed(&mut unsynced, "2147483648");
+        assert!(matches!(
+            press(&mut unsynced, "setStockAmount", 5),
+            Click::Consumed
+        ));
+    }
+
+    #[test]
+    fn craft_amount_sends_only_positive_amounts_and_reads_equals_as_craft_missing() {
+        let mut state = State::open(
+            Variant::CraftAmount,
+            &open_extra(Variant::CraftAmount),
+            None,
+        )
+        .unwrap();
+        let confirm = |click: Click| {
+            let Click::Send(channel, bytes) = click else {
+                panic!("expected ConfirmAutoCraftPacket")
+            };
+            assert_eq!(channel, CONFIRM_AUTO_CRAFT_CHANNEL);
+            let mut reader = Reader::new(&bytes);
+            let fields = (
+                reader.i32().unwrap(),
+                reader.bool().unwrap(),
+                reader.bool().unwrap(),
+            );
+            assert_eq!(reader.remaining(), 0);
+            fields
+        };
+        assert_eq!(state.action_buttons()[0], ("confirm", "Next"));
+        assert_eq!(confirm(press(&mut state, "confirm", 3)), (1, false, false));
+        typed(&mut state, "64");
+        assert_eq!(confirm(press(&mut state, "confirm", 3)), (64, false, false));
+        typed(&mut state, "=64");
+        assert_eq!(confirm(press(&mut state, "confirm", 3)), (64, true, false));
+        typed(&mut state, "=64");
+        assert_eq!(confirm(enter(&mut state, 3)), (64, true, false));
+        typed(&mut state, "6=4");
+        assert_eq!(state.amount_input, "64");
+        for input in ["", "0", "=", "=0", "2147483648"] {
+            typed(&mut state, input);
+            assert!(
+                matches!(press(&mut state, "confirm", 3), Click::Consumed),
+                "{input:?}"
+            );
+            typed(&mut state, input);
+            assert!(
+                matches!(enter(&mut state, 3), Click::Consumed),
+                "{input:?} by Enter"
+            );
+        }
+        // Shift on the Java screen labels the button Start and starts the job right away.
+        typed(&mut state, "5");
+        assert!(matches!(press(&mut state, "autoStart", 3), Click::Consumed));
+        assert_eq!(state.action_buttons()[0], ("confirm", "Start"));
+        assert_eq!(confirm(press(&mut state, "confirm", 3)), (5, false, true));
+        assert_returns_to_parent(press(&mut state, "returnToParent", 3));
+    }
+
+    /// `CraftingStatusPacket`: int container id, then `CraftingStatus.write`.
+    fn crafting_status(
+        window: i32,
+        full: bool,
+        rows: &[(i64, i64, i64, i64, Option<i32>)],
+        suspended: bool,
+    ) -> Vec<u8> {
+        let mut w = Writer::new();
+        w.i32(window);
+        w.bool(full);
+        w.varlong(100);
+        w.varlong(8);
+        w.varlong(16);
+        w.varint(rows.len() as i32);
+        for &(serial, active, stored, pending, item_id) in rows {
+            w.varlong(serial);
+            w.varlong(active);
+            w.varlong(stored);
+            w.varlong(pending);
+            w.bool(item_id.is_some());
+            if let Some(id) = item_id {
+                w.varint(0);
+                item(&mut w, id);
+            }
+        }
+        w.bool(suspended);
+        w.data
+    }
+
+    #[test]
+    fn crafting_cpu_merges_rows_like_the_java_screen_and_toggles_cpu_selection() {
+        let mut state = State::open(
+            Variant::CraftingCpu,
+            &open_extra(Variant::CraftingCpu),
+            None,
+        )
+        .unwrap();
+        assert!(matches!(
+            press(&mut state, "cancelCrafting", 6),
+            Click::Consumed
+        ));
+        assert!(matches!(
+            press(&mut state, "toggleScheduling", 6),
+            Click::Consumed
+        ));
+        let rows = |state: &State| -> Vec<i32> {
+            state
+                .crafting_rows()
+                .map(|entry| entry.key.as_ref().unwrap().item.as_ref().unwrap().item)
+                .collect()
+        };
+        let full = crafting_status(
+            6,
+            true,
+            &[
+                (1, 2, 0, 0, Some(11)),
+                (2, 5, 1, 0, Some(12)),
+                (3, 2, 0, 0, Some(13)),
+                (4, 0, 9, 0, Some(14)),
+            ],
+            false,
+        );
+        assert!(
+            !state
+                .payload(7, CRAFTING_STATUS_CHANNEL, &full, item_key)
+                .unwrap()
+        );
+        assert!(
+            state
+                .payload(6, CRAFTING_STATUS_CHANNEL, &full, item_key)
+                .unwrap()
+        );
+        // Active + pending, then stored, both descending; serials 1 and 3 tie in packet order.
+        assert_eq!(rows(&state), [12, 11, 13, 14]);
+        assert_eq!(
+            state.action_buttons(),
+            &[
+                ("cancelCrafting", "Cancel"),
+                ("toggleScheduling", "Suspend")
+            ]
+        );
+
+        let update = crafting_status(
+            6,
+            false,
+            &[
+                (3, 1, 0, 1, None),
+                (1, 2, 0, 0, None),
+                (9, 4, 0, 0, None),
+                (2, 5, 1, 0, Some(99)),
+                (4, 0, 0, 0, None),
+                (5, 0, 3, 0, Some(15)),
+            ],
+            true,
+        );
+        assert!(
+            state
+                .payload(6, CRAFTING_STATUS_CHANNEL, &update, item_key)
+                .unwrap()
+        );
+        // Ties keep their previous rows, a known row keeps its key, an unknown keyless row and an
+        // all-zero row are dropped, and a new row joins at the end before the sort.
+        assert_eq!(rows(&state), [12, 11, 13, 15]);
+        assert!(!state.details.crafting.contains_key(&9));
+        assert_eq!(state.status_entries, 4);
+        assert_eq!(state.details.crafting[&3].pending, 1);
+        assert_eq!(
+            state.action_buttons(),
+            &[("cancelCrafting", "Cancel"), ("toggleScheduling", "Resume")]
+        );
+        for action in ["cancelCrafting", "toggleScheduling"] {
+            let Click::Send(channel, bytes) = press(&mut state, action, 6) else {
+                panic!("{action} must reach the server")
+            };
+            assert_eq!(channel, "ae2:gui_action");
+            assert_eq!(read_gui_action(&bytes), (6, action.to_string(), None));
+        }
+
+        let mut fields = Writer::new();
+        fields.i16(0);
+        fields.i16(2);
+        fields.i16(1);
+        fields.bool(true);
+        fields.varint(-1);
+        let mut packet = Writer::new();
+        packet.varint(6);
+        packet.byte_array(&fields.data);
+        assert!(state.payload(6, "ae2:", &packet.data, item_key).unwrap());
+        assert!(state.details.cant_store);
+        let controls = state.configuration_controls();
+        assert_eq!(controls.len(), 1);
+        let (setting, label, [x, y, _, _]) = &controls[0];
+        assert_eq!(*setting, "crafting_scheduling_mode");
+        assert_eq!(label, "crafting scheduling mode: Machines only");
+        for (button, backwards) in [(0, false), (1, true)] {
+            let Click::Send(channel, bytes) = state.click((x + 1.0, y + 1.0), button, 6) else {
+                panic!("the CPU selection mode must send a ConfigButtonPacket")
+            };
+            assert_eq!(channel, "ae2:config_button");
+            let mut reader = Reader::new(&bytes);
+            assert_eq!(reader.string(32767).unwrap(), "crafting_scheduling_mode");
+            assert_eq!(reader.bool().unwrap(), backwards);
+            assert_eq!(reader.remaining(), 0);
+        }
+        let terminal_status = State::open(
+            Variant::CraftingStatus,
+            &open_extra(Variant::CraftingStatus),
+            None,
+        )
+        .unwrap();
+        assert!(terminal_status.configuration_controls().is_empty());
+
+        let finished = crafting_status(6, true, &[], false);
+        assert!(
+            state
+                .payload(6, CRAFTING_STATUS_CHANNEL, &finished, item_key)
+                .unwrap()
+        );
+        assert!(rows(&state).is_empty());
+        let job_buttons: Vec<bool> = state
+            .nodes((0.0, 0.0))
+            .iter()
+            .filter(|node| {
+                node.id.ends_with("-cancelCrafting") || node.id.ends_with("-toggleScheduling")
+            })
+            .map(|node| node.enabled)
+            .collect();
+        assert_eq!(job_buttons, [false, false]);
+    }
+
+    #[test]
+    fn network_status_menus_decode_the_grid_report_and_export_without_arguments() {
+        for variant in [Variant::NetworkStatus, Variant::ControllerNetworkStatus] {
+            let id = variant.id();
+            let mut state = State::open(variant, &open_extra(variant), None).unwrap();
+            let mut w = Writer::new();
+            w.f64(12.5);
+            w.f64(3.25);
+            w.f64(800.0);
+            w.f64(1600.0);
+            w.f64(0.75);
+            w.varint(17);
+            w.varint(2);
+            for (item_id, missing_channel, idle, generation, count) in
+                [(21, false, 0.5, 0.0, 4), (22, true, 2.0, 40.0, 1)]
+            {
+                item(&mut w, item_id);
+                w.bool(missing_channel);
+                w.f64(idle);
+                w.f64(generation);
+                w.varint(count);
+            }
+            assert!(
+                state
+                    .payload(4, NETWORK_STATUS_CHANNEL, &w.data, item_key)
+                    .unwrap(),
+                "{id}"
+            );
+            assert_eq!(
+                (
+                    state.details.power_in,
+                    state.details.power_usage,
+                    state.stored_power,
+                    state.max_power,
+                    state.details.channel_power,
+                    state.details.channels,
+                ),
+                (12.5, 3.25, 800.0, 1600.0, 0.75, 17),
+                "{id}"
+            );
+            let groups: Vec<(i32, bool, f64, f64, i32)> = state
+                .network_groups
+                .iter()
+                .map(|group| {
+                    (
+                        group.display.as_ref().unwrap().item.as_ref().unwrap().item,
+                        group.missing_channel,
+                        group.idle_power,
+                        group.generation,
+                        group.count,
+                    )
+                })
+                .collect();
+            assert_eq!(
+                groups,
+                [(21, false, 0.5, 0.0, 4), (22, true, 2.0, 40.0, 1)],
+                "{id}"
+            );
+            assert!(!state.detail_rows()[0].contains("No channel"), "{id}");
+            assert!(state.detail_rows()[1].contains("No channel"), "{id}");
+
+            let mut longer = w.data.clone();
+            longer.push(0);
+            for damaged in [&w.data[..w.data.len() - 1], longer.as_slice()] {
+                assert!(
+                    state
+                        .payload(4, NETWORK_STATUS_CHANNEL, damaged, item_key)
+                        .is_err(),
+                    "{id}"
+                );
+            }
+            assert_eq!(state.details.channels, 17, "{id}");
+            assert_eq!(state.network_groups.len(), 2, "{id}");
+
+            let Click::Send(channel, bytes) = press(&mut state, "export_grid", 4) else {
+                panic!("{id}: Export Grid must reach the server")
+            };
+            assert_eq!(channel, "ae2:gui_action");
+            assert_eq!(
+                read_gui_action(&bytes),
+                (4, "export_grid".to_string(), None)
+            );
+        }
     }
 }
