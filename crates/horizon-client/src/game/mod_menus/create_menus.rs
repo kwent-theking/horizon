@@ -164,8 +164,8 @@ impl Variant {
 
     pub(super) fn size(self) -> (f32, f32) {
         match self {
-            Self::SchematicTable => (214.0, 212.0),
-            Self::Schematicannon => (400.0, 244.0),
+            Self::SchematicTable => (214.0, 190.0),
+            Self::Schematicannon => (234.0, 237.0),
             Self::Filter => (214.0, 206.0),
             Self::AttributeFilter => (284.0, 236.0),
             Self::PackageFilter => (216.0, 186.0),
@@ -304,8 +304,14 @@ impl State {
                     let raw = r.i64()?;
                     pos_raw = Some(raw);
                     pos = Some(unpack_block_pos(raw));
-                    if r.remaining() > 0 {
-                        block_tag = Some(r.nbt()?);
+                    let reads_snapshot =
+                        matches!(variant, Variant::SchematicTable | Variant::Toolbox);
+                    if reads_snapshot || r.remaining() > 0 {
+                        let tag = r.nbt()?;
+                        if reads_snapshot && !matches!(tag, Tag::Compound(_)) {
+                            return Err(Error::new("expected BlockEntity menu snapshot compound"));
+                        }
+                        block_tag = Some(tag);
                     }
                     if r.remaining() != 0 {
                         return Err(Error::new("trailing BlockEntity menu extra data"));
@@ -644,9 +650,8 @@ impl State {
                 ("blacklist", "Deny"),
             ],
             Variant::PackageFilter => &[("clear", "Clear"), ("address", "Apply")],
-            Variant::CraftingBlueprint
-            | Variant::LinkedController
-            | Variant::FactoryPanelSetItem => &[("clear", "Clear")],
+            Variant::CraftingBlueprint | Variant::LinkedController => &[("clear", "Clear")],
+            Variant::FactoryPanelSetItem => &[("confirm", "OK")],
             Variant::RedstoneRequester => &[
                 ("clear", "Clear"),
                 ("partial", "Partial"),
@@ -696,15 +701,29 @@ impl State {
     }
 
     fn button_rect(&self, idx: usize) -> [f32; 4] {
+        if self.variant == Variant::Toolbox {
+            return [111.0, 69.0, 18.0, 18.0];
+        }
+        if self.variant == Variant::FactoryPanelSetItem {
+            return [148.0, 69.0, 18.0, 18.0];
+        }
         if self.variant == Variant::StockKeeperRequest {
             return [150.0, 18.0 + idx as f32 * 18.0, 68.0, 15.0];
         }
         if self.variant == Variant::Schedule {
             return [138.0, 18.0 + idx as f32 * 18.0, 68.0, 15.0];
         }
+        if self.variant == Variant::Schematicannon {
+            return [
+                14.0 + (idx % 3) as f32 * 70.0,
+                86.0 + (idx / 3) as f32 * 18.0,
+                68.0,
+                15.0,
+            ];
+        }
         if matches!(
             self.variant,
-            Variant::Schematicannon | Variant::RedstoneRequester | Variant::StockKeeperCategory
+            Variant::RedstoneRequester | Variant::StockKeeperCategory
         ) {
             return [220.0, 18.0 + idx as f32 * 18.0, 164.0, 15.0];
         }
@@ -712,7 +731,39 @@ impl State {
         [w - 76.0, 18.0 + idx as f32 * 18.0, 68.0, 15.0]
     }
 
+    pub(super) fn confirm_at(&self, point: (f32, f32), button: u8) -> bool {
+        self.variant == Variant::FactoryPanelSetItem
+            && button == 0
+            && contains(self.button_rect(0), point)
+    }
+
+    fn button_enabled(&self, action: &str) -> bool {
+        match action {
+            "lock" => self.is_admin,
+            "partial" | "requester_save" | "skip_missing" | "replace_entities" => {
+                self.block_settings_loaded
+            }
+            "dispose" => self.pos_raw.is_some(),
+            "whitelist" if self.variant == Variant::AttributeFilter => self.attribute_mode != 0,
+            "whitelist2" if self.variant == Variant::AttributeFilter => self.attribute_mode != 1,
+            "blacklist" if self.variant == Variant::AttributeFilter => self.attribute_mode != 2,
+            _ => true,
+        }
+    }
+
+    fn attribute_candidate_enabled(&self, candidate: &AttributeEntry) -> bool {
+        self.pending_attributes.is_none()
+            && self.attributes.len() < 4096
+            && !self
+                .attributes
+                .iter()
+                .any(|entry| entry.data == candidate.data)
+    }
+
     pub(super) fn click(&mut self, point: (f32, f32), button: u8) -> Click {
+        if self.confirm_at(point, button) {
+            return Click::Consumed;
+        }
         if self.variant == Variant::StockKeeperCategory && button == 0 {
             if self.category_editing && contains([40.0, 80.0, 160.0, 16.0], point) {
                 self.focused = true;
@@ -735,7 +786,7 @@ impl State {
             let index = self.candidate_offset + ((point.1 - 18.0) / 18.0) as usize;
             if let Some(candidate) = self.attribute_candidates.get(index).cloned()
                 && button <= 1
-                && self.attributes.len() < 4096
+                && self.attribute_candidate_enabled(&candidate)
             {
                 let inverted = button == 1;
                 let mut w = Writer::new();
@@ -845,6 +896,9 @@ impl State {
         }
         for (idx, &(action, _)) in self.buttons().iter().enumerate() {
             if contains(self.button_rect(idx), point) {
+                if !self.button_enabled(action) {
+                    return Click::Consumed;
+                }
                 return match action {
                     "category_new" => {
                         if !self.block_settings_loaded || self.categories.len() >= 4096 {
@@ -998,9 +1052,7 @@ impl State {
                     }
                     "address" => self.address_packet(),
                     "partial" => {
-                        if self.block_settings_loaded {
-                            self.requester_partial = !self.requester_partial;
-                        }
+                        self.requester_partial = !self.requester_partial;
                         Click::Consumed
                     }
                     "requester_save" => self.requester_packet(),
@@ -1017,9 +1069,6 @@ impl State {
                             "pause" => 7,
                             _ => 8,
                         };
-                        if (option == 4 || option == 5) && !self.block_settings_loaded {
-                            return Click::Consumed;
-                        }
                         let set = if option == 4 {
                             self.cannon_skip_missing = !self.cannon_skip_missing;
                             self.cannon_skip_missing
@@ -1075,9 +1124,6 @@ impl State {
                         Click::Send(LOGISTICS_STOCK_REQUEST_CHANNEL, w.data)
                     }
                     "lock" => {
-                        if !self.is_admin {
-                            return Click::Consumed;
-                        }
                         let Some(raw) = self.pos_raw else {
                             return Click::Consumed;
                         };
@@ -2336,13 +2382,7 @@ impl State {
                     kind: Kind::Button,
                     label: Some((*label).to_owned()),
                     rect: [ox + x, oy + y, w, h],
-                    enabled: match *id {
-                        "lock" => self.is_admin,
-                        "partial" | "requester_save" | "skip_missing" | "replace_entities" => {
-                            self.block_settings_loaded
-                        }
-                        _ => true,
-                    },
+                    enabled: self.button_enabled(id),
                 }
             })
             .collect();
@@ -2379,7 +2419,7 @@ impl State {
                     kind: Kind::Row,
                     label: Some(entry.label.clone()),
                     rect: [ox + 40.0, oy + 18.0 + i as f32 * 18.0, 160.0, 17.0],
-                    enabled: true,
+                    enabled: self.attribute_candidate_enabled(entry),
                 });
             }
             for (i, entry) in self
@@ -2539,9 +2579,12 @@ impl State {
         (ox, oy): (f32, f32),
         title: &str,
         cursor: (f32, f32),
+        background_drawn: bool,
     ) {
         let (w, h) = self.variant.size();
-        recessed_panel(batch, atlas, [ox, oy, w, h], 0xffc6c6c6);
+        if !background_drawn {
+            recessed_panel(batch, atlas, [ox, oy, w, h], 0xffc6c6c6);
+        }
         let heading = if title.is_empty() {
             self.variant.id()
         } else {
@@ -2594,7 +2637,12 @@ impl State {
                 let top = oy + 18.0 + i as f32 * 18.0;
                 recessed_panel(batch, atlas, [ox + 40.0, top, 160.0, 17.0], 0xffaaaaaa);
                 let start = batch.vertices.len();
-                batch.text(atlas, &entry.label, ox + 43.0, top + 4.0, 0xff202020, false);
+                let color = if self.attribute_candidate_enabled(entry) {
+                    0xff202020
+                } else {
+                    0xff666666
+                };
+                batch.text(atlas, &entry.label, ox + 43.0, top + 4.0, color, false);
                 batch.clip_since(start, ox + 40.0, top, ox + 200.0, top + 17.0);
             }
             batch.text(
@@ -2803,15 +2851,22 @@ impl State {
             );
         }
         let point = (cursor.0 - ox, cursor.1 - oy);
-        for (idx, (_, label)) in self.buttons().iter().enumerate() {
+        for (idx, (action, label)) in self.buttons().iter().enumerate() {
             let rect @ [x, y, bw, bh] = self.button_rect(idx);
-            let fill = if contains(rect, point) {
+            let enabled = self.button_enabled(action);
+            let fill = if enabled && contains(rect, point) {
                 0xffeeeeee
             } else {
                 0xffaaaaaa
             };
             recessed_panel(batch, atlas, [ox + x, oy + y, bw, bh], fill);
-            batch.text(atlas, label, ox + x + 4.0, oy + y + 3.0, 0xff202020, false);
+            let label = if *action == "dispose" { "In" } else { *label };
+            let color = if enabled { 0xff202020 } else { 0xff666666 };
+            let start = batch.vertices.len();
+            batch.text(atlas, label, ox + x + 4.0, oy + y + 3.0, color, false);
+            if self.variant == Variant::Schematicannon {
+                batch.clip_since(start, ox + x, oy + y, ox + x + bw, oy + y + bh);
+            }
         }
     }
 }
@@ -3050,9 +3105,11 @@ mod tests {
     pub(super) fn extra_for(v: Variant) -> Vec<u8> {
         let mut w = Writer::new();
         match v {
-            Variant::SchematicTable
-            | Variant::Schematicannon
-            | Variant::Toolbox
+            Variant::SchematicTable | Variant::Toolbox => {
+                w.i64(pack_block_pos([1, 64, 1]));
+                w.nbt(&Tag::Compound(Default::default()));
+            }
+            Variant::Schematicannon
             | Variant::LinkedTypewriter
             | Variant::StockKeeperCategory
             | Variant::PackagePort
@@ -3506,6 +3563,27 @@ mod tests {
     }
 
     #[test]
+    fn schematicannon_panel_and_inventory_fit_the_gui_scale_three_viewport() {
+        let state = State::open(
+            Variant::Schematicannon.id(),
+            &extra_for(Variant::Schematicannon),
+        )
+        .unwrap()
+        .unwrap();
+        // 1280x720 at scale 3 gives a logical viewport at least 426x240.
+        let (w, h) = state.variant.size();
+        assert!(w <= 426.0 && h <= 240.0);
+        for slot in (0..36).chain(300..305) {
+            let (x, y) = state.slot_position(slot).unwrap();
+            assert!(x >= 1.0 && y >= 1.0 && x + 17.0 <= w && y + 17.0 <= h);
+        }
+        for i in 0..state.buttons().len() {
+            let [x, y, bw, bh] = state.button_rect(i);
+            assert!(x >= 0.0 && y >= 0.0 && x + bw <= w && y + bh <= h);
+        }
+    }
+
+    #[test]
     fn schematicannon_options_keep_synced_toggles_and_controls_clear_slots() {
         let mut state = State::open(
             Variant::Schematicannon.id(),
@@ -3727,5 +3805,157 @@ mod tests {
             Click::Send(..)
         ));
         assert!(!state.category_dirty);
+    }
+
+    // create-ac0c444/AttributeFilterScreen.java, AttributeFilterWhitelistMode.java,
+    // FilterScreenPacket.java, ItemAttribute.java and InTagAttribute.java.
+    #[test]
+    fn attribute_filter_disables_current_mode_and_duplicate_inversions() {
+        let mut state = State::open("create:attribute_filter", &[0])
+            .unwrap()
+            .unwrap();
+        let mode_button = |state: &State, id: &str| {
+            state
+                .nodes((0.0, 0.0))
+                .into_iter()
+                .find(|node| node.id == id)
+                .unwrap()
+        };
+        let any = mode_button(&state, "create:attribute_filter-whitelist");
+        let all = mode_button(&state, "create:attribute_filter-whitelist2");
+        let any_point = (any.rect[0] + 1.0, any.rect[1] + 1.0);
+        let all_point = (all.rect[0] + 1.0, all.rect[1] + 1.0);
+        assert!(!any.enabled);
+        assert!(all.enabled);
+        assert!(matches!(state.click(any_point, 0), Click::Consumed));
+        assert!(matches!(
+            state.click(all_point, 0),
+            Click::Send("create:configure_filter", bytes) if bytes == [1, 0]
+        ));
+        assert!(!mode_button(&state, "create:attribute_filter-whitelist2").enabled);
+
+        state.update_attribute_candidates(
+            Some(&Stack::new(4, 1)),
+            "minecraft:stone",
+            &["c:stones".into()],
+        );
+        let candidate = (45.0, 20.0);
+        let Click::Send("create:configure_filter", bytes) = state.click(candidate, 1) else {
+            panic!("the first inverted attribute should be sent");
+        };
+        let mut r = Reader::new(&bytes);
+        assert_eq!(r.varint().unwrap(), 7);
+        assert!(r.bool().unwrap());
+        let tag = r.nbt().unwrap();
+        assert_eq!(
+            tag.get("attribute").unwrap().get("value"),
+            Some(&Tag::String("c:stones".into()))
+        );
+        assert_eq!(r.remaining(), 0);
+        assert!(matches!(state.click(candidate, 0), Click::Consumed));
+        assert!(matches!(state.click(candidate, 1), Click::Consumed));
+        assert!(!mode_button(&state, "create-attribute-candidate-0").enabled);
+        assert_eq!(state.attributes.len(), 1);
+        assert!(state.attributes[0].inverted);
+    }
+
+    // create-ac0c444/FactoryPanelSetItemMenu.java and FactoryPanelSetItemScreen.java.
+    #[test]
+    fn factory_panel_confirm_closes_without_clearing_the_ghost_slot() {
+        let mut state = State::open(
+            "create:factory_panel_set_item",
+            &extra_for(Variant::FactoryPanelSetItem),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(state.incoming_slot(35), Some(8));
+        assert_eq!(state.incoming_slot(36), Some(300));
+        assert_eq!(state.slot_position(300), Some((74.0, 28.0)));
+        assert_eq!(state.incoming_slot(37), None);
+
+        let nodes = state.nodes((0.0, 0.0));
+        assert_eq!(nodes.len(), 1);
+        assert_eq!(nodes[0].id, "create:factory_panel_set_item-confirm");
+        let [x, y, _, _] = nodes[0].rect;
+        let point = (x + 1.0, y + 1.0);
+        assert!(state.confirm_at(point, 0));
+        assert!(!state.confirm_at(point, 1));
+        assert!(!state.confirm_at((75.0, 29.0), 0));
+        assert!(matches!(state.click(point, 0), Click::Consumed));
+        assert!(matches!(state.before_close(), Click::Ignored));
+    }
+
+    // create-ac0c444/PackagePortMenu.java.
+    #[test]
+    fn package_port_keeps_two_rows_before_the_player_inventory() {
+        let mut extra = Writer::new();
+        extra.i64(pack_block_pos([-7, 71, 16]));
+        let state = State::open("create:package_port", &extra.data)
+            .unwrap()
+            .unwrap();
+        assert_eq!(state.context_target(), Some([-7, 71, 16]));
+        assert_eq!(state.wire_slot_count(), 54);
+        for (wire, local, point) in [
+            (0, 300, (27.0, 9.0)),
+            (8, 308, (171.0, 9.0)),
+            (9, 309, (27.0, 27.0)),
+            (17, 317, (171.0, 27.0)),
+            (18, 9, (38.0, 108.0)),
+            (44, 35, (182.0, 144.0)),
+            (45, 0, (38.0, 166.0)),
+            (53, 8, (182.0, 166.0)),
+        ] {
+            assert_eq!(state.incoming_slot(wire), Some(local));
+            assert_eq!(state.slot_position(local), Some(point));
+        }
+        assert_eq!(state.incoming_slot(54), None);
+    }
+
+    // create-ac0c444/SchematicTableMenu.java.
+    #[test]
+    fn schematic_table_reads_block_snapshot_before_exposing_input_and_output() {
+        let mut extra = Writer::new();
+        extra.i64(pack_block_pos([13, 90, -25]));
+        assert!(State::open("create:schematic_table", &extra.data).unwrap().is_err());
+        let mut wrong_tag = extra.data.clone();
+        wrong_tag.extend_from_slice(&[3, 0, 0, 0, 1]); // Network TAG_Int.
+        assert!(State::open("create:schematic_table", &wrong_tag).unwrap().is_err());
+
+        extra.nbt(&Tag::Compound(Default::default()));
+        let state = State::open("create:schematic_table", &extra.data)
+            .unwrap()
+            .unwrap();
+        assert_eq!(state.context_target(), Some([13, 90, -25]));
+        assert_eq!(state.incoming_slot(0), Some(300));
+        assert_eq!(state.slot_position(300), Some((21.0, 59.0)));
+        assert_eq!(state.incoming_slot(1), Some(301));
+        assert_eq!(state.slot_position(301), Some((166.0, 59.0)));
+        assert_eq!(state.incoming_slot(2), Some(9));
+        extra.data.push(0);
+        assert!(State::open("create:schematic_table", &extra.data).unwrap().is_err());
+    }
+
+    // create-ac0c444/ToolboxScreen.java, ToolboxMenu.java and ToolboxDisposeAllPacket.java.
+    #[test]
+    fn toolbox_deposit_uses_center_control_and_packed_position() {
+        let pos_bytes = [0xff, 0xff, 0xff, 0x80, 0x00, 0x00, 0x30, 0x40];
+        assert!(State::open("create:toolbox", &pos_bytes).unwrap().is_err());
+        let mut extra = pos_bytes.to_vec();
+        extra.extend_from_slice(&[10, 0]); // Empty network TAG_Compound.
+        let mut state = State::open("create:toolbox", &extra).unwrap().unwrap();
+        assert_eq!(state.context_target(), Some([-2, 64, 3]));
+        assert_eq!(state.incoming_slot(4), Some(304));
+        assert_eq!(state.slot_position(304), Some((112.0, 31.0)));
+        assert_eq!(state.incoming_slot(7), Some(307));
+        assert_eq!(state.slot_position(307), Some((-10000.0, -10000.0)));
+        assert_eq!(state.incoming_slot(32), Some(9));
+
+        let point = (112.0, 70.0); // One pixel inside the Java deposit control.
+        assert!(matches!(
+            state.click(point, 0),
+            Click::Send("create:toolbox_dispose_all", bytes) if bytes == pos_bytes
+        ));
+        assert!(matches!(state.click(point, 1), Click::Ignored));
+        assert!(matches!(state.click((113.0, 32.0), 0), Click::Ignored));
     }
 }

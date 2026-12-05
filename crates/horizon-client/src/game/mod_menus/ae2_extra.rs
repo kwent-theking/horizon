@@ -218,14 +218,14 @@ impl Variant {
     pub(super) fn size(self) -> (f32, f32) {
         match self {
             Self::PatternTerm => (414.0, 296.0),
-            Self::CellWorkbench
-            | Self::ImportBus
-            | Self::ExportBus
-            | Self::StorageBus
-            | Self::FormationPlane => (210.0, 256.0),
+            Self::CellWorkbench => (176.0, 253.0),
+            Self::ImportBus | Self::ExportBus | Self::StorageBus | Self::FormationPlane => {
+                (210.0, 256.0)
+            }
             Self::CraftingTerm | Self::WirelessCraftingTerm => (258.0, 222.0),
             Self::PatternAccessTerm => (210.0, 222.0),
-            Self::Interface | Self::PatternProvider => (210.0, 200.0),
+            Self::Interface => (176.0, 207.0),
+            Self::PatternProvider => (176.0, 215.0),
             Self::CraftConfirm
             | Self::CraftingCpu
             | Self::CraftingStatus
@@ -515,13 +515,21 @@ impl State {
     pub(super) fn slot_position(&self, slot: usize) -> Option<(f32, f32)> {
         let (_, height) = self.variant.size();
         if (0..36).contains(&slot) && self.variant.has_player_inv() {
+            let bottom = if matches!(
+                self.variant,
+                Variant::CellWorkbench | Variant::Interface | Variant::PatternProvider
+            ) {
+                26.0
+            } else {
+                24.0
+            };
             return match slot {
-                0..=8 => Some((8.0 + slot as f32 * 18.0, height - 24.0)),
+                0..=8 => Some((8.0 + slot as f32 * 18.0, height - bottom)),
                 9..=35 => {
                     let idx = slot - 9;
                     Some((
                         8.0 + (idx % 9) as f32 * 18.0,
-                        height - 82.0 + (idx / 9) as f32 * 18.0,
+                        height - bottom - 58.0 + (idx / 9) as f32 * 18.0,
                     ))
                 }
                 _ => None,
@@ -530,6 +538,36 @@ impl State {
         let own = slot.checked_sub(300)?;
         if own >= self.slot_count() {
             return None;
+        }
+        match self.variant {
+            Variant::CellWorkbench if own < self.variant.base_before_player() => {
+                return Some(match own {
+                    0 => (152.0, 8.0),
+                    1..=8 => (175.0, 6.0 + (own - 1) as f32 * 18.0),
+                    _ => {
+                        let config = own - 9;
+                        (8.0 + (config % 9) as f32 * 18.0, 29.0 + (config / 9) as f32 * 18.0)
+                    }
+                });
+            }
+            Variant::Interface if own == 0 => return Some((175.0, 6.0)),
+            Variant::CellWorkbench | Variant::Interface if own < self.before_player() => {
+                let toolbox = own - self.variant.base_before_player();
+                return Some((
+                    175.0 + (toolbox % 3) as f32 * 18.0,
+                    height - 84.0 + (toolbox / 3) as f32 * 18.0,
+                ));
+            }
+            Variant::Interface | Variant::PatternProvider => {
+                let index = own - self.before_player();
+                let ys = if self.variant == Variant::Interface {
+                    [53.0, 71.0]
+                } else {
+                    [45.0, 97.0]
+                };
+                return Some((8.0 + (index % 9) as f32 * 18.0, ys[index / 9]));
+            }
+            _ => {}
         }
         if self.variant == Variant::PatternTerm && own >= self.before_player() {
             let tail = own - self.before_player();
@@ -679,6 +717,8 @@ impl State {
         let (w, _) = self.variant.size();
         if self.variant == Variant::PatternAccessTerm {
             [174.0, 20.0 + index as f32 * 18.0, 34.0, 15.0]
+        } else if self.variant == Variant::CellWorkbench {
+            [201.0, 18.0 + index as f32 * 18.0, 88.0, 15.0]
         } else {
             [w - 78.0, 20.0 + index as f32 * 18.0, 70.0, 15.0]
         }
@@ -769,9 +809,20 @@ impl State {
                     id,
                     label,
                     [
-                        self.variant.size().0 + 8.0,
-                        18.0 + i as f32 * 19.0,
-                        152.0,
+                        match self.variant {
+                            Variant::CellWorkbench | Variant::Interface => 201.0,
+                            _ => self.variant.size().0 + 8.0,
+                        },
+                        match self.variant {
+                            Variant::CellWorkbench => 78.0,
+                            _ => 18.0,
+                        } + i as f32 * 19.0,
+                        match self.variant {
+                            Variant::CellWorkbench | Variant::Interface | Variant::PatternProvider => {
+                                88.0
+                            }
+                            _ => 152.0,
+                        },
                         17.0,
                     ],
                 )
@@ -1804,9 +1855,12 @@ impl State {
         (ox, oy): (f32, f32),
         title: &str,
         cursor: (f32, f32),
+        background_drawn: bool,
     ) {
         let (w, h) = self.variant.size();
-        recessed_panel(batch, atlas, [ox, oy, w, h], 0xffc6c6c6);
+        if !background_drawn {
+            recessed_panel(batch, atlas, [ox, oy, w, h], 0xffc6c6c6);
+        }
         let heading = if title.is_empty() {
             self.variant.id()
         } else {

@@ -35,6 +35,19 @@ const OCCULTISM_REQUEST_ORDER_CHANNEL: &str = "occultism:request_order";
 const OCCULTISM_CLEAR_CRAFTING_CHANNEL: &str = "occultism:clear_crafting_matrix";
 const OCCULTISM_FILTER_MODE_CHANNEL: &str = "occultism:set_filter_mode";
 const OCCULTISM_TAG_FILTER_CHANNEL: &str = "occultism:set_tag_filter_text";
+/// LevelEmitterScreen amount buttons: (x, y, width, amount, shift amount).
+const TOMS_LEVEL_AMOUNTS: [(f32, f32, f32, i32, i32); 8] = [
+    (20.0, 0.0, 20.0, 1, 1),
+    (45.0, 0.0, 25.0, 10, 16),
+    (75.0, 0.0, 30.0, 100, 32),
+    (110.0, 0.0, 35.0, 1000, 64),
+    (20.0, 40.0, 20.0, -1, -1),
+    (45.0, 40.0, 25.0, -10, -16),
+    (75.0, 40.0, 30.0, -100, -32),
+    (110.0, 40.0, 35.0, -1000, -64),
+];
+/// FilingCabinetScreen: (512 client slots + 8) / 9 rows minus the 5 visible rows.
+const TOMS_FILING_MAX_ROW: i32 = 52;
 
 pub(super) const IDS: [&str; 19] = [
     "toms_storage:storage_terminal",
@@ -170,7 +183,7 @@ impl Variant {
         match self {
             Self::TomsStorageTerminal => (310.0, 202.0),
             Self::TomsCraftingTerminal => (310.0, 256.0),
-            Self::TomsFilingCabinet => (250.0, 203.0),
+            Self::TomsFilingCabinet => (250.0, 204.0),
             Self::TomsInventoryLink
             | Self::TomsInventoryConfigurator
             | Self::TomsItemFilter
@@ -566,13 +579,41 @@ impl State {
                 self.data.resize(idx + 1, 0);
             }
             self.data[idx] = value;
-            if self.variant == Variant::TomsLevelEmitter && idx == 0 && !self.focused {
-                self.search = value.to_string();
+            if self.variant == Variant::TomsLevelEmitter && idx <= 1 && !self.focused {
+                self.search = self.toms_level_count().to_string();
             }
             if self.toms_terminal() && idx <= 2 {
                 self.refresh_catalog_view();
             }
         }
+    }
+
+    fn toms_level_count(&self) -> i32 {
+        (self.data[0] & 0xFFFF) | ((self.data[1] & 0xFFFF) << 16)
+    }
+
+    fn set_toms_level_count(&mut self, count: i32) {
+        self.data[0] = count & 0xFFFF;
+        self.data[1] = (count >> 16) & 0xFFFF;
+    }
+
+    fn toms_level_payload(&self) -> Action {
+        let tag = Tag::compound([
+            ("count", Tag::Int(self.toms_level_count())),
+            ("lessThan", Tag::Byte(i8::from(self.data[2] > 0))),
+        ]);
+        let mut writer = Writer::new();
+        writer.nbt(&tag);
+        Action::Send(TOMS_DATA_CHANNEL, writer.data)
+    }
+
+    fn scroll_filing_cabinet(&mut self, delta: i32) -> Action {
+        let row = (self.scroll_row + delta).clamp(0, TOMS_FILING_MAX_ROW);
+        if row == self.scroll_row {
+            return Action::Consumed;
+        }
+        self.scroll_row = row;
+        Action::Button(row)
     }
 
     pub(super) fn slot_position(&self, slot: usize) -> Option<(f32, f32)> {
@@ -1385,6 +1426,14 @@ impl State {
                     [204.0, 157.0 + (i - self.tab_row) as f32 * 16.0, 102.0, 15.0],
                 ));
             }
+        } else if self.variant == Variant::TomsLevelEmitter {
+            for (index, (x, y, width, amount, _)) in TOMS_LEVEL_AMOUNTS.into_iter().enumerate() {
+                controls.push((
+                    format!("level-amount-{index}"),
+                    format!("{amount:+}"),
+                    [x, y + 16.0, width, 20.0],
+                ));
+            }
         } else if self.variant.occultism_terminal() {
             controls.push((
                 "machines".into(),
@@ -1516,6 +1565,16 @@ impl State {
             writer.nbt(&tag);
             return Some(Action::Send(TOMS_DATA_CHANNEL, writer.data));
         }
+        if self.variant == Variant::TomsLevelEmitter {
+            let index = id.strip_prefix("level-amount-")?.parse::<usize>().ok()?;
+            let (_, _, _, amount, shift_amount) = *TOMS_LEVEL_AMOUNTS.get(index)?;
+            let delta = if shift { shift_amount } else { amount };
+            let count = self.toms_level_count().wrapping_add(delta).max(0);
+            self.set_toms_level_count(count);
+            self.search = count.to_string();
+            self.focused = false;
+            return Some(self.toms_level_payload());
+        }
         if self.variant == Variant::ArsStorageLectern {
             match id.as_str() {
                 "sort" => self.settings.sort = 1 - self.settings.sort,
@@ -1598,10 +1657,9 @@ impl State {
             [8.0, 46.0, 74.0, 12.0]
         } else if self.variant == Variant::TomsInventoryLink {
             [8.0, 10.0, 160.0, 12.0]
-        } else if matches!(
-            self.variant,
-            Variant::TomsTagItemFilter | Variant::TomsLevelEmitter
-        ) {
+        } else if self.variant == Variant::TomsLevelEmitter {
+            [70.0, 41.0, 89.0, 9.0]
+        } else if self.variant == Variant::TomsTagItemFilter {
             [8.0, 64.0, 160.0, 12.0]
         } else {
             [80.0, 4.0, 100.0, 12.0]
@@ -1712,13 +1770,13 @@ impl State {
                     (Variant::TomsCraftingTerminal, "clear") => Action::Button(0),
                     (Variant::TomsCraftingTerminal, "poly") => Action::Button(1),
                     (Variant::TomsItemFilter, "nbt") => {
-                        Action::Button(i32::from(self.data[0] == 0))
+                        Action::Button(i32::from(self.data[0] != 1))
                     }
                     (Variant::TomsItemFilter, "allow") => {
-                        Action::Button(2 | i32::from(self.data[1] == 0))
+                        Action::Button(2 | i32::from(self.data[1] != 1))
                     }
                     (Variant::TomsTagItemFilter, "allow") => {
-                        Action::Button(i32::from(self.data[0] == 0))
+                        Action::Button(i32::from(self.data[0] != 1))
                     }
                     (Variant::TomsInventoryConfigurator, "priority") => {
                         Action::Button(((self.data[0] + 1).rem_euclid(5)) << 3)
@@ -1736,17 +1794,11 @@ impl State {
                     (Variant::TomsInventoryConfigurator, "select-blocks") => Action::Button(1),
                     (Variant::TomsInventoryConfigurator, "reset-blocks") => Action::Button(2),
                     (Variant::TomsLevelEmitter, "less-than") => {
-                        self.data[1] = i32::from(self.data[1] == 0);
-                        self.send_search()
+                        self.data[2] = i32::from(self.data[2] <= 0);
+                        self.toms_level_payload()
                     }
-                    (Variant::TomsFilingCabinet, "up") => {
-                        self.scroll_row = (self.scroll_row - 1).max(0);
-                        Action::Button(self.scroll_row)
-                    }
-                    (Variant::TomsFilingCabinet, "down") => {
-                        self.scroll_row = (self.scroll_row + 1).min(52);
-                        Action::Button(self.scroll_row)
-                    }
+                    (Variant::TomsFilingCabinet, "up") => self.scroll_filing_cabinet(-1),
+                    (Variant::TomsFilingCabinet, "down") => self.scroll_filing_cabinet(1),
                     (Variant::ArsStorageLectern, "clear") => Action::Button(0),
                     (Variant::OccSpiritTransporter, "mode") => {
                         let Some(entity) = self.entity_id else {
@@ -1873,7 +1925,7 @@ impl State {
         }
     }
 
-    fn send_search(&self) -> Action {
+    fn send_search(&mut self) -> Action {
         if self.variant == Variant::OccSpiritTransporter {
             let Some(entity) = self.entity_id else {
                 return Action::Consumed;
@@ -1889,31 +1941,31 @@ impl State {
         if self.variant == Variant::TomsInventoryLink {
             return Action::Consumed;
         }
-        if matches!(
-            self.variant,
-            Variant::TomsTagItemFilter | Variant::TomsLevelEmitter
-        ) {
-            let tag = if self.variant == Variant::TomsTagItemFilter {
-                Tag::compound([(
-                    "l",
-                    Tag::List(
-                        self.search
-                            .split(',')
-                            .map(str::trim)
-                            .filter(|tag| !tag.is_empty())
-                            .map(|tag| Tag::String(tag.into()))
-                            .collect(),
-                    ),
-                )])
-            } else {
-                let Ok(count) = self.search.parse::<i32>() else {
-                    return Action::Consumed;
-                };
-                Tag::compound([
-                    ("count", Tag::Int(count)),
-                    ("lessThan", Tag::Byte(i8::from(self.data[1] != 0))),
-                ])
+        if self.variant == Variant::TomsLevelEmitter {
+            let Ok(count) = self.search.parse::<i32>() else {
+                return Action::Consumed;
             };
+            if count < 0 {
+                return Action::Consumed;
+            }
+            self.set_toms_level_count(count);
+            return self.toms_level_payload();
+        }
+        if self.variant == Variant::TomsTagItemFilter {
+            let mut tags: Vec<&str> = Vec::new();
+            for tag in self.search.split(',').map(str::trim) {
+                if !tag.is_empty() && !tags.contains(&tag) {
+                    tags.push(tag);
+                }
+            }
+            let tag = Tag::compound([(
+                "l",
+                Tag::List(
+                    tags.into_iter()
+                        .map(|tag| Tag::String(tag.into()))
+                        .collect(),
+                ),
+            )]);
             let mut writer = Writer::new();
             writer.nbt(&tag);
             return Action::Send(TOMS_DATA_CHANNEL, writer.data);
@@ -2808,5 +2860,216 @@ mod tests {
         assert!(!menu.toms_sort_available());
         menu.set_data(0, 6);
         assert!(!menu.toms_sort_available());
+    }
+
+    fn level_emitter_packet(action: Action) -> (i32, i8) {
+        let Action::Send(TOMS_DATA_CHANNEL, bytes) = action else {
+            panic!("expected a Tom's level emitter data packet");
+        };
+        let tag = Reader::new(&bytes).nbt().unwrap();
+        let Some(Tag::Int(count)) = tag.get("count") else {
+            panic!("missing count");
+        };
+        let Some(Tag::Byte(less_than)) = tag.get("lessThan") else {
+            panic!("missing lessThan");
+        };
+        (*count, *less_than)
+    }
+
+    #[test]
+    fn toms_level_emitter_uses_int_data_slots_last_valid_count_and_amount_buttons() {
+        let mut menu = State::open("toms_storage:level_emitter", &[])
+            .unwrap()
+            .unwrap();
+        // LevelEmitterMenu: IntDataSlots keeps `count` in data slots 0 (low 16 bits) and
+        // 1 (high 16 bits), merged as (old & ~(0xFFFF << s)) | ((v & 0xFFFF) << s). Vanilla
+        // sends each slot as a short, so 100000 arrives as -31072 and 1.
+        menu.set_data(0, -31_072);
+        menu.set_data(1, 1);
+        assert_eq!(menu.search, "100000");
+        // Data slot 2 is lessThan, read as `v > 0`; LevelEmitterScreen.send() writes the
+        // menu's count, so toggling still sends 100000.
+        menu.set_data(2, 1);
+        let [x, y, _, _] = menu.button_rect(0);
+        let toggle = (x + 1.0, y + 1.0);
+        assert_eq!(
+            level_emitter_packet(menu.click(toggle, 0, false, false, false, false)),
+            (100_000, 0)
+        );
+        // The text responder only accepts Integer.parseInt(text) >= 0; anything else keeps
+        // the last valid count and sends nothing.
+        for invalid in ["-5", "12a", ""] {
+            menu.search = invalid.into();
+            assert!(matches!(menu.send_search(), Action::Consumed), "{invalid}");
+        }
+        assert_eq!(
+            level_emitter_packet(menu.click(toggle, 0, false, false, false, false)),
+            (100_000, 1)
+        );
+        menu.search = "42".into();
+        assert_eq!(level_emitter_packet(menu.send_search()), (42, 1));
+        assert_eq!((menu.data[0], menu.data[1]), (42, 0));
+        // LevelEmitterScreen.init: EditBox at (70, 41, 89, 9) and eight AmountBtn at
+        // (x, y + 16, w, 20) adding v, or sv with shift, then clamping negatives to 0.
+        assert_eq!(menu.search_rect(), [70.0, 41.0, 89.0, 9.0]);
+        let controls = menu.extra_controls();
+        assert_eq!(controls.len(), 8);
+        assert_eq!(controls[0].1, "+1");
+        assert_eq!(controls[0].2, [20.0, 16.0, 20.0, 20.0]);
+        assert_eq!(controls[3].1, "+1000");
+        assert_eq!(controls[3].2, [110.0, 16.0, 35.0, 20.0]);
+        assert_eq!(controls[7].1, "-1000");
+        assert_eq!(controls[7].2, [110.0, 56.0, 35.0, 20.0]);
+        let plus = (111.0, 17.0);
+        let minus = (111.0, 57.0);
+        assert_eq!(
+            level_emitter_packet(menu.click(plus, 0, false, false, false, false)),
+            (1042, 1)
+        );
+        assert_eq!(
+            level_emitter_packet(menu.click(plus, 0, true, false, false, false)),
+            (1106, 1)
+        );
+        assert_eq!(menu.search, "1106");
+        assert_eq!(
+            level_emitter_packet(menu.click(minus, 0, false, false, false, false)),
+            (106, 1)
+        );
+        assert_eq!(
+            level_emitter_packet(menu.click(minus, 0, false, false, false, false)),
+            (0, 1)
+        );
+        // Java int addition wraps before the clamp: i32::MAX + 1 becomes 0.
+        menu.search = i32::MAX.to_string();
+        assert_eq!(level_emitter_packet(menu.send_search()), (i32::MAX, 1));
+        assert_eq!(
+            level_emitter_packet(menu.click((21.0, 17.0), 0, false, false, false, false)),
+            (0, 1)
+        );
+        // PhantomSlot (43, 38), then player rows at y 84 and hotbar at y 142.
+        assert_eq!(menu.incoming_slot(0), Some(300));
+        assert_eq!(menu.slot_position(300), Some((43.0, 38.0)));
+        assert_eq!(menu.incoming_slot(1), Some(9));
+        assert_eq!(menu.slot_position(9), Some((8.0, 84.0)));
+        assert_eq!(menu.incoming_slot(28), Some(0));
+        assert_eq!(menu.slot_position(0), Some((8.0, 142.0)));
+        assert_eq!(menu.incoming_slot(37), None);
+    }
+
+    #[test]
+    fn toms_item_filter_buttons_send_id_and_new_state_from_java_data_slots() {
+        let mut menu = State::open("toms_storage:item_filter", &[])
+            .unwrap()
+            .unwrap();
+        // ItemFilterMenu: data slot 0 is matchNBT and slot 1 is allowList, both read as
+        // `v == 1`. ItemFilterScreen.click(id, state) sends (id << 1) | state with id 0 for
+        // matchNBT and id 1 for allowList; the toggle sends the opposite of the shown state.
+        let [nx, ny, _, _] = menu.button_rect(0);
+        let [ax, ay, _, _] = menu.button_rect(1);
+        for (value, nbt, allow) in [(0, 1, 3), (1, 0, 2), (2, 1, 3), (-1, 1, 3)] {
+            menu.set_data(0, value);
+            menu.set_data(1, value);
+            assert!(
+                matches!(menu.click((nx + 1.0, ny + 1.0), 0, false, false, false, false), Action::Button(b) if b == nbt),
+                "matchNBT data {value}"
+            );
+            assert!(
+                matches!(menu.click((ax + 1.0, ay + 1.0), 0, false, false, false, false), Action::Button(b) if b == allow),
+                "allowList data {value}"
+            );
+        }
+        // Nine PhantomSlots at (62 + c * 18, 17 + r * 18), then the player inventory.
+        assert_eq!(menu.incoming_slot(0), Some(300));
+        assert_eq!(menu.incoming_slot(8), Some(308));
+        assert_eq!(menu.slot_position(300), Some((62.0, 17.0)));
+        assert_eq!(menu.slot_position(304), Some((80.0, 35.0)));
+        assert_eq!(menu.slot_position(308), Some((98.0, 53.0)));
+        assert_eq!(menu.slot_position(309), None);
+        assert_eq!(menu.incoming_slot(9), Some(9));
+        assert_eq!(menu.incoming_slot(36), Some(0));
+        assert_eq!(menu.slot_position(0), Some((8.0, 142.0)));
+        assert_eq!(menu.incoming_slot(45), None);
+    }
+
+    #[test]
+    fn toms_tag_item_filter_allow_button_and_add_never_duplicates_tags() {
+        let mut menu = State::open("toms_storage:tag_item_filter", &[])
+            .unwrap()
+            .unwrap();
+        // TagItemFilterMenu: data slot 0 is allowList, read as `v == 1`;
+        // TagItemFilterScreen.click(0, state) sends (0 << 1) | state.
+        let [x, y, _, _] = menu.button_rect(0);
+        for (value, expected) in [(0, 1), (1, 0), (2, 1)] {
+            menu.set_data(0, value);
+            assert!(
+                matches!(menu.click((x + 1.0, y + 1.0), 0, false, false, false, false), Action::Button(b) if b == expected),
+                "allowList data {value}"
+            );
+        }
+        // The add button only appends a tag when `!filterTags.contains(tag)`; sync() then
+        // sends {l: [tags in order]}.
+        menu.search = "c:ingots, minecraft:logs, c:ingots,,minecraft:logs".into();
+        let Action::Send(TOMS_DATA_CHANNEL, bytes) = menu.send_search() else {
+            panic!("missing tag filter sync");
+        };
+        assert_eq!(
+            Reader::new(&bytes).nbt().unwrap().get("l"),
+            Some(&Tag::List(vec![
+                Tag::String("c:ingots".into()),
+                Tag::String("minecraft:logs".into()),
+            ]))
+        );
+        // One PhantomSlot at (8, 15).
+        assert_eq!(menu.incoming_slot(0), Some(300));
+        assert_eq!(menu.slot_position(300), Some((8.0, 15.0)));
+        assert_eq!(menu.incoming_slot(1), Some(9));
+        assert_eq!(menu.slot_position(9), Some((8.0, 84.0)));
+        assert_eq!(menu.incoming_slot(37), None);
+    }
+
+    #[test]
+    fn toms_filing_cabinet_sends_only_changed_rows_and_maps_its_45_slot_window() {
+        let mut menu = State::open("toms_storage:filing_cabinet", &[])
+            .unwrap()
+            .unwrap();
+        // FilingCabinetScreen: imageHeight = 114 + 5 rows * 18.
+        assert_eq!(menu.variant.size().1, 204.0);
+        // containerTick only calls scroll(row) -> setRow + button click when the row
+        // changed; the row is capped at (512 + 8) / 9 - 5 = 52.
+        let [ux, uy, _, _] = menu.button_rect(0);
+        let [dx, dy, _, _] = menu.button_rect(1);
+        let up = (ux + 1.0, uy + 1.0);
+        let down = (dx + 1.0, dy + 1.0);
+        assert!(matches!(
+            menu.click(up, 0, false, false, false, false),
+            Action::Consumed
+        ));
+        for row in 1..=52 {
+            assert!(
+                matches!(menu.click(down, 0, false, false, false, false), Action::Button(b) if b == row),
+                "row {row}"
+            );
+        }
+        assert!(matches!(
+            menu.click(down, 0, false, false, false, false),
+            Action::Consumed
+        ));
+        assert!(matches!(
+            menu.click(up, 0, false, false, false, false),
+            Action::Button(51)
+        ));
+        // FilingCabinetMenu: 45 slots at (8 + c * 18, 18 + r * 18), player rows at
+        // 103 + r * 18 + 18 and hotbar at 161 + 18.
+        assert_eq!(menu.incoming_slot(0), Some(300));
+        assert_eq!(menu.slot_position(300), Some((8.0, 18.0)));
+        assert_eq!(menu.incoming_slot(44), Some(344));
+        assert_eq!(menu.slot_position(344), Some((152.0, 90.0)));
+        assert_eq!(menu.incoming_slot(45), Some(9));
+        assert_eq!(menu.slot_position(9), Some((8.0, 121.0)));
+        assert_eq!(menu.incoming_slot(71), Some(35));
+        assert_eq!(menu.slot_position(35), Some((152.0, 157.0)));
+        assert_eq!(menu.incoming_slot(72), Some(0));
+        assert_eq!(menu.slot_position(0), Some((8.0, 179.0)));
+        assert_eq!(menu.incoming_slot(81), None);
     }
 }

@@ -29,6 +29,7 @@ mod create_menus;
 mod equipment_menus;
 mod farmers_delight;
 mod magic_tech_menus;
+mod screen_background;
 mod server_sync;
 mod standard;
 mod storage_bridge;
@@ -1204,6 +1205,20 @@ impl Game<'_> {
             .remote_menu_title()
             .map_or_else(String::new, |text| text.plain());
         let inventory = self.translate("container.inventory", "Inventory");
+        let background_drawn = matches!(
+            menu,
+            Menu::Ae2Extra(_) | Menu::Standard(_) | Menu::Create(_)
+                | Menu::ComputerCraft(_) | Menu::MagicTech(_)
+        ) && self.remote_menu_type().is_some_and(|id| {
+            screen_background::draw(batch, atlas, origin, menu.size(), id, || {
+                self.slots()
+                    .into_iter()
+                    .filter_map(|slot| menu.slot_position(slot))
+            })
+        });
+        if background_drawn && let Some((x, y)) = menu.slot_position(9) {
+            batch.text(atlas, &inventory, ox + x, oy + y - 11.0, 0xff404040, false);
+        }
         match menu {
             Menu::Storage(state) => {
                 state.draw(batch, atlas, origin, &title);
@@ -1286,7 +1301,7 @@ impl Game<'_> {
                 );
             }
             Menu::Ae2Extra(state) => {
-                state.draw(batch, atlas, origin, &title, self.cursor);
+                state.draw(batch, atlas, origin, &title, self.cursor, background_drawn);
                 for ((x, y), stack) in state.visible_items() {
                     if let Some(item) = self.to_stack(&Some(stack.clone())) {
                         self.draw_item(batch, &item, ox + x, oy + y);
@@ -1301,10 +1316,11 @@ impl Game<'_> {
                     &title,
                     self.cursor,
                     |key, fallback| self.translate(key, fallback),
+                    background_drawn,
                 );
             }
             Menu::Create(state) => {
-                state.draw(batch, atlas, origin, &title, self.cursor);
+                state.draw(batch, atlas, origin, &title, self.cursor, background_drawn);
                 for ((x, y), stack) in state.visible_items() {
                     if let Some(item) = self.to_stack(&Some(stack.clone())) {
                         self.draw_item(batch, &item, ox + x, oy + y);
@@ -1312,7 +1328,9 @@ impl Game<'_> {
                 }
                 self.draw_create_ghosts(batch, state, (ox, oy));
             }
-            Menu::ComputerCraft(state) => state.draw(batch, atlas, origin, &title, self.cursor),
+            Menu::ComputerCraft(state) => {
+                state.draw(batch, atlas, origin, &title, self.cursor, background_drawn);
+            }
             Menu::StorageMenu(state) => {
                 state.draw(batch, atlas, origin, &title, self.cursor);
                 for ((x, y), item, count) in state.visible_entries() {
@@ -1330,7 +1348,7 @@ impl Game<'_> {
             }
             Menu::Equipment(state) => state.draw(batch, atlas, origin, &title, self.cursor),
             Menu::MagicTech(state) => {
-                state.draw(batch, atlas, origin, &title, self.cursor);
+                state.draw(batch, atlas, origin, &title, self.cursor, background_drawn);
                 for (stack, x, y) in state.visible_trade_items() {
                     if let Some(item) = self.to_stack(&Some(stack.clone())) {
                         self.draw_item(batch, &item, ox + x, oy + y);
@@ -1961,6 +1979,13 @@ impl Game<'_> {
         }
         self.create_ghost_click(pos, button);
         if let Some(Menu::Create(state)) = self.mod_menu_mut() {
+            // FactoryPanelSetItemScreen: confirm closes the container; Create saves the filter.
+            if state.confirm_at(pos, button) {
+                self.close_container();
+                self.screen = Screen::Playing;
+                self.capture(true);
+                return true;
+            }
             let action = state.click(pos, button);
             let sent = self.send_storage_action(action);
             return self.flush_create_categories(false) || sent;

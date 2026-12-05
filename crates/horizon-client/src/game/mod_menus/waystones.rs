@@ -9,7 +9,7 @@ use horizon_client::{
 };
 use horizon_protocol::{
     Error, Result,
-    buf::{Reader, Writer, unpack_block_pos},
+    buf::{Reader, Writer, pack_block_pos, unpack_block_pos},
     item::decode_slot_767,
 };
 use serde_json::{Value, json};
@@ -30,7 +30,7 @@ pub(super) const EDIT_ID: &str = "waystones:waystone";
 pub(super) const MODIFIERS_ID: &str = "waystones:waystone_modifiers";
 pub(super) const SIZE: (f32, f32) = (242.0, 196.0);
 pub(super) const EDIT_SIZE: (f32, f32) = (176.0, 210.0);
-pub(super) const MODIFIERS_SIZE: (f32, f32) = (176.0, 186.0);
+pub(super) const MODIFIERS_SIZE: (f32, f32) = (176.0, 196.0);
 pub(super) const MODIFIER_SLOTS: usize = 5;
 const MODIFIER_POS: [(f32, f32); MODIFIER_SLOTS] = [
     (80.0, 45.0),
@@ -255,7 +255,6 @@ pub(super) struct State {
     offset: usize,
     search: String,
     focused: bool,
-    edit_pos_raw: i64,
     edit_pos: Option<[i32; 3]>,
     edit_uuid: u128,
     edit_name: String,
@@ -276,25 +275,34 @@ impl State {
             return Self::decode_edit(extra);
         }
         if id == MODIFIERS_ID {
-            return Ok(Self::new_modifiers());
+            return Self::decode_modifiers(extra);
         }
         Self::decode(extra)
     }
 
-    pub(super) fn new_modifiers() -> Self {
-        Self {
+    /// WaystoneModifierMenu extra data is PersonalizedWaystoneImpl.STREAM_CODEC.
+    fn decode_modifiers(extra: &[u8]) -> Result<Self> {
+        let mut reader = Reader::new(extra);
+        let waystone = Destination::read(&mut reader)?;
+        if reader.remaining() != 0 {
+            return Err(Error::new("trailing Waystones modifier data"));
+        }
+        let edit_pos = Some(waystone.position);
+        let edit_uuid = waystone.id;
+        let edit_name = waystone.name.clone();
+        let edit_visibility = waystone.visibility;
+        Ok(Self {
             mode: KindMode::Modifiers,
-            source: None,
+            source: Some(waystone),
             target_kind: None,
             destinations: Vec::new(),
             offset: 0,
             search: String::new(),
             focused: false,
-            edit_pos_raw: 0,
-            edit_pos: None,
-            edit_uuid: 0,
-            edit_name: String::new(),
-            edit_visibility: 0,
+            edit_pos,
+            edit_uuid,
+            edit_name,
+            edit_visibility,
             visibility_options: Vec::new(),
             modifier_count: 0,
             error_msg: None,
@@ -303,13 +311,12 @@ impl State {
             active_group: None,
             player_dimension: String::new(),
             player_position: [0.0; 3],
-        }
+        })
     }
 
     pub(super) fn decode_edit(extra: &[u8]) -> Result<Self> {
         let mut reader = Reader::new(extra);
-        let edit_pos_raw = reader.i64()?;
-        let edit_pos = Some(unpack_block_pos(edit_pos_raw));
+        let edit_pos = Some(unpack_block_pos(reader.i64()?));
         let dest = Destination::read(&mut reader)?;
         let modifier_count = reader.i32()?;
         let error_msg = reader.bool()?.then(|| read_name(&mut reader)).transpose()?;
@@ -321,19 +328,23 @@ impl State {
         if reader.remaining() != 0 {
             return Err(Error::new("trailing Waystones edit data"));
         }
+        // WaystoneEditScreen.init focuses the name field only when canEdit and it is empty.
+        let focused = error_msg.is_none() && dest.name.is_empty();
+        let edit_uuid = dest.id;
+        let edit_name = dest.name.clone();
+        let edit_visibility = dest.visibility;
         Ok(Self {
             mode: KindMode::Edit,
-            source: None,
+            source: Some(dest),
             target_kind: None,
             destinations: Vec::new(),
             offset: 0,
             search: String::new(),
-            focused: error_msg.is_none(),
-            edit_pos_raw,
+            focused,
             edit_pos,
-            edit_uuid: dest.id,
-            edit_name: dest.name,
-            edit_visibility: dest.visibility,
+            edit_uuid,
+            edit_name,
+            edit_visibility,
             visibility_options,
             modifier_count,
             error_msg,
@@ -373,7 +384,6 @@ impl State {
             offset: 0,
             search: String::new(),
             focused: false,
-            edit_pos_raw: 0,
             edit_pos: None,
             edit_uuid: 0,
             edit_name: String::new(),
@@ -602,8 +612,21 @@ impl State {
         self.focused
     }
 
+    /// WaystoneEditMenu.canEdit(): the server sent no error.
+    fn can_edit(&self) -> bool {
+        self.error_msg.is_none()
+    }
+
+    /// WaystoneEditScreen.init: visibilityButton.active = canEdit && options.size() > 1.
+    fn visibility_active(&self) -> bool {
+        self.can_edit() && self.visibility_options.len() > 1
+    }
+
     pub(super) fn push_search(&mut self, text: &str) {
         if self.mode == KindMode::Edit {
+            if !self.can_edit() {
+                return;
+            }
             let remaining = 128_usize.saturating_sub(self.edit_name.chars().count());
             self.edit_name.extend(
                 text.chars()
@@ -623,6 +646,8 @@ impl State {
 
     pub(super) fn key(&mut self, key: KeyCode) -> bool {
         if self.mode == KindMode::Edit {
+            // WaystoneEditScreen.keyPressed returns true for every key while the name field
+            // is focused; Escape still closes the screen.
             match key {
                 KeyCode::Backspace => {
                     self.edit_name.pop();
@@ -632,7 +657,7 @@ impl State {
                     self.focused = false;
                     return false;
                 }
-                _ => return false,
+                _ => {}
             }
             return true;
         }
@@ -656,11 +681,17 @@ impl State {
             return Click::Ignored;
         }
         if self.mode == KindMode::Edit {
+            let can_edit = self.can_edit();
+            // WaystoneEditScreen.mouseClicked: right-click on the name field clears it.
+            if button == 1 && can_edit && contains(EDIT_NAME, point) {
+                self.edit_name.clear();
+                return Click::Consumed;
+            }
             if button != 0 {
                 return Click::Consumed;
             }
-            self.focused = contains(EDIT_NAME, point) && self.error_msg.is_none();
-            if contains(EDIT_VISIBILITY, point) && !self.visibility_options.is_empty() {
+            self.focused = contains(EDIT_NAME, point) && can_edit;
+            if contains(EDIT_VISIBILITY, point) && self.visibility_active() {
                 let idx = self
                     .visibility_options
                     .iter()
@@ -669,16 +700,20 @@ impl State {
                 self.edit_visibility = self.visibility_options[idx];
                 return Click::Consumed;
             }
-            if contains(EDIT_SAVE, point) && self.error_msg.is_none() {
+            if contains(EDIT_SAVE, point) && can_edit {
                 let mut w = Writer::new();
                 w.uuid(self.edit_uuid);
                 w.string(&self.edit_name);
                 w.varint(self.edit_visibility);
                 return Click::Send("waystones:edit_waystone", w.data);
             }
-            if contains(EDIT_MODIFIERS, point) {
+            // The modifier button is active only when canEdit and requests Waystone.getPos().
+            if contains(EDIT_MODIFIERS, point)
+                && can_edit
+                && let Some(waystone) = &self.source
+            {
                 let mut w = Writer::new();
-                w.i64(self.edit_pos_raw);
+                w.i64(pack_block_pos(waystone.position));
                 return Click::Send("waystones:request_manage_waystone_modifiers", w.data);
             }
             return Click::Consumed;
@@ -783,28 +818,28 @@ impl State {
                     Kind::Field,
                     "Name".into(),
                     EDIT_NAME,
-                    self.error_msg.is_none(),
+                    self.can_edit(),
                 ),
                 node(
                     "waystones-edit-visibility".into(),
                     Kind::Button,
                     format!("Visibility ({})", self.edit_visibility),
                     EDIT_VISIBILITY,
-                    !self.visibility_options.is_empty(),
+                    self.visibility_active(),
                 ),
                 node(
                     "waystones-edit-save".into(),
                     Kind::Button,
                     "Save".into(),
                     EDIT_SAVE,
-                    self.error_msg.is_none(),
+                    self.can_edit(),
                 ),
                 node(
                     "waystones-edit-modifiers".into(),
                     Kind::Button,
                     "Modifiers".into(),
                     EDIT_MODIFIERS,
-                    true,
+                    self.can_edit(),
                 ),
             ];
         }
@@ -934,10 +969,10 @@ impl State {
                 batch,
                 EDIT_VISIBILITY,
                 &format!("Visibility: {}", self.edit_visibility),
-                !self.visibility_options.is_empty(),
+                self.visibility_active(),
             );
-            button(batch, EDIT_SAVE, "Save", self.error_msg.is_none());
-            button(batch, EDIT_MODIFIERS, "Modifiers", true);
+            button(batch, EDIT_SAVE, "Save", self.can_edit());
+            button(batch, EDIT_MODIFIERS, "Modifiers", self.can_edit());
             if let Some(err) = &self.error_msg {
                 text(batch, err, [8.0, 136.0, w - 16.0, 12.0], 0xffaa2020);
             }
@@ -1039,7 +1074,7 @@ pub(super) fn fixture_extra(id: &str) -> Option<Vec<u8>> {
     if id == EDIT_ID {
         Some(tests::fixture_edit())
     } else if id == MODIFIERS_ID {
-        Some(Vec::new())
+        Some(tests::fixture_modifiers())
     } else if IDS.contains(&id) {
         let mut extra = Writer::new();
         extra.bool(false);
@@ -1055,7 +1090,6 @@ pub(super) fn fixture_extra(id: &str) -> Option<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use horizon_protocol::buf::pack_block_pos;
     use horizon_world::nbt::Tag;
 
     fn fixture_destination(
@@ -1163,16 +1197,30 @@ mod tests {
         assert_eq!(state.visible().next().unwrap().id, 1);
     }
 
-    pub(super) fn fixture_edit() -> Vec<u8> {
+    fn edit_extra(name: &str, error: Option<&str>, options: &[i32]) -> Vec<u8> {
         let mut edit_extra = Writer::new();
         edit_extra.i64(pack_block_pos([12, 70, -8]));
-        fixture_destination(&mut edit_extra, 0xABCD, "Spawn", None, false);
+        fixture_destination(&mut edit_extra, 0xABCD, name, None, false);
         edit_extra.i32(2);
-        edit_extra.bool(false);
-        edit_extra.varint(2);
-        edit_extra.varint(0);
-        edit_extra.varint(2);
+        edit_extra.bool(error.is_some());
+        if let Some(error) = error {
+            edit_extra.nbt(&Tag::String(error.into()));
+        }
+        edit_extra.varint(options.len() as i32);
+        for &option in options {
+            edit_extra.varint(option);
+        }
         edit_extra.data
+    }
+
+    pub(super) fn fixture_edit() -> Vec<u8> {
+        edit_extra("Spawn", None, &[0, 2])
+    }
+
+    pub(super) fn fixture_modifiers() -> Vec<u8> {
+        let mut extra = Writer::new();
+        fixture_destination(&mut extra, 0xBEEF, "Mine", None, false);
+        extra.data
     }
 
     #[test]
@@ -1226,7 +1274,8 @@ mod tests {
         assert!(edit.payload(SORTING_INDEX_CHANNEL, &[0, 0, 1]).is_err());
 
         // Modifiers menu slots
-        let mods = super::super::Menu::open(MODIFIERS_ID, None, &[], None).unwrap();
+        let mods =
+            super::super::Menu::open(MODIFIERS_ID, None, &fixture_modifiers(), None).unwrap();
         assert_eq!(mods.slot_count(), MODIFIER_SLOTS);
         assert!(!mods.hides_inventory());
         assert_eq!(mods.incoming_slot(MODIFIERS_ID, 0), Some(300));
@@ -1325,5 +1374,138 @@ mod tests {
             .unwrap();
         state.set_globals(&globals);
         assert!(state.cooldown_text().contains("custom_rule"));
+    }
+
+    fn at([x, y, _, _]: [f32; 4]) -> (f32, f32) {
+        (x + 2.0, y + 2.0)
+    }
+
+    #[test]
+    fn edit_screen_follows_java_focus_clear_visibility_and_modifier_rules() {
+        // WaystoneEditScreen.init: setInitialFocus(nameField) only when canEdit and the
+        // name is empty.
+        let mut edit = State::open(EDIT_ID, &fixture_edit()).unwrap();
+        assert!(!edit.focused);
+        assert!(
+            State::open(EDIT_ID, &edit_extra("", None, &[0, 2]))
+                .unwrap()
+                .focused
+        );
+        assert!(
+            !State::open(EDIT_ID, &edit_extra("", Some("Not yours"), &[0, 2]))
+                .unwrap()
+                .focused
+        );
+        // mouseClicked: a right-click over the name field clears it without moving focus.
+        assert!(matches!(edit.click(at(EDIT_NAME), 1), Click::Consumed));
+        assert_eq!(edit.edit_name, "");
+        assert!(!edit.focused);
+        edit.push_search("Town");
+        // WaystoneVisbilityButton.onPress: options[(indexOf(current) + 1) % size], where an
+        // unknown current value (indexOf = -1) picks options[0].
+        assert_eq!(edit.edit_visibility, 1);
+        for expected in [0, 2, 0] {
+            assert!(matches!(
+                edit.click(at(EDIT_VISIBILITY), 0),
+                Click::Consumed
+            ));
+            assert_eq!(edit.edit_visibility, expected);
+        }
+        // keyPressed returns true for every key while the field is focused.
+        edit.click(at(EDIT_NAME), 0);
+        assert!(edit.focused);
+        assert!(edit.key(KeyCode::KeyE));
+        assert!(!edit.key(KeyCode::Escape));
+        // EditWaystoneMessage.encode: writeUUID, writeUtf(name), writeEnum(visibility).
+        let Click::Send(channel, bytes) = edit.click(at(EDIT_SAVE), 0) else {
+            panic!("expected edit_waystone");
+        };
+        assert_eq!(channel, "waystones:edit_waystone");
+        let mut r = Reader::new(&bytes);
+        assert_eq!(r.uuid().unwrap(), 0xABCD);
+        assert_eq!(r.string(128).unwrap(), "Town");
+        assert_eq!(r.varint().unwrap(), 0);
+        assert_eq!(r.remaining(), 0);
+        // The modifier button sends RequestManageWaystoneModifiersMessage(
+        // waystone.getPos()), the waystone's own position, not the menu BlockPos.
+        let Click::Send(channel, bytes) = edit.click(at(EDIT_MODIFIERS), 0) else {
+            panic!("expected request_manage_waystone_modifiers");
+        };
+        assert_eq!(channel, "waystones:request_manage_waystone_modifiers");
+        let mut r = Reader::new(&bytes);
+        let requested = r.i64().unwrap();
+        assert_eq!(r.remaining(), 0);
+        assert_eq!(requested, pack_block_pos([0, 0, 0]));
+        assert_ne!(requested, pack_block_pos([12, 70, -8]));
+    }
+
+    #[test]
+    fn edit_screen_locks_every_control_when_the_server_sent_an_error() {
+        // canEdit() is error == null: the name field is not editable and the visibility
+        // and modifier buttons are inactive.
+        let mut locked =
+            State::open(EDIT_ID, &edit_extra("Spawn", Some("Not yours"), &[0, 2])).unwrap();
+        assert!(matches!(locked.click(at(EDIT_NAME), 0), Click::Consumed));
+        assert!(!locked.focused);
+        locked.click(at(EDIT_NAME), 1);
+        locked.push_search("X");
+        assert_eq!(locked.edit_name, "Spawn");
+        locked.click(at(EDIT_VISIBILITY), 0);
+        assert_eq!(locked.edit_visibility, 1);
+        assert!(matches!(locked.click(at(EDIT_SAVE), 0), Click::Consumed));
+        assert!(matches!(
+            locked.click(at(EDIT_MODIFIERS), 0),
+            Click::Consumed
+        ));
+        let enabled: Vec<bool> = locked.nodes((0.0, 0.0)).iter().map(|n| n.enabled).collect();
+        assert_eq!(enabled, [false, false, false, false]);
+        // With a single visibility option the button stays inactive even when canEdit.
+        let mut single = State::open(EDIT_ID, &edit_extra("Spawn", None, &[2])).unwrap();
+        single.click(at(EDIT_VISIBILITY), 0);
+        assert_eq!(single.edit_visibility, 1);
+        let enabled: Vec<bool> = single.nodes((0.0, 0.0)).iter().map(|n| n.enabled).collect();
+        assert_eq!(enabled, [true, false, true, true]);
+    }
+
+    #[test]
+    fn modifier_menu_decodes_personalized_waystone_and_uses_java_slot_layout() {
+        // ModMenus: the modifier menu's extra data is PersonalizedWaystoneImpl.STREAM_CODEC,
+        // the same codec as the edit menu's waystone.
+        let extra = fixture_modifiers();
+        let mut mods = State::open(MODIFIERS_ID, &extra).unwrap();
+        assert_eq!(mods.mode, KindMode::Modifiers);
+        assert_eq!(mods.edit_uuid, 0xBEEF);
+        assert_eq!(mods.edit_name, "Mine");
+        assert_eq!(mods.edit_pos, Some([0, 0, 0]));
+        assert!(State::open(MODIFIERS_ID, &[]).is_err());
+        assert!(State::open(MODIFIERS_ID, &extra[..extra.len() - 1]).is_err());
+        let mut trailing = extra.clone();
+        trailing.push(0);
+        assert!(State::open(MODIFIERS_ID, &trailing).is_err());
+        // WaystoneModifierScreen: imageHeight 196.
+        assert_eq!(mods.size(), (176.0, 196.0));
+        // WaystoneModifierMenu: five WaystoneModifierSlots, then main rows at 104 + r * 18
+        // and the hotbar at 162.
+        let own: Vec<_> = (0..MODIFIER_SLOTS)
+            .map(|wire| mods.slot_position(mods.incoming_slot(wire).unwrap()))
+            .collect();
+        assert_eq!(
+            own,
+            [
+                Some((80.0, 45.0)),
+                Some((80.0, 17.0)),
+                Some((108.0, 45.0)),
+                Some((80.0, 73.0)),
+                Some((52.0, 45.0)),
+            ]
+        );
+        assert_eq!(mods.incoming_slot(5), Some(9));
+        assert_eq!(mods.slot_position(9), Some((8.0, 104.0)));
+        assert_eq!(mods.incoming_slot(31), Some(35));
+        assert_eq!(mods.slot_position(35), Some((152.0, 140.0)));
+        assert_eq!(mods.incoming_slot(32), Some(0));
+        assert_eq!(mods.slot_position(0), Some((8.0, 162.0)));
+        assert_eq!(mods.incoming_slot(41), None);
+        assert!(matches!(mods.click((81.0, 46.0), 0), Click::Ignored));
     }
 }

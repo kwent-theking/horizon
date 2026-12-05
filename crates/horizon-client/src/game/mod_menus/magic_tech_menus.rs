@@ -541,6 +541,8 @@ impl Variant {
     pub(super) fn size(self) -> (f32, f32) {
         match self {
             Self::ApothSalvage => (176.0, 174.0),
+            Self::ApothGemCutting => (176.0, 180.0),
+            Self::ApothAugmenting => (360.0, 222.0),
             Self::ApothGemCase | Self::ApothLibrary => (360.0, 230.0),
             Self::SuppNoticeBoard => (360.0, 240.0),
             Self::MahouMysticCode => (176.0, 133.0),
@@ -549,13 +551,11 @@ impl Variant {
             Self::SuppCannon => (336.0, 200.0),
             Self::SolsAsterTable => (360.0, 272.0),
             Self::IronsInscription | Self::IronsScrollForge | Self::IronsTransmog => (360.0, 240.0),
-            Self::ApothEnchanting | Self::ApothRavenEnchanting | Self::ApothAugmenting => {
-                (360.0, 240.0)
-            }
+            Self::ApothEnchanting | Self::ApothRavenEnchanting => (360.0, 240.0),
             Self::IfConveyor | Self::IfTransporter => (360.0, 240.0),
             Self::PipezExtract => (360.0, 240.0),
             Self::PipezFilter => (360.0, 222.0),
-            Self::ChippedWorkbench => (360.0, 248.0),
+            Self::ChippedWorkbench => (360.0, 256.0),
             _ => (176.0, 166.0),
         }
     }
@@ -1458,6 +1458,8 @@ impl State {
             let (_, h) = self.variant.size();
             let (px, my, hy) = match self.variant {
                 Variant::ApothAugmenting => (8.0, 140.0, 198.0),
+                Variant::SuppNoticeBoard | Variant::IronsInscription => (8.0, 84.0, 142.0),
+                Variant::IronsScrollForge => (29.0, 84.0, 142.0),
                 Variant::SuppRedMerchant => (108.0, 84.0, 142.0),
                 Variant::SolsAsterTable => (154.0, 184.0, 242.0),
                 Variant::ChippedWorkbench => (86.0, 167.0, 225.0),
@@ -1481,6 +1483,22 @@ impl State {
                 .get(own)
                 .copied(),
             Variant::ApothAugmenting => [(16.0, 16.0), (16.0, 41.0)].get(own).copied(),
+            Variant::ApothGemCutting => {
+                [(62.0, 45.0), (62.0, 12.0), (33.0, 64.0), (90.0, 64.0)]
+                    .get(own)
+                    .copied()
+            }
+            Variant::ApothSalvage => {
+                let (left, columns, index) = if own < 12 {
+                    (17.0, 4, own)
+                } else {
+                    (124.0, 2, own - 12)
+                };
+                Some((
+                    left + (index % columns) as f32 * 19.0,
+                    17.0 + (index / columns) as f32 * 19.0,
+                ))
+            }
             Variant::ApothLibrary => [(142.0, 77.0), (142.0, 106.0), (142.0, 18.0)]
                 .get(own)
                 .copied(),
@@ -1968,35 +1986,36 @@ impl State {
 
     fn button_rect(&self, idx: usize) -> [f32; 4] {
         let (w, _) = self.variant.size();
+        if self.variant == Variant::SuppTrappedPresent {
+            // TrappedPresentScreen.init: PackButton at (leftPos + 60 + 33, topPos + 33), 22x22.
+            return [93.0, 33.0, 22.0, 22.0];
+        }
         if self.variant == Variant::ApothGemCase {
             return [182.0, 132.0 + idx as f32 * 12.0, 170.0, 11.0];
         }
         if self.variant == Variant::MahouMysticCode {
             return [8.0 + idx as f32 * 54.0, 38.0, 52.0, 12.0];
         }
-        if matches!(
-            self.variant,
-            Variant::ApothAugmenting
-                | Variant::ApothLibrary
-                | Variant::ApothGemCase
-                | Variant::SuppNoticeBoard
-        ) {
+        match self.variant {
+            Variant::ApothSalvage => return [106.0, 74.0, 62.0, 15.0],
+            Variant::ApothGemCutting => return [104.0, 39.0, 64.0, 15.0],
+            Variant::SuppNoticeBoard => {
+                return [
+                    182.0 + (idx % 2) as f32 * 86.0,
+                    30.0 + (idx / 2) as f32 * 15.0,
+                    84.0,
+                    13.0,
+                ];
+            }
+            Variant::IronsInscription => return [65.0, 25.0 + idx as f32 * 18.0, 78.0, 15.0],
+            Variant::IronsScrollForge => return [85.0, 45.0 + idx as f32 * 18.0, 78.0, 15.0],
+            _ => {}
+        }
+        if matches!(self.variant, Variant::ApothAugmenting | Variant::ApothLibrary) {
             return [8.0, 62.0 + idx as f32 * 12.0, 124.0, 11.0];
         }
-        if matches!(
-            self.variant,
-            Variant::IronsInscription | Variant::IronsScrollForge | Variant::IronsTransmog
-        ) {
-            return [
-                if self.variant == Variant::IronsTransmog {
-                    50.0
-                } else {
-                    8.0
-                },
-                72.0 + idx as f32 * 18.0,
-                112.0,
-                15.0,
-            ];
+        if self.variant == Variant::IronsTransmog {
+            return [50.0, 72.0 + idx as f32 * 18.0, 112.0, 15.0];
         }
         if self.variant == Variant::SolsAsterTable {
             return [
@@ -2007,7 +2026,7 @@ impl State {
             ];
         }
         if self.variant == Variant::ChippedWorkbench {
-            return [8.0, 18.0 + idx as f32 * 18.0, 104.0, 15.0];
+            return [260.0, 18.0 + idx as f32 * 18.0, 96.0, 15.0];
         }
         if self.variant == Variant::PipezExtract {
             return [70.0, 18.0 + idx as f32 * 17.0, 104.0, 15.0];
@@ -2789,9 +2808,12 @@ impl State {
         (ox, oy): (f32, f32),
         title: &str,
         cursor: (f32, f32),
+        background_drawn: bool,
     ) {
         let (w, h) = self.variant.size();
-        recessed_panel(batch, atlas, [ox, oy, w, h], 0xffc6c6c6);
+        if !background_drawn {
+            recessed_panel(batch, atlas, [ox, oy, w, h], 0xffc6c6c6);
+        }
         let heading = if title.is_empty() {
             self.variant.id()
         } else {
@@ -2816,7 +2838,7 @@ impl State {
                     atlas,
                     text,
                     ox + 182.0,
-                    oy + 32.0 + line as f32 * 12.0,
+                    oy + 64.0 + line as f32 * 10.0,
                     0xff202020,
                     false,
                 );
@@ -4316,5 +4338,84 @@ mod tests {
         );
         assert_eq!(globals.item_category("minecraft:stick"), None);
         assert_eq!(globals.revision(), 0);
+    }
+
+    fn moonlight_entity_target(entity: i32) -> Vec<u8> {
+        let mut w = Writer::new();
+        w.bool(false);
+        w.varint(entity);
+        w.data
+    }
+
+    #[test]
+    fn supplementaries_present_maps_its_delegating_slot_before_the_player_rows() {
+        // PresentContainerMenu: DelegatingSlot at getSlotX/getSlotY = (17, 20), then three
+        // rows at (8 + c * 18, 84 + r * 18) and the hotbar at y 142.
+        let extra = extra_for(Variant::SuppPresent);
+        let state = State::open("supplementaries:present", &extra)
+            .unwrap()
+            .unwrap();
+        assert_eq!(state.wire_slot_count(), 37);
+        assert_eq!(state.incoming_slot(0), Some(300));
+        assert_eq!(state.slot_position(300), Some((17.0, 20.0)));
+        assert_eq!(state.incoming_slot(1), Some(9));
+        assert_eq!(state.slot_position(9), Some((8.0, 84.0)));
+        assert_eq!(state.incoming_slot(27), Some(35));
+        assert_eq!(state.slot_position(35), Some((152.0, 120.0)));
+        assert_eq!(state.incoming_slot(28), Some(0));
+        assert_eq!(state.slot_position(0), Some((8.0, 142.0)));
+        assert_eq!(state.incoming_slot(37), None);
+        // The FriendlyByteBuf constructor reads one TileOrEntityTarget and nothing else.
+        assert_eq!(state.pos_raw, Some(pack_block_pos([2, 65, 2])));
+        let entity = State::open("supplementaries:present", &moonlight_entity_target(77))
+            .unwrap()
+            .unwrap();
+        assert_eq!(entity.target_entity, Some(77));
+        assert_eq!(entity.pos_raw, None);
+        let mut trailing = extra.clone();
+        trailing.push(0);
+        assert!(
+            State::open("supplementaries:present", &trailing)
+                .unwrap()
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn supplementaries_trapped_present_pack_button_sends_tile_pos_and_packed_flag() {
+        // TrappedPresentContainerMenu: slot at (62, 36), then the standard player rows.
+        let mut state = State::open(
+            "supplementaries:trapped_present",
+            &extra_for(Variant::SuppTrappedPresent),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(state.incoming_slot(0), Some(300));
+        assert_eq!(state.slot_position(300), Some((62.0, 36.0)));
+        assert_eq!(state.incoming_slot(1), Some(9));
+        assert_eq!(state.slot_position(9), Some((8.0, 84.0)));
+        assert_eq!(state.incoming_slot(36), Some(8));
+        assert_eq!(state.slot_position(8), Some((152.0, 142.0)));
+        assert_eq!(state.incoming_slot(37), None);
+        // TrappedPresentScreen: the 22x22 PackButton sits at (93, 33); packing sends
+        // ServerBoundSetTrappedPresentPacket(tile.getBlockPos(), true), written as
+        // writeBlockPos then writeBoolean.
+        assert_eq!(state.button_rect(0), [93.0, 33.0, 22.0, 22.0]);
+        let Action::Send(channel, bytes) = state.click((94.0, 34.0), 0, 1) else {
+            panic!("expected the trapped present pack packet");
+        };
+        assert_eq!(channel, SUPP_SET_TRAPPED_CHANNEL);
+        let mut r = Reader::new(&bytes);
+        assert_eq!(r.i64().unwrap(), pack_block_pos([2, 65, 2]));
+        assert!(r.bool().unwrap());
+        assert_eq!(r.remaining(), 0);
+        // The packet needs a block position; an entity target has none to send.
+        let mut entity = State::open(
+            "supplementaries:trapped_present",
+            &moonlight_entity_target(5),
+        )
+        .unwrap()
+        .unwrap();
+        assert!(matches!(entity.click((94.0, 34.0), 0, 1), Action::Ignored));
     }
 }

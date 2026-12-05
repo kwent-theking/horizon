@@ -1734,8 +1734,11 @@ impl State {
         title: &str,
         cursor: (f32, f32),
         _translate: impl Fn(&str, &str) -> String,
+        background_drawn: bool,
     ) {
-        recessed_panel(batch, atlas, [ox, oy, self.width, self.height], 0xffc6c6c6);
+        if !background_drawn {
+            recessed_panel(batch, atlas, [ox, oy, self.width, self.height], 0xffc6c6c6);
+        }
         let heading = if title.is_empty() {
             self.spec.id
         } else {
@@ -1752,17 +1755,6 @@ impl State {
             };
             recessed_panel(batch, atlas, [ox + x, oy + y, w, h], fill);
             batch.text(atlas, label, ox + x + 4.0, oy + y + 3.0, 0xff202020, false);
-        }
-        if !self.data.is_empty() {
-            let summary = format!("data[0]={}", self.data[0]);
-            batch.text(
-                atlas,
-                &summary,
-                ox + 8.0,
-                oy + self.height - 12.0,
-                0xff606060,
-                false,
-            );
         }
         if self.spec.extra == ExtraCodec::TitaniumLocator {
             for node in self.nodes((ox, oy)) {
@@ -2111,5 +2103,72 @@ mod tests {
                 .unwrap()
                 .is_err()
         );
+    }
+
+    #[test]
+    fn supplementaries_safe_uses_the_vanilla_shulker_box_layout() {
+        // SafeContainerMenu extends net.minecraft.world.inventory.ShulkerBoxMenu (crn in the
+        // 1.21.1 client jar): 27 slots at (8 + c * 18, 18 + r * 18), then main rows at
+        // 84 + r * 18 and the hotbar at y 142.
+        let safe = State::open(
+            "supplementaries:safe",
+            &extra_for(ExtraCodec::MoonlightTarget),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(safe.size(), (176.0, 166.0));
+        assert_eq!(safe.wire_slot_count(), 63);
+        assert_eq!(safe.incoming_slot(0), Some(300));
+        assert_eq!(safe.slot_position(300), Some((8.0, 18.0)));
+        assert_eq!(safe.incoming_slot(26), Some(326));
+        assert_eq!(safe.slot_position(326), Some((152.0, 54.0)));
+        assert_eq!(safe.incoming_slot(27), Some(9));
+        assert_eq!(safe.slot_position(9), Some((8.0, 84.0)));
+        assert_eq!(safe.incoming_slot(53), Some(35));
+        assert_eq!(safe.slot_position(35), Some((152.0, 120.0)));
+        assert_eq!(safe.incoming_slot(54), Some(0));
+        assert_eq!(safe.slot_position(0), Some((8.0, 142.0)));
+        assert_eq!(safe.incoming_slot(63), None);
+        assert_eq!(safe.outgoing_slot(326), Some(26));
+        // SafeContainerMenu(int, Inventory, FriendlyByteBuf) reads one TileOrEntityTarget.
+        assert_eq!(safe.context_target(), Some([7, 80, 9]));
+        let mut entity = Writer::new();
+        entity.bool(false);
+        entity.varint(12);
+        let by_entity = State::open("supplementaries:safe", &entity.data)
+            .unwrap()
+            .unwrap();
+        assert_eq!(by_entity.target_entity, Some(12));
+        assert_eq!(by_entity.context_target(), None);
+        entity.u8(0);
+        assert!(
+            State::open("supplementaries:safe", &entity.data)
+                .unwrap()
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn supplementaries_pulley_ignores_its_buffer_and_maps_the_single_rope_slot() {
+        // PulleyContainerMenu(int, Inventory, FriendlyByteBuf) ignores the buffer and adds
+        // one slot at (79, 39), then main rows at 84 + r * 18 and the hotbar at y 142.
+        for extra in [Vec::new(), vec![1_u8, 2, 3]] {
+            let pulley = State::open("supplementaries:pulley_block", &extra)
+                .unwrap()
+                .unwrap();
+            assert_eq!(pulley.context_target(), None);
+            assert_eq!(pulley.wire_slot_count(), 37);
+            assert_eq!(pulley.incoming_slot(0), Some(300));
+            assert_eq!(pulley.slot_position(300), Some((79.0, 39.0)));
+            assert_eq!(pulley.slot_position(301), None);
+            assert_eq!(pulley.incoming_slot(1), Some(9));
+            assert_eq!(pulley.slot_position(9), Some((8.0, 84.0)));
+            assert_eq!(pulley.incoming_slot(28), Some(0));
+            assert_eq!(pulley.slot_position(0), Some((8.0, 142.0)));
+            assert_eq!(pulley.incoming_slot(36), Some(8));
+            assert_eq!(pulley.slot_position(8), Some((152.0, 142.0)));
+            assert_eq!(pulley.incoming_slot(37), None);
+            assert_eq!(pulley.outgoing_slot(300), Some(0));
+        }
     }
 }

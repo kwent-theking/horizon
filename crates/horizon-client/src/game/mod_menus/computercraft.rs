@@ -914,9 +914,12 @@ impl State {
         (ox, oy): (f32, f32),
         title: &str,
         cursor: (f32, f32),
+        background_drawn: bool,
     ) {
-        let (w, h) = self.variant.size();
-        recessed_panel(batch, atlas, [ox, oy, w, h], 0xffc6c6c6);
+        if !background_drawn {
+            let (w, h) = self.variant.size();
+            recessed_panel(batch, atlas, [ox, oy, w, h], 0xffc6c6c6);
+        }
         let heading = if self.variant == Variant::Printout && !self.document_title.is_empty() {
             &self.document_title
         } else if title.is_empty() {

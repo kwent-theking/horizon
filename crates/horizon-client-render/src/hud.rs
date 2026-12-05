@@ -825,7 +825,7 @@ impl HudAtlas {
             dumped_tree,
             max_mod_side,
         ))?;
-        horizon_world::resource_cache::Cache::for_tree(root, "hud-atlas-v4", &identity)
+        horizon_world::resource_cache::Cache::for_tree(root, "hud-atlas-v5", &identity)
     }
 
     fn downscale_rect(pixels: &[u8], w: u32, h: u32, nw: u32, nh: u32) -> Vec<u8> {
@@ -864,6 +864,23 @@ impl HudAtlas {
                 [
                     "farmersdelight/textures/gui/cooking_pot.png",
                     "farmersdelight/textures/item/empty_container_slot_bowl.png",
+                    "ae2/textures/guis/cellworkbench.png",
+                    "ae2/textures/guis/interface.png",
+                    "ae2/textures/guis/pattern_provider.png",
+                    "aether/textures/gui/menu/altar.png",
+                    "aether/textures/gui/menu/freezer.png",
+                    "aether/textures/gui/menu/incubator.png",
+                    "apotheosis/textures/gui/augmenting.png",
+                    "apotheosis/textures/gui/gem_cutting.png",
+                    "apotheosis/textures/gui/salvage.png",
+                    "apothic_enchanting/textures/gui/library.png",
+                    "chipped/textures/gui/container/workbench.png",
+                    "computercraft/textures/gui/disk_drive.png",
+                    "computercraft/textures/gui/printer.png",
+                    "irons_spellbooks/textures/gui/inscription_table.png",
+                    "irons_spellbooks/textures/gui/scroll_forge.png",
+                    "supplementaries/textures/gui/notice_board_gui.png",
+                    "supplementaries/textures/gui/pulley_block_gui.png",
                     "ae2/textures/guis/terminal.png",
                     "ae2/textures/guis/states.png",
                     "ae2/textures/guis/drive.png",
