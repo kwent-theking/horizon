@@ -421,7 +421,7 @@ impl State {
                         id => return Err(Error::new(format!("unknown AE2 terminal field {id}"))),
                     }
                 }
-                trailing(&fields)?;
+                gui_sync_end(&mut fields)?;
                 self.encoding_mode = mode;
                 self.substitute = substitute;
                 self.substitute_fluids = substitute_fluids;
@@ -1360,6 +1360,15 @@ fn trailing(reader: &Reader<'_>) -> Result<()> {
         return Err(Error::new("trailing bytes in AE2 terminal payload"));
     }
     Ok(())
+}
+
+/// AE2 `DataSynchronization` ends the field stream with `writeVarInt(-1)`, while the reading loop
+/// stops at the first `readShort() == -1`: the last three bytes of that varint follow the short.
+pub(super) fn gui_sync_end(fields: &mut Reader<'_>) -> Result<()> {
+    if fields.remaining() == 3 && fields.bytes(3)? != [0xff_u8, 0xff, 0x0f].as_slice() {
+        return Err(Error::new("malformed AE2 gui sync terminator"));
+    }
+    trailing(fields)
 }
 
 fn namespace(resource: &str) -> &str {

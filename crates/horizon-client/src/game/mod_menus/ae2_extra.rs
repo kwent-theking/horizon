@@ -1272,9 +1272,7 @@ impl State {
                             id => return Err(Error::new(format!("unknown AE2 stock field {id}"))),
                         }
                     }
-                    if fields.remaining() != 0 {
-                        return Err(Error::new("trailing AE2 stock fields"));
-                    }
+                    ae2::gui_sync_end(&mut fields)?;
                     if let Some(amount) = initial.filter(|&amount| amount >= 0)
                         && !self.focused
                     {
@@ -1334,7 +1332,7 @@ impl State {
                         };
                         updates.push((id, value));
                     }
-                    end(&fields)?;
+                    ae2::gui_sync_end(&mut fields)?;
                     for (id, value) in updates {
                         match (self.variant, id, value) {
                             (Variant::CraftConfirm, 1, Field::Long(v)) => {
@@ -1400,7 +1398,7 @@ impl State {
                             _ => return Err(Error::new(format!("unknown AE2 machine field {id}"))),
                         }
                     }
-                    end(&fields)?;
+                    ae2::gui_sync_end(&mut fields)?;
                     self.details.machine_fields = settings;
                     self.details.key_types = key_types;
                     self.details.connected_to = connected_to;
@@ -1914,22 +1912,22 @@ fn machine_settings(variant: Variant) -> &'static [(i16, &'static str)] {
             (6, "scheduling_mode"),
         ],
         Variant::StorageBus => &[
-            (1, "fuzzy_mode"),
-            (3, "access"),
             (4, "storage_filter"),
             (7, "filter_on_extract"),
+            (1, "fuzzy_mode"),
+            (3, "access"),
         ],
         Variant::Interface => &[(1, "fuzzy_mode")],
         Variant::PatternProvider => &[
             (3, "blocking_mode"),
-            (4, "pattern_access_terminal"),
             (5, "lock_crafting_mode"),
+            (4, "pattern_access_terminal"),
         ],
-        Variant::FormationPlane => &[(1, "fuzzy_mode"), (7, "place_block")],
+        Variant::FormationPlane => &[(7, "place_block"), (1, "fuzzy_mode")],
         Variant::StorageLevelEmitter => &[
             (0, "redstone_emitter"),
-            (1, "fuzzy_mode"),
             (5, "craft_via_redstone"),
+            (1, "fuzzy_mode"),
         ],
         Variant::EnergyLevelEmitter => &[(0, "redstone_emitter")],
         _ => &[],
@@ -2612,6 +2610,352 @@ mod tests {
                 .as_ref()
                 .unwrap()
                 .contains("excluded:4")
+        );
+    }
+
+    /// AE2 `DataSynchronization.writeUpdate` for enum fields: `(short id, short ordinal)` pairs
+    /// closed by `writeVarInt(-1)`, wrapped as the byte array of a `GuiDataSyncPacket`.
+    fn gui_sync_update(window: i32, enum_fields: &[(i16, i16)]) -> Vec<u8> {
+        let mut fields = Writer::new();
+        for &(id, ordinal) in enum_fields {
+            fields.i16(id);
+            fields.i16(ordinal);
+        }
+        fields.varint(-1);
+        let mut packet = Writer::new();
+        packet.varint(window);
+        packet.byte_array(&fields.data);
+        packet.data
+    }
+
+    fn read_gui_action(bytes: &[u8]) -> (i32, String, Option<String>) {
+        let mut reader = Reader::new(bytes);
+        let window = reader.varint().unwrap();
+        let action = reader.string(32767).unwrap();
+        let json = reader
+            .bool()
+            .unwrap()
+            .then(|| reader.string(32767).unwrap());
+        assert_eq!(reader.remaining(), 0);
+        (window, action, json)
+    }
+
+    /// Server setting buttons in the screen's `addToLeftToolbar` order: setting name, the
+    /// `@GuiSync` id `loadSettingsFromHost` loads it into, and the label of enum ordinal 1.
+    fn assert_server_settings(variant: Variant, toolbar: &[(&str, i16, &str)], foreign: i16) {
+        let id = variant.id();
+        let mut state = State::open(variant, &open_extra(variant), None).unwrap();
+        let synced: Vec<(i16, i16)> = toolbar.iter().map(|&(_, field, _)| (field, 1)).collect();
+        let update = gui_sync_update(7, &synced);
+        assert!(
+            state
+                .payload(7, "ae2:", &update, |_, _| unreachable!())
+                .unwrap()
+        );
+        let controls = state.configuration_controls();
+        assert_eq!(controls.len(), toolbar.len(), "{id}");
+        for ((name, label, _), &(setting, field, value)) in controls.iter().zip(toolbar) {
+            assert_eq!(*name, setting, "{id}");
+            assert_eq!(
+                state.details.machine_fields.get(&field),
+                Some(&1),
+                "{id} {setting}"
+            );
+            assert_eq!(
+                *label,
+                format!("{}: {value}", setting.replace('_', " ")),
+                "{id}"
+            );
+        }
+        for (setting, _, [x, y, _, _]) in controls {
+            for (button, backwards) in [(0, false), (1, true)] {
+                let Click::Send(channel, bytes) = state.click((x + 1.0, y + 1.0), button, 7) else {
+                    panic!("{id} {setting}: expected a ConfigButtonPacket");
+                };
+                assert_eq!(channel, "ae2:config_button");
+                let mut reader = Reader::new(&bytes);
+                assert_eq!(reader.string(32767).unwrap(), setting);
+                assert_eq!(reader.bool().unwrap(), backwards);
+                assert_eq!(reader.remaining(), 0);
+            }
+        }
+        let before = state.details.machine_fields.clone();
+        let foreign_update = gui_sync_update(7, &[(toolbar[0].1, 2), (foreign, 0)]);
+        let result = state.payload(7, "ae2:", &foreign_update, |_, _| unreachable!());
+        assert!(result.is_err(), "{id} accepted field {foreign}");
+        assert_eq!(state.details.machine_fields, before, "{id}");
+    }
+
+    fn assert_upgrades_then_config(variant: Variant, own_before_player: usize) {
+        let state = State::open(variant, &open_extra(variant), None).unwrap();
+        assert_eq!(state.before_player(), own_before_player, "{}", variant.id());
+        assert_eq!(state.slot_count(), own_before_player, "{}", variant.id());
+        assert_eq!(state.wire_slot_count(), own_before_player + 36);
+        assert_eq!(state.incoming_slot(own_before_player), Some(0));
+    }
+
+    #[test]
+    fn gui_sync_accepts_the_varint_terminator_and_rejects_damaged_tails() {
+        let mut state =
+            State::open(Variant::ImportBus, &open_extra(Variant::ImportBus), None).unwrap();
+        let update = gui_sync_update(2, &[(0, 3)]);
+        assert_eq!(
+            update[update.len() - 5..],
+            [0xff_u8, 0xff, 0xff, 0xff, 0x0f]
+        );
+        assert!(
+            state
+                .payload(2, "ae2:", &update, |_, _| unreachable!())
+                .unwrap()
+        );
+        assert_eq!(state.details.machine_fields.get(&0), Some(&3));
+        let mut damaged = gui_sync_update(2, &[(0, 1)]);
+        *damaged.last_mut().unwrap() = 0x0e;
+        assert!(
+            state
+                .payload(2, "ae2:", &damaged, |_, _| unreachable!())
+                .is_err()
+        );
+        let mut longer = gui_sync_update(2, &[(0, 1)]);
+        longer[1] += 1;
+        longer.push(0);
+        assert!(
+            state
+                .payload(2, "ae2:", &longer, |_, _| unreachable!())
+                .is_err()
+        );
+        assert_eq!(state.details.machine_fields.get(&0), Some(&3));
+
+        let mut pattern = State::open(
+            Variant::PatternTerm,
+            &open_extra(Variant::PatternTerm),
+            None,
+        )
+        .unwrap();
+        let mut fields = Writer::new();
+        fields.i16(97);
+        fields.i16(1);
+        fields.varint(-1);
+        let mut packet = Writer::new();
+        packet.varint(4);
+        packet.byte_array(&fields.data);
+        assert!(
+            pattern
+                .payload(4, "ae2:", &packet.data, |_, _| unreachable!())
+                .unwrap()
+        );
+        assert_eq!(pattern.terminal.as_ref().unwrap().encoding_mode, 1);
+    }
+
+    #[test]
+    fn import_bus_toolbar_and_expandable_config_follow_io_bus_screen() {
+        assert_upgrades_then_config(Variant::ImportBus, 5 + 63);
+        assert_server_settings(
+            Variant::ImportBus,
+            &[
+                ("redstone_controlled", 0, "Low signal"),
+                ("fuzzy_mode", 1, "99%"),
+            ],
+            3,
+        );
+    }
+
+    #[test]
+    fn export_bus_adds_craft_only_and_scheduling_after_redstone_and_fuzzy() {
+        assert_upgrades_then_config(Variant::ExportBus, 5 + 63);
+        assert_server_settings(
+            Variant::ExportBus,
+            &[
+                ("redstone_controlled", 0, "Low signal"),
+                ("fuzzy_mode", 1, "99%"),
+                ("craft_only", 5, "No"),
+                ("scheduling_mode", 6, "Round robin"),
+            ],
+            3,
+        );
+    }
+
+    #[test]
+    fn storage_bus_toolbar_follows_storage_bus_screen_order() {
+        assert_upgrades_then_config(Variant::StorageBus, 5 + 63);
+        assert_server_settings(
+            Variant::StorageBus,
+            &[
+                ("storage_filter", 4, "Extractable"),
+                ("filter_on_extract", 7, "No"),
+                ("fuzzy_mode", 1, "99%"),
+                ("access", 3, "Read"),
+            ],
+            2,
+        );
+    }
+
+    #[test]
+    fn formation_plane_places_block_toggle_before_fuzzy_mode() {
+        assert_upgrades_then_config(Variant::FormationPlane, 5 + 63);
+        assert_server_settings(
+            Variant::FormationPlane,
+            &[("place_block", 7, "No"), ("fuzzy_mode", 1, "99%")],
+            3,
+        );
+    }
+
+    #[test]
+    fn storage_level_emitter_syncs_redstone_crafting_and_fuzzy_in_screen_order() {
+        assert_upgrades_then_config(Variant::StorageLevelEmitter, 1 + 1);
+        assert_server_settings(
+            Variant::StorageLevelEmitter,
+            &[
+                ("redstone_emitter", 0, "Low signal"),
+                ("craft_via_redstone", 5, "No"),
+                ("fuzzy_mode", 1, "99%"),
+            ],
+            7,
+        );
+        let mut state = State::open(
+            Variant::StorageLevelEmitter,
+            &open_extra(Variant::StorageLevelEmitter),
+            None,
+        )
+        .unwrap();
+        let [x, y, _, _] = state.button_rect(0);
+        let Click::Send(channel, bytes) = state.click((x + 1.0, y + 1.0), 0, 6) else {
+            panic!("expected setReportingValue");
+        };
+        assert_eq!(channel, "ae2:gui_action");
+        let action = read_gui_action(&bytes);
+        assert_eq!(action, (6, "setReportingValue".into(), Some("128".into())));
+    }
+
+    #[test]
+    fn energy_level_emitter_has_only_the_redstone_emitter_setting() {
+        assert_upgrades_then_config(Variant::EnergyLevelEmitter, 0);
+        assert_server_settings(
+            Variant::EnergyLevelEmitter,
+            &[("redstone_emitter", 0, "Low signal")],
+            7,
+        );
+        let mut state = State::open(
+            Variant::EnergyLevelEmitter,
+            &open_extra(Variant::EnergyLevelEmitter),
+            None,
+        )
+        .unwrap();
+        let [x, y, _, _] = state.button_rect(0);
+        let Click::Send(channel, bytes) = state.click((x + 1.0, y + 1.0), 0, 6) else {
+            panic!("expected setReportingValue");
+        };
+        assert_eq!(channel, "ae2:gui_action");
+        let action = read_gui_action(&bytes);
+        assert_eq!(action, (6, "setReportingValue".into(), Some("1024".into())));
+    }
+
+    #[test]
+    fn pattern_provider_keeps_player_first_and_lock_mode_before_access_toggle() {
+        let state = State::open(
+            Variant::PatternProvider,
+            &open_extra(Variant::PatternProvider),
+            None,
+        )
+        .unwrap();
+        // PatternProviderMenu: player inventory, then 9 pattern and 9 return slots.
+        assert_eq!(state.before_player(), 0);
+        assert_eq!(state.slot_count(), 9 + 9);
+        assert_eq!(state.incoming_slot(0), Some(0));
+        assert_eq!(state.incoming_slot(36), Some(300));
+        assert_eq!(state.incoming_slot(53), Some(317));
+        assert_eq!(state.incoming_slot(54), None);
+        assert_server_settings(
+            Variant::PatternProvider,
+            &[
+                ("blocking_mode", 3, "No"),
+                ("lock_crafting_mode", 5, "Until pulse"),
+                ("pattern_access_terminal", 4, "No"),
+            ],
+            0,
+        );
+    }
+
+    #[test]
+    fn interface_keeps_its_upgrade_before_player_and_opens_set_amount_per_config_slot() {
+        let mut state =
+            State::open(Variant::Interface, &open_extra(Variant::Interface), None).unwrap();
+        // InterfaceMenu: one upgrade slot, player inventory, then 9 config and 9 storage slots.
+        assert_eq!(state.before_player(), 1);
+        assert_eq!(state.wire_slot_count(), 1 + 36 + 18);
+        assert_eq!(state.incoming_slot(0), Some(300));
+        assert_eq!(state.incoming_slot(1), Some(0));
+        assert_eq!(state.incoming_slot(37), Some(301));
+        assert_eq!(state.incoming_slot(54), Some(318));
+        assert_eq!(state.incoming_slot(55), None);
+        let update = gui_sync_update(5, &[(0, 0), (1, 1), (5, 1), (6, 0)]);
+        assert!(
+            state
+                .payload(5, "ae2:", &update, |_, _| unreachable!())
+                .unwrap()
+        );
+        let controls = state.configuration_controls();
+        assert_eq!(controls.len(), 10);
+        assert_eq!(controls[0].0, "fuzzy_mode");
+        assert_eq!(controls[0].1, "fuzzy mode: 99%");
+        for (index, (name, _, [x, y, _, _])) in controls.into_iter().enumerate().skip(1) {
+            assert_eq!(name, format!("amount{index}"));
+            let Click::Send(channel, bytes) = state.click((x + 1.0, y + 1.0), 0, 5) else {
+                panic!("expected setAmount for config slot {index}");
+            };
+            assert_eq!(channel, "ae2:gui_action");
+            let action = read_gui_action(&bytes);
+            assert_eq!(
+                action,
+                (5, "setAmount".into(), Some((index - 1).to_string()))
+            );
+        }
+        let foreign = gui_sync_update(5, &[(7, 1)]);
+        assert!(
+            state
+                .payload(5, "ae2:", &foreign, |_, _| unreachable!())
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn cell_workbench_cycles_fuzzy_mode_through_its_client_action() {
+        let mut state = State::open(
+            Variant::CellWorkbench,
+            &open_extra(Variant::CellWorkbench),
+            None,
+        )
+        .unwrap();
+        // CellWorkbenchMenu: cell slot, 8 pre-created upgrade slots, 63 partition slots.
+        assert_eq!(state.before_player(), 1 + 8 + 63);
+        assert_eq!(state.wire_slot_count(), 1 + 8 + 63 + 36);
+        let update = gui_sync_update(3, &[(0, 0), (1, 1), (2, 1), (5, 1), (6, 0)]);
+        assert!(
+            state
+                .payload(3, "ae2:", &update, |_, _| unreachable!())
+                .unwrap()
+        );
+        let controls = state.configuration_controls();
+        let names: Vec<&str> = controls.iter().map(|(name, _, _)| *name).collect();
+        assert_eq!(names, ["fuzzy_mode", "copy_mode"]);
+        assert_eq!(controls[0].1, "fuzzy mode: 99%");
+        assert_eq!(controls[1].1, "copy mode: Keep on remove");
+        let [x, y, _, _] = controls[0].2;
+        for (button, next) in [(0, "\"PERCENT_75\""), (1, "\"IGNORE_ALL\"")] {
+            let Click::Send(channel, bytes) = state.click((x + 1.0, y + 1.0), button, 3) else {
+                panic!("expected setFuzzyMode");
+            };
+            assert_eq!(channel, "ae2:gui_action");
+            let action = read_gui_action(&bytes);
+            assert_eq!(action, (3, "setFuzzyMode".into(), Some(next.into())));
+        }
+        let actions: Vec<&str> = state.action_buttons().iter().map(|(a, _)| *a).collect();
+        assert_eq!(actions, ["partition", "clear", "nextCopyMode"]);
+        let foreign = gui_sync_update(3, &[(3, 1)]);
+        assert!(
+            state
+                .payload(3, "ae2:", &foreign, |_, _| unreachable!())
+                .is_err()
         );
     }
 }
