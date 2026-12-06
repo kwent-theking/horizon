@@ -1248,27 +1248,17 @@ impl Game<'_> {
             Menu::Ae2Extra(_) | Menu::Standard(_) | Menu::Create(_)
                 | Menu::ComputerCraft(_) | Menu::MagicTech(_)
         ) && self.remote_menu_type().is_some_and(|id| {
-            let side = match menu {
-                Menu::MagicTech(state) => state
-                    .side_panel()
-                    .map_or(screen_background::SidePanel::Hidden, screen_background::SidePanel::Rect),
-                _ => screen_background::SidePanel::Remainder,
-            };
-            screen_background::draw(batch, atlas, origin, menu.size(), id, side, || {
+            screen_background::draw(batch, atlas, origin, menu.size(), id, || {
                 self.slots()
                     .into_iter()
                     .filter_map(|slot| menu.slot_position(slot))
             })
         });
-        let inventory_color = match menu {
-            Menu::MagicTech(state) => state.variant.inventory_label_color(),
-            _ => Some(0xff404040),
-        };
         if background_drawn
-            && let Some(color) = inventory_color
+            && !matches!(menu, Menu::MagicTech(_))
             && let Some((x, y)) = menu.slot_position(9)
         {
-            batch.text(atlas, &inventory, ox + x, oy + y - 11.0, color, false);
+            batch.text(atlas, &inventory, ox + x, oy + y - 11.0, 0xff404040, false);
         }
         match menu {
             Menu::Storage(state) => {
@@ -1405,7 +1395,14 @@ impl Game<'_> {
             }
             Menu::Equipment(state) => state.draw(batch, atlas, origin, &title, self.cursor),
             Menu::MagicTech(state) => {
-                state.draw(batch, atlas, origin, &title, self.cursor, background_drawn);
+                state.draw(
+                    batch,
+                    atlas,
+                    origin,
+                    (&title, &inventory),
+                    self.cursor,
+                    background_drawn,
+                );
                 for (stack, x, y) in state.visible_trade_items() {
                     if let Some(item) = self.to_stack(&Some(stack.clone())) {
                         self.draw_item(batch, &item, ox + x, oy + y);

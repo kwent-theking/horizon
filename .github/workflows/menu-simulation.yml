@@ -53,8 +53,13 @@ jobs:
           suites = [
               ("Mod menus", client_bin, "game::mod_menus::", (
                   "all_157_menus_open_and_round_trip",
-                  "wide_mod_menu_side_panels_match_java_textures_and_controls",
-                  "adventure_menu_labels_follow_java_empty_render_labels",
+                  "augmenting_backdrop_matches_java_and_control_bounds",
+                  "enchantment_library_backdrop_matches_java_and_control_bounds",
+                  "chipped_workbench_backdrop_matches_java_and_control_bounds",
+                  "inscription_table_backdrop_matches_java_and_control_bounds",
+                  "scroll_forge_backdrop_matches_java_and_control_bounds",
+                  "notice_board_backdrop_matches_java_and_control_bounds",
+                  "apotheosis_and_library_labels_match_java_empty_render_labels",
                   "edit_screen_saves_on_close_on_enter_and_with_the_save_button_but_never_twice",
                   "edit_screen_modifier_button_sends_the_save_first_then_the_modifier_request",
                   "toms_level_emitter_amount_click_sends_two_identical_packets_and_text_caps_at_100_chars",

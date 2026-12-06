@@ -4,16 +4,6 @@ use horizon_client::hud::{HudAtlas, HudBatch};
 
 use super::ae2_machines::{recessed_panel, slot_frame};
 
-/// What to draw beside the Java texture when the menu is wider than the texture.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub(super) enum SidePanel {
-    /// Everything between the texture edge and the menu edge.
-    Remainder,
-    /// A panel at this menu-relative rectangle, sized to the Horizon-only controls.
-    Rect([f32; 4]),
-    Hidden,
-}
-
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct Background {
     sprite: &'static str,
@@ -125,22 +115,12 @@ fn background(id: &str) -> Option<Background> {
     })
 }
 
-pub(super) fn texture_width(id: &str) -> Option<f32> {
-    background(id).map(|background| background.source[2])
-}
-
-#[cfg(test)]
-pub(super) fn sprite_name(id: &str) -> Option<&'static str> {
-    background(id).map(|background| background.sprite)
-}
-
 pub(super) fn draw<I: IntoIterator<Item = (f32, f32)>>(
     batch: &mut HudBatch,
     atlas: &HudAtlas,
     origin @ (ox, oy): (f32, f32),
     (w, h): (f32, f32),
     id: &str,
-    side: SidePanel,
     slots: impl FnOnce() -> I,
 ) -> bool {
     let background = background(id);
@@ -148,18 +128,31 @@ pub(super) fn draw<I: IntoIterator<Item = (f32, f32)>>(
         return false;
     }
 
+    let (w, h) = match background {
+        Some(background)
+            if matches!(
+                id,
+                "apotheosis:augmenting"
+                    | "apothic_enchanting:library"
+                    | "chipped:workbench"
+                    | "irons_spellbooks:inscription_table_menu"
+                    | "irons_spellbooks:scroll_forge_menu"
+                    | "supplementaries:notice_board"
+            ) =>
+        {
+            // The magic/tech renderer already frames its controls at their own bounds.
+            let [_, _, width, height] = background.source;
+            (width, height)
+        }
+        _ => (w, h),
+    };
     let textured = background.filter(|background| background.blit(batch, atlas, origin));
     match textured {
         Some(background) => {
             let [_, _, width, _] = background.source;
-            // Keep the Horizon-only controls beside the Java panel.
-            let panel = match side {
-                SidePanel::Remainder => (width < w).then_some([width, 0.0, w - width, h]),
-                SidePanel::Rect(rect) => Some(rect),
-                SidePanel::Hidden => None,
-            };
-            if let Some([x, y, panel_w, panel_h]) = panel {
-                recessed_panel(batch, atlas, [ox + x, oy + y, panel_w, panel_h], 0xffc6c6c6);
+            if width < w {
+                // Keep the existing Horizon controls beside the Java panel.
+                recessed_panel(batch, atlas, [ox + width, oy, w - width, h], 0xffc6c6c6);
             }
         }
         None => recessed_panel(batch, atlas, [ox, oy, w, h], 0xffc6c6c6),
@@ -415,15 +408,7 @@ mod tests {
         let mut panel = HudBatch::new([1280, 720]);
         recessed_panel(&mut panel, &atlas, [10.0, 20.0, 176.0, 166.0], 0xffc6c6c6);
 
-        assert!(draw(
-            &mut batch,
-            &atlas,
-            origin,
-            menu.size(),
-            id,
-            SidePanel::Remainder,
-            || slots,
-        ));
+        assert!(draw(&mut batch, &atlas, origin, menu.size(), id, || slots));
         let frames = &batch.vertices[panel.vertices.len()..];
         let expected = (0..9)
             .map(|i| (8 + i * 18, 142))
@@ -449,7 +434,6 @@ mod tests {
             (10.0, 20.0),
             (176.0, 222.0),
             "apotheosis:augmenting",
-            SidePanel::Remainder,
             || [(8.0, 140.0)],
         ));
         assert_eq!(batch.vertices.len(), 6);
