@@ -100,8 +100,6 @@ jobs:
                   "create_blueprint_retains_target_and_places_recipe_ghosts_and_controls",
                   "create_linked_controller_uses_paired_ghosts_without_consuming_carried_stack",
                   "batch_k_backdrops_match_java_regions_and_sheet_sizes",
-                  "naturalist_elephant_metadata_updates_only_the_bound_menu_chest_slots",
-                  "naturalist_elephant_cached_chested_data_is_used_when_its_menu_binds",
                   "toms_level_emitter_uses_int_data_slots_last_valid_count_and_amount_buttons",
                   "toms_item_filter_buttons_send_id_and_new_state_from_java_data_slots",
                   "toms_tag_item_filter_allow_button_and_add_never_duplicates_tags",
@@ -177,6 +175,10 @@ jobs:
               ("Homeostatic", client_lib, "homeostatic", ()),
               ("Item menu bridge", client_lib, "item_sync::tests::", (
                   "mod_payload_items_keep_the_original_767_patch_and_reject_edited_components",
+              )),
+              ("Elephant wiring", client_bin, "game::remote::tests::naturalist_elephant_", (
+                  "naturalist_elephant_metadata_updates_only_the_bound_menu_chest_slots",
+                  "naturalist_elephant_cached_chested_data_is_used_when_its_menu_binds",
               )),
           ]
           required = {target for _, target, _, _ in suites}
