@@ -3810,7 +3810,7 @@ mod tests {
                 drawn,
             );
 
-            let text_bounds = |text, y| {
+            let text_bounds = |text: &str, y: f32| {
                 [180.0, y - 1.0, HudBatch::text_width(&atlas, text) + 4.0, 10.0]
             };
             let mut expected = Vec::new();
