@@ -159,6 +159,18 @@ const SUPP_SELECT_TRADE_CHANNEL: &str = "supplementaries:c2s_select_merchant_tra
 const TF_SWITCH_UNCRAFTING_CHANNEL: &str = "twilightforest:switch_uncrafting_operation";
 const IF_CONVEYOR_BTN_CHANNEL: &str = "industrialforegoing:conveyor_button_interact";
 const IF_TRANSPORTER_BTN_CHANNEL: &str = "industrialforegoing:transporter_button_interact";
+const IRONS_SELECT_SPELL_CHANNEL: &str = "irons_spellbooks:scroll_forge_select_spell";
+// NoneSpell: ResourceLocation("irons_spellbooks", "none").
+const IRONS_NONE_SPELL: &str = "irons_spellbooks:none";
+const RAVEN_STATS_CHANNEL: &str = "apothic_enchanting:set_raven_stats";
+// RavenEnchantmentScreen.mouseClicked: isHovering(59, 72 | 82 | 92, 110, 11) for eterna,
+// quanta and arcana. AbstractContainerScreen.isHovering widens each bar by one pixel per side,
+// so the bars overlap and the first one in that order wins.
+const RAVEN_SLIDERS: [[f32; 4]; 3] = [
+    [58.0, 71.0, 112.0, 13.0],
+    [58.0, 81.0, 112.0, 13.0],
+    [58.0, 91.0, 112.0, 13.0],
+];
 const VISIBLE_TRADES: usize = 7;
 const TRADE_PREV: [f32; 4] = [8.0, 144.0, 40.0, 14.0];
 const TRADE_NEXT: [f32; 4] = [52.0, 144.0, 40.0, 14.0];
@@ -551,7 +563,11 @@ impl Variant {
             Self::SuppCannon => (336.0, 200.0),
             Self::SolsAsterTable => (360.0, 272.0),
             Self::IronsInscription | Self::IronsScrollForge | Self::IronsTransmog => (360.0, 240.0),
-            Self::ApothEnchanting | Self::ApothRavenEnchanting => (360.0, 240.0),
+            Self::ApothEnchanting => (360.0, 240.0),
+            // ApothEnchantmentScreen sets imageHeight 197; the player rows sit at 115 and 173.
+            Self::ApothRavenEnchanting => (360.0, 197.0),
+            // l2core BaseContainerScreen: imageHeight comes from the 220-high menu_layout.
+            Self::L2Upgrade | Self::L2Augment => (176.0, 220.0),
             Self::IfConveyor | Self::IfTransporter => (360.0, 240.0),
             Self::PipezExtract => (360.0, 240.0),
             Self::PipezFilter => (360.0, 222.0),
@@ -625,6 +641,7 @@ pub(super) struct State {
     notice_page: usize,
     notice_line: usize,
     cannon_released: bool,
+    forge_closed: bool,
     gem_ids: Vec<String>,
     affixes_validated: bool,
     raw_affixes: Vec<(String,f32)>,
@@ -800,6 +817,20 @@ impl State {
     }
 
     pub(super) fn close_action(&mut self) -> Action {
+        if self.variant == Variant::IronsScrollForge {
+            // ScrollForgeScreen.onClose: setSelectedSpell(SpellRegistry.none()).
+            if self.forge_closed {
+                return Action::Ignored;
+            }
+            let Some(pos) = self.pos else {
+                return Action::Ignored;
+            };
+            self.forge_closed = true;
+            return Action::Send(
+                IRONS_SELECT_SPELL_CHANNEL,
+                scroll_forge_select(pos, IRONS_NONE_SPELL),
+            );
+        }
         if self.variant != Variant::SuppCannon || self.cannon_released {
             return Action::Ignored;
         }
@@ -963,17 +994,18 @@ impl State {
         };
         let mut w = Writer::new();
         w.i64(pos);
+        if self.variant == Variant::IfTransporter {
+            // TransporterButtonInteractMessage is a Titanium Message: its int fields buttonId
+            // and facing go through CompoundSerializableDataHandler as VarInt.
+            w.varint(id);
+            w.varint(self.facing);
+            w.nbt(tag);
+            return Action::Send(IF_TRANSPORTER_BTN_CHANNEL, w.data);
+        }
         w.i32(id);
         w.i32(self.facing);
         w.nbt(tag);
-        Action::Send(
-            if self.variant == Variant::IfConveyor {
-                IF_CONVEYOR_BTN_CHANNEL
-            } else {
-                IF_TRANSPORTER_BTN_CHANNEL
-            },
-            w.data,
-        )
+        Action::Send(IF_CONVEYOR_BTN_CHANNEL, w.data)
     }
 
     fn sols_response(&mut self, action: &str) -> Action {
@@ -1056,6 +1088,87 @@ impl State {
 
     fn candidate_rect(row: usize) -> [f32; 4] {
         [182.0, 18.0 + row as f32 * 18.0, 170.0, 17.0]
+    }
+
+    fn l2_extra_slots(&self) -> usize {
+        if self.variant == Variant::L2Recycle {
+            1
+        } else {
+            2
+        }
+    }
+
+    // AbstractScrollerMenu data: total_count 0-1, current_count 2-3, experience 4-5,
+    // max_row 6, row 7; getMaxScroll is max(0, max_row - 6).
+    fn l2_row(&self) -> i32 {
+        self.data.get(7).copied().unwrap_or(0)
+    }
+
+    fn l2_max_scroll(&self) -> i32 {
+        (self.data.get(6).copied().unwrap_or(0) - 6).max(0)
+    }
+
+    fn button_enabled(&self, act: &str) -> bool {
+        match (self.variant, act) {
+            // AbstractScrollerScreen.keyPressed: up while scroll > 0, down below getMaxScroll.
+            (Variant::L2Filtered | Variant::L2Recycle, "up") => self.l2_row() > 0,
+            (Variant::L2Filtered | Variant::L2Recycle, "down") => {
+                self.l2_row() < self.l2_max_scroll()
+            }
+            // UpgradeMenu/AugmentMenu.clickMenuButton(0): 0 < exp_cost <= experience.
+            (Variant::L2Upgrade | Variant::L2Augment, "apply") => {
+                let cost = l2_int(&self.data, 2);
+                cost > 0 && cost <= l2_int(&self.data, 0)
+            }
+            _ => true,
+        }
+    }
+
+    // AbstractScrollerMenu.clickMenuButton on the client: 100 moves the row up, 101 down.
+    fn l2_scroll(&mut self, act: &str) -> Action {
+        if !self.button_enabled(act) {
+            return Action::Consumed;
+        }
+        let up = act == "up";
+        if self.data.len() < 8 {
+            self.data.resize(8, 0);
+        }
+        self.data[7] += if up { -1 } else { 1 };
+        Action::Button(if up { 100 } else { 101 })
+    }
+
+    // RecycleMenuScreen.click(id) toggles sel bit id - 2 before AbstractScrollerScreen.click.
+    // sel is a BoolArrayDataSlot(36) starting at data slot 12.
+    fn l2_toggle_recycle_selection(&mut self, cell: usize) {
+        let word = 12 + cell / 16;
+        if self.data.len() <= word {
+            self.data.resize(word + 1, 0);
+        }
+        self.data[word] ^= 1 << (cell % 16);
+    }
+
+    // RavenEnchantmentScreen.updateDraggedValue: clamp(round(clamp((x - 59) / 110, 0, 1) * 100),
+    // 0, max), where max is 100 for quanta and arcana and the MAX_ETERNA attribute for eterna.
+    fn raven_slider_click(&mut self, point: (f32, f32)) -> Option<Action> {
+        let stat = RAVEN_SLIDERS
+            .iter()
+            .position(|rect| contains(*rect, point))?;
+        let fraction = ((point.0 - 59.0) / 110.0).clamp(0.0, 1.0);
+        let value = ((fraction * 100.0).round() as i32).clamp(0, 100);
+        if self.raven_stats[stat] == value {
+            return Some(Action::Consumed);
+        }
+        self.raven_stats[stat] = value;
+        Some(self.raven_stats_packet())
+    }
+
+    // SetRavenStatsPayload: ByteBufCodecs.INT for eterna, quanta and arcana.
+    fn raven_stats_packet(&self) -> Action {
+        let mut w = Writer::new();
+        for value in self.raven_stats {
+            w.i32(value);
+        }
+        Action::Send(RAVEN_STATS_CHANNEL, w.data)
     }
 
     pub(super) fn phantom_click(
@@ -1343,6 +1456,7 @@ impl State {
             notice_page: 0,
             notice_line: 0,
             cannon_released: false,
+            forge_closed: false,
             gem_ids: Vec::new(),
             affixes_validated: false,
             raw_affixes:Vec::new(),
@@ -1460,6 +1574,10 @@ impl State {
                 Variant::ApothAugmenting => (8.0, 140.0, 198.0),
                 Variant::SuppNoticeBoard | Variant::IronsInscription => (8.0, 84.0, 142.0),
                 Variant::IronsScrollForge => (29.0, 84.0, 142.0),
+                // TransmogTableMenu: addPlayerInventory(19, 118), addPlayerHotbar(19, 176).
+                Variant::IronsTransmog => (19.0, 118.0, 176.0),
+                // ContainerTransporter.createPlayerInventory: hotbar y 142, rows from y 84.
+                Variant::IfTransporter => (8.0, 84.0, 142.0),
                 Variant::SuppRedMerchant => (108.0, 84.0, 142.0),
                 Variant::SolsAsterTable => (154.0, 184.0, 242.0),
                 Variant::ChippedWorkbench => (86.0, 167.0, 225.0),
@@ -1511,14 +1629,26 @@ impl State {
                     37.0 + ((own - 8) / 2) as f32 * 18.0,
                 )),
             },
+            // ShapeMenu with the l2artifacts "shape" menu_layout: OUTPUT, ARTIFACT_MAIN,
+            // BOOST_MAIN, then the ARTIFACT_SUB, STAT_SUB and BOOST_SUB rows.
             Variant::L2Shape => match own {
-                0 => Some((103.0, 94.0)),
-                1 => Some((103.0, 40.0)),
-                2 => Some((135.0, 36.0)),
-                3..=6 => Some((9.0 + (own - 3) as f32 * 18.0, 36.0)),
-                7..=10 => Some((9.0 + (own - 7) as f32 * 18.0, 18.0)),
-                _ => Some((9.0 + (own - 11) as f32 * 18.0, 54.0)),
+                0 => Some((98.0, 89.0)),
+                1 => Some((98.0, 35.0)),
+                2 => Some((134.0, 35.0)),
+                3..=6 => Some((8.0 + (own - 3) as f32 * 18.0, 35.0)),
+                7..=10 => Some((8.0 + (own - 7) as f32 * 18.0, 17.0)),
+                _ => Some((8.0 + (own - 11) as f32 * 18.0, 53.0)),
             },
+            // UpgradeMenu and AugmentMenu: "input" at (80, 21), then in_0..in_2.
+            Variant::L2Upgrade | Variant::L2Augment => {
+                [(80.0, 21.0), (8.0, 21.0), (26.0, 21.0), (44.0, 21.0)]
+                    .get(own)
+                    .copied()
+            }
+            // ApothEnchantmentMenu: item (15, 47), lapis (35, 47).
+            Variant::ApothRavenEnchanting => [(15.0, 47.0), (35.0, 47.0)].get(own).copied(),
+            // TransporterTile augments: SidedInventoryComponent at (180, 11), range 1x4.
+            Variant::IfTransporter => Some((180.0, 11.0 + own as f32 * 18.0)),
             Variant::IronsInscription => [(17.0, 21.0), (17.0, 53.0), (208.0, 136.0)]
                 .get(own)
                 .copied(),
@@ -1547,20 +1677,25 @@ impl State {
                 }
                 _ => None,
             },
-            Variant::L2Filtered | Variant::L2Dissolve | Variant::L2Recycle => {
-                let extra = if self.variant == Variant::L2Recycle {
-                    1
-                } else {
-                    2
-                };
-                if own < extra {
+            Variant::L2Dissolve => {
+                if own < 2 {
                     Some((148.0, if own == 0 { 40.0 } else { 94.0 }))
                 } else {
-                    let cell = own - extra;
+                    let cell = own - 2;
                     Some((
                         27.0 + (cell % 6) as f32 * 18.0,
                         18.0 + (cell / 6) as f32 * 18.0,
                     ))
+                }
+            }
+            // FilteredMenu ("filtered" layout): input (143, 35), output (143, 89), grid at
+            // (26, 17). RecycleMenu ("recycle" layout) has only the input before the grid.
+            Variant::L2Filtered | Variant::L2Recycle => {
+                let extra = self.l2_extra_slots();
+                if own < extra {
+                    Some((143.0, if own == 0 { 35.0 } else { 89.0 }))
+                } else {
+                    Some(l2_grid_cell(own - extra))
                 }
             }
             _ => Some((
@@ -1667,11 +1802,13 @@ impl State {
                 self.details = vec![format!("Power {power}")];
                 Ok(true)
             }
+            // TransporterSyncMessage fields: pos, sync, then direction and originDirection as
+            // Titanium VarInt ints.
             IF_TRANSPORTER_SYNC_CHANNEL if self.variant == Variant::IfTransporter => {
                 let pos = r.i64()?;
                 let sync = r.nbt()?;
-                let direction = r.i32()?;
-                let _origin = r.i32()?;
+                let direction = r.varint()?;
+                let _origin = r.varint()?;
                 finish(&r)?;
                 if self.pos_raw != Some(pos) || self.facing != direction {
                     return Ok(false);
@@ -1979,7 +2116,21 @@ impl State {
                 ("dprev", "Details up"),
                 ("dnext", "Details down"),
             ],
-            Variant::TfUncrafting => &[("prev", "Prev Recipe"), ("next", "Next Recipe")],
+            // UncraftingScreen.init skips the ingredient pair when disableIngredientSwitching.
+            Variant::TfUncrafting if self.uncraft_config.flags[1] => &[
+                ("uncraft_next", "> Next uncraft"),
+                ("uncraft_prev", "< Previous uncraft"),
+                ("recipe_next", "> Next recipe"),
+                ("recipe_prev", "< Previous recipe"),
+            ],
+            Variant::TfUncrafting => &[
+                ("uncraft_next", "> Next uncraft"),
+                ("uncraft_prev", "< Previous uncraft"),
+                ("ingredient_next", "> Next ingredient"),
+                ("ingredient_prev", "< Previous ingredient"),
+                ("recipe_next", "> Next recipe"),
+                ("recipe_prev", "< Previous recipe"),
+            ],
             _ => &[],
         }
     }
@@ -1997,8 +2148,36 @@ impl State {
             return [8.0 + idx as f32 * 54.0, 38.0, 52.0, 12.0];
         }
         match self.variant {
-            Variant::ApothSalvage => return [106.0, 74.0, 62.0, 15.0],
-            Variant::ApothGemCutting => return [104.0, 39.0, 64.0, 15.0],
+            // SalvagingScreen.init: SimpleTexButton at (left + 98, top + 34), 18x18.
+            Variant::ApothSalvage => return [98.0, 34.0, 18.0, 18.0],
+            // GemCuttingScreen.init: SimpleTexButton at (left + 135, top + 44), 18x18.
+            Variant::ApothGemCutting => return [135.0, 44.0, 18.0, 18.0],
+            // UpgradeMenuScreen/AugmentMenuScreen: mouseReleased over the "upgrade" comp.
+            Variant::L2Upgrade | Variant::L2Augment => return [115.0, 20.0, 18.0, 18.0],
+            // RecycleMenuScreen: mouseReleased over the "output" comp sends click(50).
+            Variant::L2Recycle if idx == 0 => return [142.0, 88.0, 18.0, 18.0],
+            // UncraftingScreen.init: CycleButton 14x9, CycleButtonMini 8x6.
+            Variant::TfUncrafting => {
+                return match self.buttons().get(idx).map(|(act, _)| *act) {
+                    Some("uncraft_next") => [40.0, 22.0, 14.0, 9.0],
+                    Some("uncraft_prev") => [40.0, 55.0, 14.0, 9.0],
+                    Some("ingredient_next") => [27.0, 56.0, 8.0, 6.0],
+                    Some("ingredient_prev") => [27.0, 63.0, 8.0, 6.0],
+                    Some("recipe_next") => [121.0, 22.0, 14.0, 9.0],
+                    Some("recipe_prev") => [121.0, 55.0, 14.0, 9.0],
+                    _ => [0.0, 0.0, 0.0, 0.0],
+                };
+            }
+            // WorkbenchScreen.init: the craft ImageButton at (left + 9, top + 101), 72x18.
+            // "Replace all" stands in for craft() with shift held.
+            Variant::ChippedWorkbench if idx < 2 => {
+                return [
+                    9.0,
+                    101.0 + idx as f32 * 40.0,
+                    72.0,
+                    if idx == 0 { 18.0 } else { 15.0 },
+                ];
+            }
             Variant::SuppNoticeBoard => {
                 return [
                     182.0 + (idx % 2) as f32 * 86.0,
@@ -2015,6 +2194,10 @@ impl State {
             return [8.0, 62.0 + idx as f32 * 12.0, 124.0, 11.0];
         }
         if self.variant == Variant::IronsTransmog {
+            // Paging moves to the side panel: TransmogTableMenu's player rows start at y 118.
+            if idx >= 2 {
+                return [182.0 + (idx - 2) as f32 * 86.0, 130.0, 84.0, 15.0];
+            }
             return [50.0, 72.0 + idx as f32 * 18.0, 112.0, 15.0];
         }
         if self.variant == Variant::SolsAsterTable {
@@ -2026,16 +2209,19 @@ impl State {
             ];
         }
         if self.variant == Variant::ChippedWorkbench {
-            return [260.0, 18.0 + idx as f32 * 18.0, 96.0, 15.0];
+            // Paging sits under the six candidate rows (y 18..125), which would shadow it.
+            return [182.0 + (idx - 2) as f32 * 86.0, 130.0, 84.0, 15.0];
         }
         if self.variant == Variant::PipezExtract {
             return [70.0, 18.0 + idx as f32 * 17.0, 104.0, 15.0];
         }
         if self.variant == Variant::ApothRavenEnchanting && idx >= 3 {
+            // The stat bars and player rows fill the left panel; the steppers go below the
+            // details and clue text, one column per stat.
             return [
-                8.0 + (idx % 2) as f32 * 76.0,
-                78.0 + ((idx - 3) / 2) as f32 * 18.0,
-                72.0,
+                182.0 + ((idx - 3) / 2) as f32 * 58.0,
+                158.0 + ((idx - 3) % 2) as f32 * 18.0,
+                56.0,
                 15.0,
             ];
         }
@@ -2053,7 +2239,11 @@ impl State {
                 15.0,
             ];
         }
-        if matches!(self.variant, Variant::IfConveyor | Variant::IfTransporter) {
+        if self.variant == Variant::IfTransporter {
+            // Clear of the augment column at x 180..196.
+            return [202.0, 18.0 + idx as f32 * 18.0, 150.0, 15.0];
+        }
+        if self.variant == Variant::IfConveyor {
             return [182.0, 18.0 + idx as f32 * 18.0, 170.0, 15.0];
         }
         [w - 76.0, 18.0 + idx as f32 * 18.0, 68.0, 15.0]
@@ -2132,10 +2322,7 @@ impl State {
             if self.selected_candidate.is_some() {
                 for purity in 1..=5 {
                     if contains(self.button_rect(purity - 1), point) {
-                        let mut w = Writer::new();
-                        w.i32(container_id);
-                        w.i32(purity as i32 | 0x1000);
-                        return Action::Send(PLACEBO_BUTTON_CLICK_CHANNEL, w.data);
+                        return gem_case_upgrade(purity as i32, true);
                     }
                 }
             }
@@ -2155,6 +2342,11 @@ impl State {
         }
         if button != 0 {
             return Action::Ignored;
+        }
+        if self.variant == Variant::ApothRavenEnchanting
+            && let Some(action) = self.raven_slider_click(point)
+        {
+            return action;
         }
         if self.variant == Variant::SuppRedMerchant {
             return self.click_trade(point);
@@ -2202,10 +2394,7 @@ impl State {
                 }
             }
         }
-        if matches!(
-            self.variant,
-            Variant::L2Filtered | Variant::L2Recycle | Variant::L2Dissolve
-        ) {
+        if self.variant == Variant::L2Dissolve {
             for cell in 0..36 {
                 if contains(
                     [
@@ -2219,6 +2408,23 @@ impl State {
                     return Action::Button(cell + 2);
                 }
             }
+        }
+        if matches!(self.variant, Variant::L2Filtered | Variant::L2Recycle)
+            && let Some(cell) = (0..36).find(|cell| {
+                let (x, y) = l2_grid_cell(*cell);
+                contains([x, y, 16.0, 16.0], point)
+            })
+        {
+            if self.variant == Variant::L2Recycle {
+                self.l2_toggle_recycle_selection(cell);
+            }
+            // AbstractScrollerMenu.clickMenuButton: cell + row * 6 must be below current_count.
+            let index = cell as i32 + self.l2_row() * 6;
+            return if index < l2_int(&self.data, 2) {
+                Action::Button(cell as i32 + 2)
+            } else {
+                Action::Consumed
+            };
         }
         if let Some((id, label, _)) = self
             .candidates
@@ -2238,12 +2444,7 @@ impl State {
                 if !valid_resource(&label) {
                     return Action::Consumed;
                 }
-                let mut w = Writer::new();
-                for coord in pos {
-                    w.i32(coord);
-                }
-                w.string(&label);
-                Action::Send("irons_spellbooks:scroll_forge_select_spell", w.data)
+                Action::Send(IRONS_SELECT_SPELL_CHANNEL, scroll_forge_select(pos, &label))
             } else if matches!(
                 self.variant,
                 Variant::ChippedWorkbench | Variant::ApothAugmenting | Variant::ApothLibrary
@@ -2294,22 +2495,25 @@ impl State {
                         };
                         Action::Button((index << 1) | i32::from(act == "reroll"))
                     }
-                    (Variant::ApothGemCase, _) | (Variant::ApothLibrary, _) => {
+                    (Variant::ApothGemCase, _) => {
+                        if self.selected_candidate.is_none() {
+                            return Action::Consumed;
+                        }
+                        let purity = match act {
+                            "gem1" => 1,
+                            "gem2" => 2,
+                            "gem3" => 3,
+                            "gem4" => 4,
+                            "gem5" => 5,
+                            _ => return Action::Consumed,
+                        };
+                        gem_case_upgrade(purity, false)
+                    }
+                    (Variant::ApothLibrary, _) => {
                         let Some(index) = self.selected_candidate else {
                             return Action::Consumed;
                         };
-                        let button = if self.variant == Variant::ApothLibrary {
-                            index | if act == "extract_max" { i32::MIN } else { 0 }
-                        } else {
-                            match act {
-                                "gem1" => 1,
-                                "gem2" => 2,
-                                "gem3" => 3,
-                                "gem4" => 4,
-                                "gem5" => 5,
-                                _ => return Action::Consumed,
-                            }
-                        };
+                        let button = index | if act == "extract_max" { i32::MIN } else { 0 };
                         let mut w = Writer::new();
                         w.i32(container_id);
                         w.i32(button);
@@ -2335,11 +2539,7 @@ impl State {
                         self.raven_stats[stat] = (self.raven_stats[stat]
                             + if act.ends_with('+') { 1 } else { -1 })
                         .clamp(0, 100);
-                        let mut w = Writer::new();
-                        for value in self.raven_stats {
-                            w.i32(value);
-                        }
-                        Action::Send("apothic_enchanting:set_raven_stats", w.data)
+                        self.raven_stats_packet()
                     }
                     (Variant::IronsInscription, "inscribe")
                         if self.selected_candidate.is_some() =>
@@ -2360,16 +2560,23 @@ impl State {
                         }
                         Action::Button(-color)
                     }
-                    (Variant::L2Filtered | Variant::L2Dissolve | Variant::L2Recycle, "up") => {
-                        Action::Button(100)
+                    (Variant::L2Dissolve, "up") => Action::Button(100),
+                    (Variant::L2Dissolve, "down") => Action::Button(101),
+                    (Variant::L2Filtered | Variant::L2Recycle, "up" | "down") => {
+                        self.l2_scroll(act)
                     }
-                    (Variant::L2Filtered | Variant::L2Dissolve | Variant::L2Recycle, "down") => {
-                        Action::Button(101)
-                    }
+                    // RecycleMenu.clickMenuButton returns true for 50..52 on the client.
                     (Variant::L2Recycle, "recycle") => Action::Button(50),
                     (Variant::L2Recycle, "all") => Action::Button(51),
                     (Variant::L2Recycle, "none") => Action::Button(52),
-                    (Variant::L2Upgrade | Variant::L2Augment, _) => Action::Button(0),
+                    // BaseContainerScreen.click only sends when the client menu accepts the id.
+                    (Variant::L2Upgrade | Variant::L2Augment, _) => {
+                        if self.button_enabled(act) {
+                            Action::Button(0)
+                        } else {
+                            Action::Consumed
+                        }
+                    }
                     (Variant::ChippedWorkbench, "craft" | "craft_all") => {
                         let Some((_, _, Some(item))) = self
                             .candidates
@@ -2378,12 +2585,18 @@ impl State {
                         else {
                             return Action::Consumed;
                         };
-                        Action::SendStack(
+                        let action = Action::SendStack(
                             "chipped:craft",
                             Vec::new(),
                             Some(item.clone()),
                             vec![u8::from(act == "craft_all")],
-                        )
+                        );
+                        // WorkbenchScreen.craft calls WorkbenchMenu.reset after sending.
+                        self.chipped_input = None;
+                        self.selected_candidate = None;
+                        self.candidate_source.clear();
+                        self.set_candidates(Vec::new());
+                        action
                     }
                     (Variant::SolsAsterTable, "again") => {
                         Action::Send("solsrelicsystem:upgrade_again", Vec::new())
@@ -2585,12 +2798,19 @@ impl State {
                         };
                         self.machine_packet(id, &tag)
                     }
+                    // UncraftingScreen buttons send UncraftingGuiPacket(op) with writeInt.
                     (Variant::TfUncrafting, act) => {
-                        if self.uncraft_config.flags[1] || self.uncraft_config.flags[3] {
-                            return Action::Consumed;
-                        }
+                        let op = match act {
+                            "uncraft_next" => 0,
+                            "uncraft_prev" => 1,
+                            "ingredient_next" => 2,
+                            "ingredient_prev" => 3,
+                            "recipe_next" => 4,
+                            "recipe_prev" => 5,
+                            _ => return Action::Consumed,
+                        };
                         let mut w = Writer::new();
-                        w.i32(i32::from(act == "next"));
+                        w.i32(op);
                         Action::Send(TF_SWITCH_UNCRAFTING_CHANNEL, w.data)
                     }
                     _ => Action::Ignored,
@@ -2691,8 +2911,7 @@ impl State {
                     kind: Kind::Button,
                     label: Some((*label).to_owned()),
                     rect: [ox + x, oy + y, w, h],
-                    enabled: self.variant != Variant::TfUncrafting
-                        || !(self.uncraft_config.flags[1] || self.uncraft_config.flags[3]),
+                    enabled: self.button_enabled(id),
                 }
             })
             .collect();
@@ -2927,7 +3146,23 @@ impl State {
                 0xffaaaaaa
             };
             recessed_panel(batch, atlas, [ox + x, oy + y, bw, bh], fill);
-            batch.text(atlas, label, ox + x + 4.0, oy + y + 3.0, 0xff202020, false);
+            // Java-sized icon buttons are too narrow for a caption; show its first glyph.
+            let label: &str = label;
+            let caption = if bw < 24.0 {
+                label
+                    .get(..label.chars().next().map_or(0, char::len_utf8))
+                    .unwrap_or("")
+            } else {
+                label
+            };
+            batch.text(
+                atlas,
+                caption,
+                ox + x + 4.0,
+                oy + y + 3.0,
+                0xff202020,
+                false,
+            );
         }
         for (row, (id, label, item)) in self
             .candidates
@@ -2962,7 +3197,10 @@ impl State {
         }
         let (dx, dy) = if self.variant == Variant::SolsAsterTable {
             (8.0, 20.0)
-        } else if matches!(self.variant, Variant::IfConveyor | Variant::IfTransporter) {
+        } else if self.variant == Variant::IfTransporter {
+            // Below the five transporter buttons; the player rows start at y 84.
+            (202.0, 110.0)
+        } else if self.variant == Variant::IfConveyor {
             (8.0, 100.0)
         } else if self.variant == Variant::SuppCannon {
             (8.0, 75.0)
@@ -3109,9 +3347,47 @@ impl State {
                 .into_iter()
                 .rev()
                 .collect();
-            batch.text(atlas, &text, ox + 8.0, oy + 82.0, 0xff404040, false);
+            let text_y = if self.variant == Variant::IfTransporter {
+                72.0
+            } else {
+                82.0
+            };
+            batch.text(atlas, &text, ox + 8.0, oy + text_y, 0xff404040, false);
         }
     }
+}
+
+// AbstractScrollerMenu grid in the "filtered" and "recycle" menu_layout: 6x6 from (26, 17).
+fn l2_grid_cell(cell: usize) -> (f32, f32) {
+    (
+        26.0 + (cell % 6) as f32 * 18.0,
+        17.0 + (cell / 6) as f32 * 18.0,
+    )
+}
+
+// l2core IntDataSlot: the high half is the first DataSlot, the low half the second.
+fn l2_int(data: &[i32], first: usize) -> i32 {
+    let high = data.get(first).copied().unwrap_or(0);
+    let low = data.get(first + 1).copied().unwrap_or(0);
+    (high << 16) | (low & 0xffff)
+}
+
+// Placebo ButtonClickPayload is a single VAR_INT. GemCaseScreen.tryUpgrade sends the target
+// purity ordinal, ORed with 0x1000 while shift is held.
+fn gem_case_upgrade(purity: i32, shift: bool) -> Action {
+    let mut w = Writer::new();
+    w.varint(purity | if shift { 0x1000 } else { 0 });
+    Action::Send(PLACEBO_BUTTON_CLICK_CHANNEL, w.data)
+}
+
+// ScrollForgeSelectSpellPacket.write: x, y and z as ints, then writeUtf(spellId).
+fn scroll_forge_select(pos: [i32; 3], spell: &str) -> Vec<u8> {
+    let mut w = Writer::new();
+    for coord in pos {
+        w.i32(coord);
+    }
+    w.string(spell);
+    w.data
 }
 
 fn finish(r: &Reader) -> Result<()> {
@@ -4417,5 +4693,642 @@ mod tests {
         .unwrap()
         .unwrap();
         assert!(matches!(entity.click((94.0, 34.0), 0, 1), Action::Ignored));
+    }
+
+    fn item_transporter_tag() -> Tag {
+        Tag::compound([(
+            "Transporters",
+            Tag::compound([(
+                "up",
+                Tag::compound([(
+                    "factory",
+                    Tag::String("industrialforegoing:item_transporter_type".into()),
+                )]),
+            )]),
+        )])
+    }
+
+    // l2artifacts FilteredMenu ("filtered" menu_layout) and AbstractScrollerMenu: input
+    // (143, 35), output (143, 89), a 6x6 grid from (26, 17); current_count is the IntDataSlot
+    // at 2-3, max_row is 6 and row is 7. clickMenuButton(cell + 2) needs
+    // cell + row * 6 < current_count, and the up/down ids 100/101 move the row.
+    #[test]
+    fn l2_filtered_grid_uses_layout_coords_and_scroller_counts() {
+        let mut state = State::open("l2artifacts:filtered", &extra_for(Variant::L2Filtered))
+            .unwrap()
+            .unwrap();
+        assert_eq!(state.slot_position(300), Some((143.0, 35.0)));
+        assert_eq!(state.slot_position(301), Some((143.0, 89.0)));
+        assert_eq!(state.slot_position(302), Some((26.0, 17.0)));
+        assert_eq!(state.slot_position(337), Some((116.0, 107.0)));
+        assert_eq!(state.slot_position(9), Some((8.0, 138.0)));
+        assert_eq!(state.slot_position(0), Some((8.0, 196.0)));
+        assert_eq!(state.incoming_slot(0), Some(9));
+        assert_eq!(state.incoming_slot(27), Some(0));
+        assert_eq!(state.incoming_slot(36), Some(300));
+        state.set_data(2, 0);
+        state.set_data(3, 8);
+        assert!(matches!(state.click((45.0, 36.0), 0, 3), Action::Button(9)));
+        assert!(matches!(state.click((63.0, 36.0), 0, 3), Action::Consumed));
+        // The high DataSlot carries bits 16..31: 0x0001_0000 items unlock cell 8.
+        state.set_data(2, 1);
+        state.set_data(3, 0);
+        assert!(matches!(
+            state.click((63.0, 36.0), 0, 3),
+            Action::Button(10)
+        ));
+        state.set_data(2, 0);
+        state.set_data(3, 8);
+        state.set_data(6, 7);
+        let up = state.button_rect(0);
+        let down = state.button_rect(1);
+        let up_enabled = |state: &State| {
+            state
+                .nodes((0.0, 0.0))
+                .iter()
+                .find(|node| node.id == "l2artifacts:filtered-up")
+                .unwrap()
+                .enabled
+        };
+        assert!(!up_enabled(&state));
+        assert!(matches!(
+            state.click((up[0] + 1.0, up[1] + 1.0), 0, 3),
+            Action::Consumed
+        ));
+        assert!(matches!(
+            state.click((down[0] + 1.0, down[1] + 1.0), 0, 3),
+            Action::Button(101)
+        ));
+        assert!(up_enabled(&state));
+        // Row 1: cell 0 is item 6 and cell 2 is item 8, past current_count.
+        assert!(matches!(state.click((27.0, 18.0), 0, 3), Action::Button(2)));
+        assert!(matches!(state.click((63.0, 18.0), 0, 3), Action::Consumed));
+        assert!(matches!(
+            state.click((down[0] + 1.0, down[1] + 1.0), 0, 3),
+            Action::Consumed
+        ));
+        assert!(matches!(
+            state.click((up[0] + 1.0, up[1] + 1.0), 0, 3),
+            Action::Button(100)
+        ));
+    }
+
+    // l2artifacts RecycleMenu ("recycle" menu_layout): one input at (143, 35), then the grid.
+    // RecycleMenuScreen.click toggles sel bit id - 2 (BoolArrayDataSlot from data slot 12)
+    // before AbstractScrollerScreen.click checks current_count; the output comp sends 50.
+    // RecycleMenu.fromNetwork reads one int.
+    #[test]
+    fn l2_recycle_toggles_selection_bits_and_rejects_bad_extra() {
+        let mut state = State::open("l2artifacts:recycle", &extra_for(Variant::L2Recycle))
+            .unwrap()
+            .unwrap();
+        assert_eq!(state.slot_position(300), Some((143.0, 35.0)));
+        assert_eq!(state.slot_position(301), Some((26.0, 17.0)));
+        assert_eq!(state.slot_position(336), Some((116.0, 107.0)));
+        assert_eq!(state.slot_position(337), None);
+        state.set_data(2, 0);
+        state.set_data(3, 20);
+        // Cell 17 is the sixth column of the third row: sel word 13, bit 1.
+        assert!(matches!(
+            state.click((117.0, 54.0), 0, 4),
+            Action::Button(19)
+        ));
+        assert_eq!(state.data[13], 1 << 1);
+        assert!(matches!(
+            state.click((117.0, 54.0), 0, 4),
+            Action::Button(19)
+        ));
+        assert_eq!(state.data[13], 0);
+        // Cell 35 is past current_count: the bit still flips, but no button id is sent.
+        assert!(matches!(
+            state.click((117.0, 108.0), 0, 4),
+            Action::Consumed
+        ));
+        assert_eq!(state.data[14], 1 << 3);
+        assert_eq!(state.button_rect(0), [142.0, 88.0, 18.0, 18.0]);
+        assert!(matches!(
+            state.click((150.0, 96.0), 0, 4),
+            Action::Button(50)
+        ));
+        let all = state.button_rect(1);
+        assert!(matches!(
+            state.click((all[0] + 1.0, all[1] + 1.0), 0, 4),
+            Action::Button(51)
+        ));
+        assert!(
+            State::open("l2artifacts:recycle", &[0; 3])
+                .unwrap()
+                .is_err()
+        );
+        assert!(
+            State::open("l2artifacts:recycle", &[0; 5])
+                .unwrap()
+                .is_err()
+        );
+    }
+
+    // l2artifacts ShapeMenu, "shape" menu_layout: OUTPUT (98, 89), ARTIFACT_MAIN (98, 35),
+    // BOOST_MAIN (134, 35), then ARTIFACT_SUB y 35, STAT_SUB y 17 and BOOST_SUB y 53, four
+    // slots each from x 8.
+    #[test]
+    fn l2_shape_slots_follow_shape_menu_layout() {
+        let state = State::open("l2artifacts:shape", &extra_for(Variant::L2Shape))
+            .unwrap()
+            .unwrap();
+        let expected = [
+            (98.0, 89.0),
+            (98.0, 35.0),
+            (134.0, 35.0),
+            (8.0, 35.0),
+            (26.0, 35.0),
+            (44.0, 35.0),
+            (62.0, 35.0),
+            (8.0, 17.0),
+            (26.0, 17.0),
+            (44.0, 17.0),
+            (62.0, 17.0),
+            (8.0, 53.0),
+            (26.0, 53.0),
+            (44.0, 53.0),
+            (62.0, 53.0),
+        ];
+        for (own, position) in expected.into_iter().enumerate() {
+            assert_eq!(state.slot_position(own_slot_id(own)), Some(position));
+        }
+        assert_eq!(state.slot_position(own_slot_id(15)), None);
+        assert_eq!(state.incoming_slot(36), Some(own_slot_id(0)));
+        assert_eq!(state.incoming_slot(50), Some(own_slot_id(14)));
+        assert!(state.buttons().is_empty());
+    }
+
+    // l2artifacts UpgradeMenu: imageHeight 220, "input" at (80, 21); IntDataSlots experience
+    // (0-1) and exp_cost (2-3). clickMenuButton(0) accepts only 0 < exp_cost <= experience,
+    // and the low DataSlot is masked to 16 bits.
+    #[test]
+    fn l2_upgrade_apply_requires_cost_within_experience() {
+        let mut state = State::open("l2artifacts:upgrade", &extra_for(Variant::L2Upgrade))
+            .unwrap()
+            .unwrap();
+        assert_eq!(state.variant.size(), (176.0, 220.0));
+        assert_eq!(state.slot_position(9), Some((8.0, 138.0)));
+        assert_eq!(state.slot_position(0), Some((8.0, 196.0)));
+        assert_eq!(state.slot_position(300), Some((80.0, 21.0)));
+        assert_eq!(state.slot_position(301), None);
+        let rect = state.button_rect(0);
+        let point = (rect[0] + 1.0, rect[1] + 1.0);
+        assert!(matches!(state.click(point, 0, 6), Action::Consumed));
+        // experience 0x0001_0000 against exp_cost 0x0001_0001.
+        state.set_data(0, 1);
+        state.set_data(1, 0);
+        state.set_data(2, 1);
+        state.set_data(3, 1);
+        assert!(matches!(state.click(point, 0, 6), Action::Consumed));
+        state.set_data(1, 1);
+        assert!(matches!(state.click(point, 0, 6), Action::Button(0)));
+        // A short -1 in the low half is 0xffff, so exp_cost becomes 0x0001_ffff.
+        state.set_data(3, -1);
+        assert!(matches!(state.click(point, 0, 6), Action::Consumed));
+    }
+
+    // l2artifacts AugmentMenu: "input" at (80, 21) and in_0..in_2 at x 8, 26 and 44 on y 21;
+    // button 0 follows UpgradeMenu's exp_cost rule.
+    #[test]
+    fn l2_augment_slots_and_apply_gate_match_augment_menu() {
+        let mut state = State::open("l2artifacts:augment", &extra_for(Variant::L2Augment))
+            .unwrap()
+            .unwrap();
+        let expected = [(80.0, 21.0), (8.0, 21.0), (26.0, 21.0), (44.0, 21.0)];
+        for (own, position) in expected.into_iter().enumerate() {
+            assert_eq!(state.slot_position(own_slot_id(own)), Some(position));
+        }
+        assert_eq!(state.incoming_slot(36), Some(own_slot_id(0)));
+        assert_eq!(state.incoming_slot(39), Some(own_slot_id(3)));
+        assert_eq!(state.incoming_slot(40), None);
+        assert_eq!(state.button_rect(0), [115.0, 20.0, 18.0, 18.0]);
+        state.set_data(1, 30);
+        state.set_data(3, 30);
+        assert!(matches!(
+            state.click((116.0, 21.0), 0, 7),
+            Action::Button(0)
+        ));
+        state.set_data(3, 31);
+        assert!(matches!(state.click((116.0, 21.0), 0, 7), Action::Consumed));
+        state.set_data(3, 0);
+        assert!(matches!(state.click((116.0, 21.0), 0, 7), Action::Consumed));
+    }
+
+    // GemCaseScreen.tryUpgrade sends Placebo ButtonClickPayload(purity.ordinal(), | 0x1000
+    // with shift), a single VarInt; GemCaseMenu ignores it without a selected gem. The purity
+    // slots sit at (21 + ordinal * 18, 91).
+    #[test]
+    fn gem_case_upgrade_sends_placebo_varint_purity_with_shift_bit() {
+        let mut state = State::open("apotheosis:gem_case", &extra_for(Variant::ApothGemCase))
+            .unwrap()
+            .unwrap();
+        assert_eq!(state.slot_position(own_slot_id(2)), Some((21.0, 91.0)));
+        assert_eq!(state.slot_position(own_slot_id(7)), Some((111.0, 91.0)));
+        let chipped = state.button_rect(0);
+        let perfect = state.button_rect(4);
+        let chipped = (chipped[0] + 1.0, chipped[1] + 1.0);
+        let perfect = (perfect[0] + 1.0, perfect[1] + 1.0);
+        assert!(matches!(state.click(chipped, 0, 8), Action::Consumed));
+        assert!(matches!(state.click(perfect, 1, 8), Action::Ignored));
+        state.set_gem_catalogue(vec!["apotheosis:ruby".into()]);
+        let Action::Send(channel, _) = state.click((184.0, 20.0), 0, 8) else {
+            panic!("expected gem selection");
+        };
+        assert_eq!(channel, "apotheosis:gem_case_select");
+        let Action::Send(channel, bytes) = state.click(chipped, 0, 8) else {
+            panic!("expected chipped upgrade");
+        };
+        assert_eq!(channel, PLACEBO_BUTTON_CLICK_CHANNEL);
+        assert_eq!(bytes, [0x01]);
+        let Action::Send(channel, bytes) = state.click(perfect, 1, 8) else {
+            panic!("expected shift upgrade");
+        };
+        assert_eq!(channel, PLACEBO_BUTTON_CLICK_CHANNEL);
+        assert_eq!(bytes, [0x85, 0x20]);
+        assert_eq!(Reader::new(&bytes).varint().unwrap(), 0x1005);
+    }
+
+    // GemCuttingMenu: base (62, 45), top (62, 12), left (33, 64), right (90, 64), then
+    // addPlayerSlots(8, 98); GemCuttingScreen: imageHeight 180, SimpleTexButton 18x18 at
+    // (135, 44).
+    #[test]
+    fn gem_cutting_slots_and_cut_button_match_screen_geometry() {
+        let mut state = State::open("apotheosis:gem_cutting", &[]).unwrap().unwrap();
+        let expected = [(62.0, 45.0), (62.0, 12.0), (33.0, 64.0), (90.0, 64.0)];
+        for (own, position) in expected.into_iter().enumerate() {
+            assert_eq!(state.slot_position(own_slot_id(own)), Some(position));
+        }
+        assert_eq!(state.incoming_slot(0), Some(own_slot_id(0)));
+        assert_eq!(state.incoming_slot(4), Some(9));
+        assert_eq!(state.incoming_slot(39), Some(8));
+        assert_eq!(state.slot_position(9), Some((8.0, 98.0)));
+        assert_eq!(state.slot_position(0), Some((8.0, 156.0)));
+        assert!(matches!(
+            state.click((136.0, 45.0), 0, 9),
+            Action::Button(0)
+        ));
+        assert!(matches!(state.click((134.0, 45.0), 0, 9), Action::Ignored));
+    }
+
+    // SalvagingMenu: 12 inputs from (17, 17) four wide and 6 outputs from (124, 17) two wide,
+    // 19 px apart, then addPlayerSlots(8, 92); SalvagingScreen: imageHeight 174, salvage
+    // SimpleTexButton 18x18 at (98, 34). The menu extra data is one BlockPos.
+    #[test]
+    fn salvage_slots_and_button_match_salvaging_screen() {
+        let mut state = State::open("apotheosis:salvage", &extra_for(Variant::ApothSalvage))
+            .unwrap()
+            .unwrap();
+        assert_eq!(state.slot_position(own_slot_id(0)), Some((17.0, 17.0)));
+        assert_eq!(state.slot_position(own_slot_id(11)), Some((74.0, 55.0)));
+        assert_eq!(state.slot_position(own_slot_id(12)), Some((124.0, 17.0)));
+        assert_eq!(state.slot_position(own_slot_id(17)), Some((143.0, 55.0)));
+        assert_eq!(state.slot_position(9), Some((8.0, 92.0)));
+        assert_eq!(state.slot_position(0), Some((8.0, 150.0)));
+        assert_eq!(state.button_rect(0), [98.0, 34.0, 18.0, 18.0]);
+        assert!(matches!(
+            state.click((99.0, 35.0), 0, 10),
+            Action::Button(0)
+        ));
+        assert!(matches!(state.click((97.0, 35.0), 0, 10), Action::Ignored));
+        assert!(State::open("apotheosis:salvage", &[0; 9]).unwrap().is_err());
+    }
+
+    // RavenEnchantmentScreen.mouseClicked: isHovering(59, 72 | 82 | 92, 110, 11), widened one
+    // pixel per side, picks eterna, quanta, then arcana; updateDraggedValue stores
+    // round(clamp((x - 59) / 110, 0, 1) * 100) and SetRavenStatsPayload writes three INTs.
+    // RavenEnchantmentMenu.fromBuf reads a BlockPos and three ints; ApothEnchantmentMenu puts
+    // its slots at (15, 47) and (35, 47) under imageHeight 197.
+    #[test]
+    fn raven_sliders_send_rounded_stats_and_reject_bad_extra() {
+        fn raven_sent_stats(action: Action) -> [i32; 3] {
+            let Action::Send(channel, bytes) = action else {
+                panic!("expected SetRavenStatsPayload");
+            };
+            assert_eq!(channel, RAVEN_STATS_CHANNEL);
+            let mut r = Reader::new(&bytes);
+            let stats = [r.i32().unwrap(), r.i32().unwrap(), r.i32().unwrap()];
+            assert_eq!(r.remaining(), 0);
+            stats
+        }
+        let id = "apothic_enchanting:raven_enchanting_table";
+        let mut state = State::open(id, &extra_for(Variant::ApothRavenEnchanting))
+            .unwrap()
+            .unwrap();
+        assert_eq!(state.raven_stats, [1, 2, 3]);
+        assert_eq!(state.slot_position(own_slot_id(0)), Some((15.0, 47.0)));
+        assert_eq!(state.slot_position(own_slot_id(1)), Some((35.0, 47.0)));
+        assert_eq!(state.slot_position(9), Some((8.0, 115.0)));
+        assert_eq!(state.slot_position(0), Some((8.0, 173.0)));
+        assert_eq!(
+            raven_sent_stats(state.click((114.0, 85.0), 0, 11)),
+            [1, 50, 3]
+        );
+        assert!(matches!(
+            state.click((114.0, 85.0), 0, 11),
+            Action::Consumed
+        ));
+        // y 92 lies in both widened bars; quanta is checked first.
+        assert_eq!(
+            raven_sent_stats(state.click((60.0, 92.0), 0, 11)),
+            [1, 1, 3]
+        );
+        assert_eq!(
+            raven_sent_stats(state.click((168.5, 100.0), 0, 11)),
+            [1, 1, 100]
+        );
+        assert_eq!(
+            raven_sent_stats(state.click((58.0, 100.0), 0, 11)),
+            [1, 1, 0]
+        );
+        let mut short = Writer::new();
+        short.i64(pack_block_pos([1, 64, 1]));
+        short.i32(1);
+        short.i32(2);
+        assert!(State::open(id, &short.data).unwrap().is_err());
+        let mut long = extra_for(Variant::ApothRavenEnchanting);
+        long.push(0);
+        assert!(State::open(id, &long).unwrap().is_err());
+    }
+
+    // ContainerTransporter: hotbar first at y 142, main rows from (8, 84), then the augment
+    // column at (180, 11). TransporterButtonInteractMessage and TransporterSyncMessage are
+    // Titanium Messages whose int fields travel as VarInt; the open data's Direction is an
+    // enum ordinal below 6.
+    #[test]
+    fn transporter_uses_titanium_varints_and_clear_slot_layout() {
+        let id = "industrialforegoing:transporter";
+        let mut state = State::open(id, &extra_for(Variant::IfTransporter))
+            .unwrap()
+            .unwrap();
+        assert_eq!(state.sync_contents_count(40), Some(4));
+        assert_eq!(state.incoming_slot(0), Some(0));
+        assert_eq!(state.incoming_slot(9), Some(9));
+        assert_eq!(state.incoming_slot(36), Some(own_slot_id(0)));
+        assert_eq!(state.slot_position(0), Some((8.0, 142.0)));
+        assert_eq!(state.slot_position(9), Some((8.0, 84.0)));
+        assert_eq!(state.slot_position(own_slot_id(0)), Some((180.0, 11.0)));
+        assert_eq!(state.slot_position(own_slot_id(3)), Some((180.0, 65.0)));
+        state.set_machine_tag(&item_transporter_tag());
+        assert_eq!(state.machine_kind, "item");
+        let rect = state.button_rect(0);
+        let Action::Send(channel, bytes) = state.click((rect[0] + 1.0, rect[1] + 1.0), 0, 13)
+        else {
+            panic!("expected transporter button");
+        };
+        assert_eq!(channel, IF_TRANSPORTER_BTN_CHANNEL);
+        let mut r = Reader::new(&bytes);
+        assert_eq!(r.i64().unwrap(), pack_block_pos([4, 67, 4]));
+        let _button = r.varint().unwrap();
+        assert_eq!(r.varint().unwrap(), 1);
+        r.nbt().unwrap();
+        assert_eq!(r.remaining(), 0);
+        let sync_tag = Tag::compound([("Speed", Tag::Int(2))]);
+        let mut sync = Writer::new();
+        sync.i64(pack_block_pos([4, 67, 4]));
+        sync.nbt(&sync_tag);
+        sync.varint(1);
+        sync.varint(0);
+        assert!(
+            state
+                .payload(IF_TRANSPORTER_SYNC_CHANNEL, &sync.data, 13)
+                .unwrap()
+        );
+        assert!(state.machine_sync.is_some());
+        let mut other_side = Writer::new();
+        other_side.i64(pack_block_pos([4, 67, 4]));
+        other_side.nbt(&sync_tag);
+        other_side.varint(2);
+        other_side.varint(0);
+        assert!(
+            !state
+                .payload(IF_TRANSPORTER_SYNC_CHANNEL, &other_side.data, 13)
+                .unwrap()
+        );
+        let mut fixed = Writer::new();
+        fixed.i64(pack_block_pos([4, 67, 4]));
+        fixed.nbt(&sync_tag);
+        fixed.i32(1);
+        fixed.i32(0);
+        assert!(
+            state
+                .payload(IF_TRANSPORTER_SYNC_CHANNEL, &fixed.data, 13)
+                .is_err()
+        );
+        let mut bad_side = Writer::new();
+        bad_side.i64(pack_block_pos([4, 67, 4]));
+        bad_side.varint(6);
+        assert!(State::open(id, &bad_side.data).unwrap().is_err());
+    }
+
+    // TransmogTableMenu: addPlayerInventory(19, 118), addPlayerHotbar(19, 176),
+    // addPlayerArmor(6, 26), then the transmog slot at (33, 54).
+    #[test]
+    fn transmog_player_rows_and_paging_follow_transmog_table_menu() {
+        let mut state = State::open("irons_lib:transmog_menu", &[])
+            .unwrap()
+            .unwrap();
+        assert_eq!(state.slot_position(9), Some((19.0, 118.0)));
+        assert_eq!(state.slot_position(35), Some((163.0, 154.0)));
+        assert_eq!(state.slot_position(0), Some((19.0, 176.0)));
+        assert_eq!(state.slot_position(503), Some((6.0, 26.0)));
+        assert_eq!(state.incoming_slot(0), Some(9));
+        assert_eq!(state.incoming_slot(27), Some(0));
+        assert_eq!(state.incoming_slot(36), Some(503));
+        assert_eq!(state.incoming_slot(40), Some(300));
+        for idx in 0..4 {
+            let rect = state.button_rect(idx);
+            for slot in 0..36 {
+                let (x, y) = state.slot_position(slot).unwrap();
+                assert!(
+                    !contains(rect, (x + 8.0, y + 8.0)),
+                    "button {idx} covers slot {slot}"
+                );
+            }
+        }
+        // Paging stays below the six candidate rows, so it is reachable with many colours.
+        state.set_candidates(
+            (0..8)
+                .map(|id| (id, format!("Colour {id}"), None))
+                .collect(),
+        );
+        let next = state.button_rect(3);
+        assert!(matches!(
+            state.click((next[0] + 1.0, next[1] + 1.0), 0, 2),
+            Action::Consumed
+        ));
+        assert_eq!(state.candidate_offset, 2);
+    }
+
+    // ScrollForgeScreen.onClose calls setSelectedSpell(SpellRegistry.none()), which sends
+    // ScrollForgeSelectSpellPacket(blockPos, "irons_spellbooks:none"): x, y, z ints and a UTF
+    // string.
+    #[test]
+    fn scroll_forge_close_resets_selected_spell_once() {
+        let id = "irons_spellbooks:scroll_forge_menu";
+        let mut state = State::open(id, &extra_for(Variant::IronsScrollForge))
+            .unwrap()
+            .unwrap();
+        let Action::Send(channel, bytes) = state.close_action() else {
+            panic!("expected the none-spell reset");
+        };
+        assert_eq!(channel, "irons_spellbooks:scroll_forge_select_spell");
+        let mut r = Reader::new(&bytes);
+        assert_eq!(r.i32().unwrap(), 1);
+        assert_eq!(r.i32().unwrap(), 64);
+        assert_eq!(r.i32().unwrap(), 1);
+        assert_eq!(r.string(32767).unwrap(), "irons_spellbooks:none");
+        assert_eq!(r.remaining(), 0);
+        assert!(matches!(state.close_action(), Action::Ignored));
+        let mut without_pos = State::open(id, &[]).unwrap().unwrap();
+        assert!(matches!(without_pos.close_action(), Action::Ignored));
+        assert!(State::open(id, &[0; 7]).unwrap().is_err());
+        assert!(State::open(id, &[0; 9]).unwrap().is_err());
+    }
+
+    // UncraftingScreen.init: CycleButtons at (40, 22) op 0, (40, 55) op 1, (121, 22) op 4 and
+    // (121, 55) op 5; the mini ingredient buttons at (27, 56) op 2 and (27, 63) op 3 exist
+    // only without disableIngredientSwitching. UncraftingGuiPacket writes the op as an int.
+    #[test]
+    fn tf_uncrafting_buttons_send_java_operation_ids() {
+        fn tf_config(disable_ingredient_switching: bool) -> Vec<u8> {
+            let mut w = Writer::new();
+            w.f64(1.0);
+            w.f64(1.0);
+            w.bool(false);
+            w.bool(disable_ingredient_switching);
+            w.bool(false);
+            w.bool(false);
+            w.varint(0);
+            w.bool(false);
+            w.varint(0);
+            w.bool(false);
+            w.data
+        }
+        fn tf_op(state: &mut State, point: (f32, f32)) -> i32 {
+            let Action::Send(channel, bytes) = state.click(point, 0, 1) else {
+                panic!("expected UncraftingGuiPacket");
+            };
+            assert_eq!(channel, TF_SWITCH_UNCRAFTING_CHANNEL);
+            assert_eq!(bytes.len(), 4);
+            Reader::new(&bytes).i32().unwrap()
+        }
+        let mut state = State::open("twilightforest:uncrafting", &[])
+            .unwrap()
+            .unwrap();
+        assert!(
+            state
+                .payload(TF_SYNC_UNCRAFTING_CHANNEL, &tf_config(false), 1)
+                .unwrap()
+        );
+        assert_eq!(state.buttons().len(), 6);
+        for (point, op) in [
+            ((41.0, 23.0), 0),
+            ((41.0, 56.0), 1),
+            ((28.0, 57.0), 2),
+            ((28.0, 64.0), 3),
+            ((122.0, 23.0), 4),
+            ((122.0, 56.0), 5),
+        ] {
+            assert_eq!(tf_op(&mut state, point), op);
+        }
+        assert!(
+            state
+                .payload(TF_SYNC_UNCRAFTING_CHANNEL, &tf_config(true), 1)
+                .unwrap()
+        );
+        assert_eq!(state.buttons().len(), 4);
+        assert_eq!(state.button_rect(2), [121.0, 22.0, 14.0, 9.0]);
+        assert!(matches!(state.click((28.0, 57.0), 0, 1), Action::Ignored));
+        assert_eq!(tf_op(&mut state, (122.0, 56.0)), 5);
+    }
+
+    // WorkbenchScreen.init places the craft ImageButton 72x18 at (9, 101); craft() sends the
+    // chosen result and the shift flag, then WorkbenchMenu.reset clears the input selection.
+    #[test]
+    fn chipped_craft_resets_selection_like_workbench_menu() {
+        let mut state = State::open("chipped:workbench", &[]).unwrap().unwrap();
+        assert_eq!(state.button_rect(0), [9.0, 101.0, 72.0, 18.0]);
+        for shift in [false, true] {
+            assert!(matches!(state.click((87.0, 168.0), 0, 12), Action::Ignored));
+            assert_eq!(state.selected_player_slot(), Some(9));
+            state.set_candidates(vec![(
+                4,
+                "minecraft:mossy_stone_bricks".into(),
+                Some(Stack::new(4, 1)),
+            )]);
+            assert!(matches!(
+                state.click((184.0, 20.0), 0, 12),
+                Action::Consumed
+            ));
+            let rect = state.button_rect(usize::from(shift));
+            let Action::SendStack(channel, prefix, stack, suffix) =
+                state.click((rect[0] + 1.0, rect[1] + 1.0), 0, 12)
+            else {
+                panic!("expected chipped craft");
+            };
+            assert_eq!(channel, "chipped:craft");
+            assert!(prefix.is_empty());
+            assert_eq!(stack, Some(Stack::new(4, 1)));
+            assert_eq!(suffix, vec![u8::from(shift)]);
+            assert_eq!(state.selected_player_slot(), None);
+            assert!(state.candidates.is_empty());
+            assert!(matches!(
+                state.click((rect[0] + 1.0, rect[1] + 1.0), 0, 12),
+                Action::Consumed
+            ));
+        }
+        // Paging sits below the six candidate rows, so it still works with eight results.
+        state.set_candidates((0..8).map(|id| (id, format!("Block {id}"), None)).collect());
+        let next = state.button_rect(3);
+        assert!(matches!(
+            state.click((next[0] + 1.0, next[1] + 1.0), 0, 12),
+            Action::Consumed
+        ));
+        assert_eq!(state.candidate_offset, 2);
+    }
+
+    // click() runs before slot clicks, so a button rect over a slot centre would steal it.
+    #[test]
+    fn changed_magic_menus_keep_buttons_off_slot_centres() {
+        for id in [
+            "apotheosis:salvage",
+            "apotheosis:gem_cutting",
+            "apotheosis:gem_case",
+            "apothic_enchanting:raven_enchanting_table",
+            "irons_lib:transmog_menu",
+            "irons_spellbooks:scroll_forge_menu",
+            "l2artifacts:filtered",
+            "l2artifacts:recycle",
+            "l2artifacts:upgrade",
+            "l2artifacts:augment",
+            "l2artifacts:shape",
+            "industrialforegoing:transporter",
+            "chipped:workbench",
+            "twilightforest:uncrafting",
+        ] {
+            let variant = Variant::from_id(id).unwrap();
+            let mut state = State::open(id, &extra_for(variant)).unwrap().unwrap();
+            if variant == Variant::IfTransporter {
+                state.sync_contents_count(40);
+                state.set_machine_tag(&item_transporter_tag());
+                assert_eq!(state.buttons().len(), 5);
+            }
+            let slots: Vec<usize> = (0..state.wire_slot_count())
+                .filter_map(|wire| state.incoming_slot(wire))
+                .collect();
+            for idx in 0..state.buttons().len() {
+                let rect = state.button_rect(idx);
+                for &slot in &slots {
+                    let (x, y) = state.slot_position(slot).unwrap();
+                    assert!(
+                        !contains(rect, (x + 8.0, y + 8.0)),
+                        "{id} button {idx} covers slot {slot}"
+                    );
+                }
+            }
+        }
     }
 }

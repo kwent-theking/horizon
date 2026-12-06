@@ -51,6 +51,30 @@ fn background(id: &str) -> Option<Background> {
         "aether:incubator" => {
             Background::new("aether:gui/menu/incubator", 176.0, 166.0, 256.0, 256.0)
         }
+        "cataclysm:weapon_fusion" => {
+            Background::new("cataclysm:gui/fusion", 176.0, 166.0, 256.0, 256.0)
+        }
+        "createfood:cloth_sack" | "createfood:cloth_sack_item" => {
+            Background::new("createfood:gui/cloth_sack", 176.0, 168.0, 256.0, 256.0)
+        }
+        "createfood:ration_box" | "createfood:ration_box_item" => {
+            Background::new("createfood:gui/ration_box", 176.0, 168.0, 256.0, 256.0)
+        }
+        "deep_aether:combiner_menu" => {
+            Background::new("deep_aether:gui/combiner_gui", 176.0, 166.0, 256.0, 256.0)
+        }
+        "graveyard:ossuary_screen_handler" => {
+            Background::new("gui/container/stonecutter", 176.0, 166.0, 256.0, 256.0)
+        }
+        "mowziesmobs:sculptor_trade" => {
+            Background::new("mowziesmobs:gui/container/umvuthi_trade", 176.0, 166.0, 256.0, 256.0)
+        }
+        "mowziesmobs:umvuthana_trade" => {
+            Background::new("mowziesmobs:gui/container/umvuthana", 176.0, 166.0, 256.0, 256.0)
+        }
+        "naturalist:elephant" => {
+            Background::new("naturalist:gui/container/elephant", 176.0, 204.0, 288.0, 288.0)
+        }
         "apotheosis:augmenting" => {
             Background::new("apotheosis:gui/augmenting", 176.0, 222.0, 256.0, 307.0)
         }
@@ -267,6 +291,89 @@ mod tests {
             );
         }
         assert_eq!(background("ae2:inscriber"), None);
+    }
+
+    #[test]
+    fn batch_k_backdrops_match_java_regions_and_sheet_sizes() {
+        let cases = [
+            // GUIWeponfusion and ItemCombinerScreen.
+            (
+                "cataclysm:weapon_fusion",
+                "cataclysm:gui/fusion",
+                [0.0, 0.0, 176.0, 166.0],
+                [256.0, 256.0],
+            ),
+            // ClothSackBlockScreen.
+            (
+                "createfood:cloth_sack",
+                "createfood:gui/cloth_sack",
+                [0.0, 0.0, 176.0, 168.0],
+                [256.0, 256.0],
+            ),
+            // ClothSackItemScreen.
+            (
+                "createfood:cloth_sack_item",
+                "createfood:gui/cloth_sack",
+                [0.0, 0.0, 176.0, 168.0],
+                [256.0, 256.0],
+            ),
+            // RationBoxBlockScreen.
+            (
+                "createfood:ration_box",
+                "createfood:gui/ration_box",
+                [0.0, 0.0, 176.0, 168.0],
+                [256.0, 256.0],
+            ),
+            // RationBoxItemScreen.
+            (
+                "createfood:ration_box_item",
+                "createfood:gui/ration_box",
+                [0.0, 0.0, 176.0, 168.0],
+                [256.0, 256.0],
+            ),
+            // CombinerScreen and AbstractRecipeBookScreen.
+            (
+                "deep_aether:combiner_menu",
+                "deep_aether:gui/combiner_gui",
+                [0.0, 0.0, 176.0, 166.0],
+                [256.0, 256.0],
+            ),
+            // OssuaryScreen.
+            (
+                "graveyard:ossuary_screen_handler",
+                "gui/container/stonecutter",
+                [0.0, 0.0, 176.0, 166.0],
+                [256.0, 256.0],
+            ),
+            // GuiSculptorTrade.
+            (
+                "mowziesmobs:sculptor_trade",
+                "mowziesmobs:gui/container/umvuthi_trade",
+                [0.0, 0.0, 176.0, 166.0],
+                [256.0, 256.0],
+            ),
+            // GuiUmvuthanaTrade.
+            (
+                "mowziesmobs:umvuthana_trade",
+                "mowziesmobs:gui/container/umvuthana",
+                [0.0, 0.0, 176.0, 166.0],
+                [256.0, 256.0],
+            ),
+            // ElephantInventoryScreen.
+            (
+                "naturalist:elephant",
+                "naturalist:gui/container/elephant",
+                [0.0, 0.0, 176.0, 204.0],
+                [288.0, 288.0],
+            ),
+        ];
+        for (id, sprite, source, sheet) in cases {
+            assert_eq!(
+                background(id),
+                Some(Background { sprite, source, sheet }),
+                "{id}"
+            );
+        }
     }
 
     #[test]

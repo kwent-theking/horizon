@@ -75,6 +75,7 @@ pub(super) const CONFIRM_AUTO_CRAFT_CHANNEL: &str = "ae2:confirm_auto_craft";
 pub(super) const QUICK_MOVE_PATTERN_CHANNEL: &str = "ae2:quick_move_pattern";
 pub(super) const SWAP_SLOTS_CHANNEL: &str = "ae2:swap_slots";
 const AMOUNT_FIELD: [f32; 4] = [8.0, 42.0, 88.0, 16.0];
+const CRAFT_AMOUNT_BACK: [f32; 4] = [152.0, -5.0, 20.0, 20.0];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Variant {
@@ -224,6 +225,7 @@ impl Variant {
             }
             Self::CraftingTerm | Self::WirelessCraftingTerm => (258.0, 222.0),
             Self::PatternAccessTerm => (210.0, 222.0),
+            Self::CraftAmount => (176.0, 107.0),
             Self::Interface => (176.0, 207.0),
             Self::PatternProvider => (176.0, 215.0),
             Self::CraftConfirm
@@ -489,7 +491,9 @@ impl State {
 
     pub(super) fn slot_locked(&self, slot: usize) -> bool {
         let raw_slot = if slot == 504 { 40 } else { slot };
-        self.held_slot == Some(raw_slot) || (self.toolbox && self.toolbox_slot == Some(raw_slot))
+        (self.variant == Variant::CraftAmount && slot == 300)
+            || self.held_slot == Some(raw_slot)
+            || (self.toolbox && self.toolbox_slot == Some(raw_slot))
     }
 
     pub(super) fn incoming_slot(&self, wire: usize) -> Option<usize> {
@@ -599,7 +603,10 @@ impl State {
                 _ => (386.0, 160.0),
             });
         }
-        if matches!(self.variant, Variant::CraftAmount | Variant::SetStockAmount) {
+        if self.variant == Variant::CraftAmount {
+            return Some((23.0, 53.0));
+        }
+        if self.variant == Variant::SetStockAmount {
             return Some((34.0, 70.0));
         }
         let (columns, top) = match self.variant {
@@ -715,7 +722,14 @@ impl State {
 
     fn button_rect(&self, index: usize) -> [f32; 4] {
         let (w, _) = self.variant.size();
-        if self.variant == Variant::PatternAccessTerm {
+        if self.variant == Variant::CraftAmount {
+            match self.action_buttons()[index].0 {
+                "confirm" => [120.0, 51.0, 38.0, 20.0],
+                "returnToParent" => CRAFT_AMOUNT_BACK,
+                "missing" => [20.0, 80.0, 58.0, 15.0],
+                _ => [84.0, 80.0, 74.0, 15.0],
+            }
+        } else if self.variant == Variant::PatternAccessTerm {
             [174.0, 20.0 + index as f32 * 18.0, 34.0, 15.0]
         } else if self.variant == Variant::CellWorkbench {
             [201.0, 18.0 + index as f32 * 18.0, 88.0, 15.0]
@@ -725,9 +739,11 @@ impl State {
     }
 
     pub(super) fn contains_extension(&self, point: (f32, f32)) -> bool {
-        self.configuration_controls()
-            .iter()
-            .any(|(_, _, rect)| contains(*rect, point))
+        (self.variant == Variant::CraftAmount && contains(CRAFT_AMOUNT_BACK, point))
+            || self
+                .configuration_controls()
+                .iter()
+                .any(|(_, _, rect)| contains(*rect, point))
     }
 
     pub(super) fn stonecutting_input_slot(&self) -> Option<usize> {
@@ -875,6 +891,14 @@ impl State {
             .crafting_order
             .iter()
             .filter_map(|serial| self.details.crafting.get(serial))
+    }
+
+    fn amount_rect(&self) -> [f32; 4] {
+        if self.variant == Variant::CraftAmount {
+            [48.0, 55.0, 66.0, 12.0]
+        } else {
+            AMOUNT_FIELD
+        }
     }
 
     fn has_amount_field(&self) -> bool {
@@ -1058,7 +1082,7 @@ impl State {
                 return gui_action_opt(container_id, "selectCpu", Some(&cpu.serial.to_string()));
             }
         }
-        if self.has_amount_field() && contains(AMOUNT_FIELD, point) {
+        if self.has_amount_field() && contains(self.amount_rect(), point) {
             self.focused = true;
             return Click::Consumed;
         }
@@ -1777,6 +1801,9 @@ impl State {
                                 && !self.details.no_cpu
                         }
                         "cancelCrafting" | "toggleScheduling" => !self.details.crafting.is_empty(),
+                        "confirm" if self.variant == Variant::CraftAmount => {
+                            self.entered_amount(1, i64::from(i32::MAX)).is_some()
+                        }
                         _ => true,
                     },
                 }
@@ -1827,7 +1854,7 @@ impl State {
             }
         }
         if self.has_amount_field() {
-            let [x, y, w, h] = AMOUNT_FIELD;
+            let [x, y, w, h] = self.amount_rect();
             nodes.push(Node {
                 id: format!("{}-amount", self.variant.id()),
                 kind: Kind::Field,
@@ -1935,19 +1962,6 @@ impl State {
         if !summary.is_empty() {
             batch.text(atlas, &summary, ox + 8.0, oy + 44.0, 0xff202020, false);
         }
-        if self.variant == Variant::CraftAmount {
-            batch.text(
-                atlas,
-                &format!(
-                    "Missing:{} Auto:{}",
-                    self.details.craft_missing, self.details.auto_start
-                ),
-                ox + 8.0,
-                oy + 62.0,
-                0xff404040,
-                false,
-            );
-        }
         let secondary = match self.variant {
             Variant::CraftConfirm => format!(
                 "CPU {}B / {} coprocessors",
@@ -1984,7 +1998,7 @@ impl State {
             batch.clip_since(start, ox + 27.0, top, ox + 134.0, top + 19.0);
         }
         if self.has_amount_field() {
-            let [x, y, w, h] = AMOUNT_FIELD;
+            let [x, y, w, h] = self.amount_rect();
             recessed_panel(batch, atlas, [ox + x, oy + y, w, h], 0xff242424);
             let start = batch.vertices.len();
             let shift = (HudBatch::text_width(atlas, &self.amount_input) - w + 8.0).max(0.0);
@@ -2005,14 +2019,24 @@ impl State {
             batch.text(atlas, &label, ox + x + 3.0, oy + y + 4.0, 0xff202020, false);
             batch.clip_since(start, ox + x, oy + y, ox + x + w, oy + y + h);
         }
-        for (idx, (_, label)) in self.action_buttons().iter().enumerate() {
+        for (idx, (action, label)) in self.action_buttons().iter().enumerate() {
             let rect @ [x, y, bw, bh] = self.button_rect(idx);
-            let fill = if contains(rect, point) {
+            let fill = if self.variant == Variant::CraftAmount
+                && *action == "confirm"
+                && self.entered_amount(1, i64::from(i32::MAX)).is_none()
+            {
+                0xff888888
+            } else if contains(rect, point) {
                 0xffeeeeee
             } else {
                 0xffaaaaaa
             };
             recessed_panel(batch, atlas, [ox + x, oy + y, bw, bh], fill);
+            let label = if self.variant == Variant::CraftAmount && *action == "returnToParent" {
+                "<"
+            } else {
+                *label
+            };
             batch.text(atlas, label, ox + x + 4.0, oy + y + 3.0, 0xff202020, false);
         }
         if contains([8.0, 64.0, 126.0, 100.0], point) {
@@ -3528,5 +3552,53 @@ mod tests {
                 (4, "export_grid".to_string(), None)
             );
         }
+    }
+
+    #[test]
+    fn ae2_craft_amount_uses_inaccessible_result_and_number_widget_bounds() {
+        // CraftAmountMenu, CraftAmountScreen and craft_amount.json.
+        let mut extra = Writer::new();
+        extra.string("appeng.menu.locator.PartLocator");
+        extra.i64(pack_block_pos([-5, 64, 12]));
+        extra.varint(3);
+        extra.bool(true);
+        let variant = Variant::CraftAmount;
+        let mut state = State::open(variant, &extra.data, None).unwrap();
+        assert!(state.from_submenu);
+        for end in 1..extra.data.len() {
+            assert!(State::open(variant, &extra.data[..end], None).is_err(), "{end}");
+        }
+        extra.u8(0);
+        assert!(State::open(variant, &extra.data, None).is_err());
+
+        assert_eq!(variant.size(), (176.0, 107.0));
+        assert!(state.hides_inventory());
+        assert_eq!(state.wire_slot_count(), 1);
+        assert_eq!(state.incoming_slot(0), Some(300));
+        assert_eq!(state.incoming_slot(1), None);
+        assert_eq!(state.slot_position(300), Some((23.0, 53.0)));
+        assert!(state.slot_locked(300));
+
+        let nodes = state.nodes((0.0, 0.0));
+        let next = nodes.iter().find(|node| node.id.ends_with("-confirm")).unwrap();
+        assert_eq!(next.rect, [120.0, 51.0, 38.0, 20.0]);
+        assert!(next.enabled);
+        let field = nodes.iter().find(|node| node.id.ends_with("-amount")).unwrap();
+        assert_eq!(field.rect, [48.0, 55.0, 66.0, 12.0]);
+        assert!(matches!(state.click((49.0, 56.0), 0, 6), Click::Consumed));
+        assert!(state.focused);
+        typed(&mut state, "=0");
+        let nodes = state.nodes((0.0, 0.0));
+        assert!(nodes.iter().any(|node| node.id.ends_with("-confirm") && !node.enabled));
+        assert!(matches!(state.click((121.0, 52.0), 0, 6), Click::Consumed));
+
+        typed(&mut state, "=257");
+        let Click::Send(CONFIRM_AUTO_CRAFT_CHANNEL, bytes) = state.click((121.0, 52.0), 0, 6)
+        else {
+            panic!("Next must send ConfirmAutoCraftPacket");
+        };
+        assert_eq!(bytes, [0, 0, 1, 1, 1, 0]);
+        assert!(state.contains_extension((153.0, -4.0)));
+        assert_returns_to_parent(state.click((153.0, -4.0), 0, 6));
     }
 }

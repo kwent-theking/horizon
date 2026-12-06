@@ -2,7 +2,7 @@
 
 use super::{Game, Screen};
 use horizon_client::widgets::{Kind, Node};
-use horizon_client::{hud::HudBatch, items::ItemStack, text::Text};
+use horizon_client::{hud::HudBatch, items::ItemStack, menu::Input, text::Text};
 use horizon_core::random::RandomSource;
 use horizon_protocol::{
     Result,
@@ -70,6 +70,34 @@ pub(super) enum Menu {
 }
 
 impl Menu {
+    pub(super) fn bind_elephant(&mut self, entity: i32, chested: bool) {
+        if let Self::Standard(state) = self {
+            state.bind_elephant(entity, chested);
+        }
+    }
+
+    pub(super) fn sync_elephant_chested(&mut self, entity: i32, chested: bool) {
+        if let Self::Standard(state) = self {
+            state.sync_elephant_chested(entity, chested);
+        }
+    }
+
+    pub(super) fn filter_slots(&self, slots: &mut Vec<usize>, items: &[Option<ItemStack>]) {
+        match self {
+            Self::Ae2Machine(state) => {
+                if let Some(data) = state.processing() {
+                    slots.retain(|&slot| data.slot_active(slot, items));
+                }
+            }
+            Self::Standard(state) => slots.retain(|&slot| state.slot_active(slot)),
+            Self::ComputerCraft(state) => state.filter_slots(slots),
+            Self::StorageMenu(state) => state.filter_slots(slots),
+            Self::Equipment(state) => state.filter_slots(slots),
+            Self::MagicTech(state) => state.filter_slots(slots),
+            _ => {}
+        }
+    }
+
     pub(super) fn context_target(&self) -> Option<[i32; 3]> {
         match self {
             Self::Standard(state) => state.context_target(),
@@ -995,6 +1023,26 @@ impl Game<'_> {
         self.remote.as_ref()?.mod_menu.as_ref()
     }
 
+    pub(super) fn mod_menu_is_pocket_overlay(&self) -> bool {
+        matches!(self.mod_menu(), Some(Menu::ComputerCraft(state)) if state.variant.no_terminal_screen())
+    }
+
+    pub(super) fn mod_menu_blocks_controller_slot(&self, slot: usize, input: Input) -> bool {
+        matches!(self.mod_menu(), Some(Menu::Create(state))
+            if state.blocks_controller_slot(slot, self.selected, input))
+    }
+
+    pub(super) fn mod_menu_ghost_edit(
+        &self,
+        slot: usize,
+        input: Input,
+    ) -> Option<Option<ItemStack>> {
+        let Some(Menu::Create(state)) = self.mod_menu() else {
+            return None;
+        };
+        state.ghost_edit(slot, input, self.carried.as_ref())
+    }
+
     fn mod_menu_mut(&mut self) -> Option<&mut Menu> {
         self.remote.as_mut()?.mod_menu.as_mut()
     }
@@ -1014,18 +1062,8 @@ impl Game<'_> {
     }
 
     pub(super) fn mod_menu_filter_slots(&self, slots: &mut Vec<usize>) {
-        match self.mod_menu() {
-            Some(Menu::Ae2Machine(state)) => {
-                if let Some(data) = state.processing() {
-                    let items = self.mod_menu_slots();
-                    slots.retain(|&slot| data.slot_active(slot, items));
-                }
-            }
-            Some(Menu::ComputerCraft(state)) => state.filter_slots(slots),
-            Some(Menu::StorageMenu(state)) => state.filter_slots(slots),
-            Some(Menu::Equipment(state)) => state.filter_slots(slots),
-            Some(Menu::MagicTech(state)) => state.filter_slots(slots),
-            _ => {}
+        if let Some(menu) = self.mod_menu() {
+            menu.filter_slots(slots, self.mod_menu_slots());
         }
     }
 
@@ -1318,6 +1356,12 @@ impl Game<'_> {
                     |key, fallback| self.translate(key, fallback),
                     background_drawn,
                 );
+                if state.id() == "cataclysm:weapon_fusion" {
+                    let slots = self.mod_menu_slots();
+                    let occupied =
+                        std::array::from_fn(|i| slots.get(i).is_some_and(Option::is_some));
+                    state.draw_weapon_fusion_error(batch, atlas, origin, occupied);
+                }
             }
             Menu::Create(state) => {
                 state.draw(batch, atlas, origin, &title, self.cursor, background_drawn);
@@ -1816,7 +1860,9 @@ impl Game<'_> {
             return;
         }
         let limit = match self.mod_menu() {
-            Some(Menu::ComputerCraft(state)) => state.upload_max_size.clamp(0, 16 * 1024 * 1024) as u64,
+            Some(Menu::ComputerCraft(state)) if !state.variant.no_terminal_screen() => {
+                state.upload_max_size.clamp(0, 16 * 1024 * 1024) as u64
+            }
             _ => return,
         };
         if limit == 0 {
@@ -1861,6 +1907,12 @@ impl Game<'_> {
             storage_menus::Action::Consumed => true,
             storage_menus::Action::Send(channel, data) => {
                 self.send_storage_action(ae2::Click::Send(channel, data))
+            }
+            storage_menus::Action::SendPair(packets) => {
+                for (channel, data) in packets {
+                    self.send_storage_action(ae2::Click::Send(channel, data));
+                }
+                true
             }
             storage_menus::Action::Button(button) => self.send_container_button(button),
         }
@@ -1979,7 +2031,7 @@ impl Game<'_> {
         }
         self.create_ghost_click(pos, button);
         if let Some(Menu::Create(state)) = self.mod_menu_mut() {
-            // FactoryPanelSetItemScreen: confirm closes the container; Create saves the filter.
+            // Create saves ghost menus when their confirm button closes the container.
             if state.confirm_at(pos, button) {
                 self.close_container();
                 self.screen = Screen::Playing;
@@ -1987,6 +2039,16 @@ impl Game<'_> {
                 return true;
             }
             let action = state.click(pos, button);
+            let cleared = if state.variant.is_ghost_editor()
+                && matches!(&action, ae2::Click::Send(create_menus::CLEAR_CONTAINER_CHANNEL, _))
+            {
+                state.slot_count()
+            } else {
+                0
+            };
+            for slot in 0..cleared {
+                *self.container_slot_mut(slot) = None;
+            }
             let sent = self.send_storage_action(action);
             return self.flush_create_categories(false) || sent;
         }
@@ -2081,12 +2143,25 @@ impl Game<'_> {
     }
 
     pub(super) fn mod_menu_scroll(&mut self, delta: f32) -> bool {
+        if self.mod_menu_is_pocket_overlay() {
+            self.selected = horizon_client::mouse::ScrollWheelHandler::next_selection(
+                f64::from(delta),
+                self.selected as i32,
+                9,
+            ) as usize;
+            return true;
+        }
         let Some(pos) = self.mod_menu_mouse() else {
             return false;
         };
         let id = self.remote_menu_id();
         if let Some(Menu::Ae2Extra(state)) = self.mod_menu_mut()
             && state.wheel(pos, delta)
+        {
+            return true;
+        }
+        if let Some(Menu::Standard(state)) = self.mod_menu_mut()
+            && state.wheel(delta)
         {
             return true;
         }

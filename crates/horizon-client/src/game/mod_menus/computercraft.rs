@@ -12,7 +12,7 @@ use horizon_client::{
 use horizon_protocol::{
     Error, Result,
     buf::{Reader, Writer, unpack_block_pos},
-    item::decode_slot_767,
+    item::{Stack, decode_slot_767},
 };
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -87,8 +87,12 @@ impl Variant {
         )
     }
 
+    pub(super) fn no_terminal_screen(self) -> bool {
+        matches!(self, Self::PocketNoTerm | Self::PocketLectern)
+    }
+
     pub(super) fn hides_inventory(self) -> bool {
-        matches!(self, Self::Printout)
+        self.no_terminal_screen() || self == Self::Printout
     }
 
     pub(super) fn own_slots(self) -> usize {
@@ -113,7 +117,7 @@ impl Variant {
 
     pub(super) fn size(self) -> (f32, f32) {
         match self {
-            Self::Turtle => (298.0, 224.0),
+            Self::Turtle => (295.0, 217.0),
             Self::Computer | Self::PocketNoTerm | Self::PocketLectern => (260.0, 190.0),
             Self::DiskDrive | Self::Printer => (176.0, 166.0),
             Self::Printout => (210.0, 220.0),
@@ -184,6 +188,7 @@ pub(super) struct State {
     pub(super) terminal: Option<TerminalState>,
     pub(super) upload_max_size: i32,
     pub(super) lectern_pos: Option<[i32; 3]>,
+    display_stack: Option<Stack>,
     pub(super) is_on: bool,
     pub(super) selected_slot: i32,
     pub(super) is_printing: bool,
@@ -210,11 +215,15 @@ impl State {
         let mut terminal = None;
         let mut upload_max_size = 0;
         let mut lectern_pos = None;
+        let mut display_stack = None;
 
-        if variant.has_terminal() && !extra.is_empty() {
+        if variant.has_terminal() && (variant != Variant::Computer || !extra.is_empty()) {
             family = r.varint()?;
+            if !(0..=2).contains(&family) {
+                return Err(Error::new("invalid ComputerCraft computer family"));
+            }
             terminal = Some(TerminalState::decode(&mut r)?);
-            let _display_stack = decode_slot_767(&mut r)?;
+            display_stack = decode_slot_767(&mut r)?;
             upload_max_size = r.varint()?;
             if variant == Variant::PocketLectern {
                 lectern_pos = Some(unpack_block_pos(r.i64()?));
@@ -234,11 +243,12 @@ impl State {
             terminal,
             upload_max_size,
             lectern_pos,
+            display_stack,
             is_on: false,
             selected_slot: 0,
             is_printing: false,
             current_page: 0,
-            focused: false,
+            focused: variant == Variant::Turtle || variant.no_terminal_screen(),
             last_upload_msg: None,
             upload_result: None,
             document_title: String::new(),
@@ -294,7 +304,9 @@ impl State {
     }
 
     pub(super) fn filter_slots(&self, slots: &mut Vec<usize>) {
-        if self.variant.hotbar_only() {
+        if self.variant.no_terminal_screen() {
+            slots.clear();
+        } else if self.variant.hotbar_only() {
             slots.retain(|&s| s < 9);
         } else if self.variant == Variant::Printout {
             slots.retain(|&s| s >= 300);
@@ -397,6 +409,23 @@ impl State {
         }
     }
 
+    fn printing_overlay(&self) -> Option<[f32; 4]> {
+        (self.variant == Variant::Printer && self.is_printing)
+            .then_some([34.0, 21.0, 25.0, 45.0])
+    }
+
+    fn turtle_selection(&self) -> Option<[f32; 4]> {
+        if self.variant != Variant::Turtle || !(0..16).contains(&self.selected_slot) {
+            return None;
+        }
+        Some([
+            190.0 + (self.selected_slot % 4) as f32 * 18.0,
+            132.0 + (self.selected_slot / 4) as f32 * 18.0,
+            22.0,
+            22.0,
+        ])
+    }
+
     pub(super) fn payload(&mut self, window: i32, channel: &str, bytes: &[u8]) -> Result<bool> {
         if !self.variant.has_terminal()
             || !matches!(channel, COMPUTER_TERMINAL_CHANNEL | UPLOAD_RESULT_CHANNEL)
@@ -447,7 +476,10 @@ impl State {
         upload_id: u128,
         files: &[(String, Vec<u8>)],
     ) -> Result<Vec<Action>> {
-        if !self.variant.has_terminal() || self.upload_max_size <= 0 {
+        if !self.variant.has_terminal()
+            || self.variant.no_terminal_screen()
+            || self.upload_max_size <= 0
+        {
             return Err(Error::new("this computer does not accept file uploads"));
         }
         if files.is_empty() || files.len() > 32 {
@@ -500,15 +532,23 @@ impl State {
     }
 
     fn terminal_rect(&self) -> [f32; 4] {
+        if self.variant == Variant::Turtle
+            && let Some(terminal) = &self.terminal
+        {
+            return [
+                27.0,
+                10.0,
+                terminal.width as f32 * 6.0,
+                terminal.height as f32 * 9.0,
+            ];
+        }
         [14.0, 18.0, self.variant.size().0 - 84.0, 110.0]
     }
 
     fn buttons(&self) -> &'static [(&'static str, &'static str)] {
         match self.variant {
-            Variant::Computer
-            | Variant::PocketNoTerm
-            | Variant::PocketLectern
-            | Variant::Turtle => &[("on", "Power"), ("reboot", "Reboot"), ("terminate", "Term")],
+            Variant::Computer => &[("on", "Power"), ("reboot", "Reboot"), ("terminate", "Term")],
+            Variant::Turtle => &[("on", "Power"), ("terminate", "Term")],
             Variant::Printout => &[("prev", "Prev"), ("next", "Next")],
             _ => &[],
         }
@@ -518,6 +558,8 @@ impl State {
         let (w, _) = self.variant.size();
         if self.variant == Variant::Printout {
             [8.0 + idx as f32 * (w - 72.0), 198.0, 56.0, 15.0]
+        } else if self.variant == Variant::Turtle {
+            [4.0, 13.0 + idx as f32 * 16.0, 12.0, 12.0]
         } else {
             [w - 64.0, 18.0 + idx as f32 * 18.0, 56.0, 15.0]
         }
@@ -539,6 +581,9 @@ impl State {
                 return Action::Button(100 + self.current_page + 1);
             }
             return Action::Ignored;
+        }
+        if self.variant.no_terminal_screen() {
+            return Action::Consumed;
         }
         if !self.variant.has_terminal() {
             return Action::Ignored;
@@ -575,11 +620,16 @@ impl State {
             self.mouse_press = Some((button, cell));
             return Self::mouse_event(container_id, 0, i32::from(button) + 1, cell);
         }
-        self.focused = false;
+        if self.variant != Variant::Turtle {
+            self.focused = false;
+        }
         Action::Ignored
     }
 
     fn terminal_cell(&self, point: (f32, f32)) -> Option<[i32; 2]> {
+        if self.variant.no_terminal_screen() {
+            return None;
+        }
         let terminal = self.terminal.as_ref()?;
         let rect @ [x, y, w, h] = self.terminal_rect();
         if !contains(rect, point) {
@@ -822,6 +872,10 @@ impl State {
             "document_pages": self.page_count(),
             "document_lines": self.document_lines.len(),
             "lectern": self.lectern_pos,
+            "display_stack": self.display_stack.as_ref().map(|stack| json!({
+                "item": stack.item,
+                "count": stack.count,
+            })),
             "terminal": self.terminal.as_ref().map(|t| json!({
                 "width": t.width,
                 "height": t.height,
@@ -856,7 +910,7 @@ impl State {
                 }
             })
             .collect();
-        if self.variant.has_terminal() {
+        if self.variant.has_terminal() && !self.variant.no_terminal_screen() {
             let [x, y, w, h] = self.terminal_rect();
             out.push(Node {
                 id: format!("{}-terminal", self.variant.id()),
@@ -916,9 +970,32 @@ impl State {
         cursor: (f32, f32),
         background_drawn: bool,
     ) {
+        if self.variant.no_terminal_screen() {
+            let message = "Pocket computer open. Press ESC to close.";
+            let (x, _) = batch.centered_origin(HudBatch::text_width(atlas, message), 0.0);
+            batch.text(atlas, message, x, 10.0, u32::MAX, true);
+            return;
+        }
         if !background_drawn {
             let (w, h) = self.variant.size();
             recessed_panel(batch, atlas, [ox, oy, w, h], 0xffc6c6c6);
+        }
+        if let Some([x, y, w, h]) = self.printing_overlay()
+            && let Some(mut rect) = atlas.sprites.get("computercraft:gui/printer").copied()
+        {
+            let du = (rect.u1 - rect.u0) / 256.0;
+            let dv = (rect.v1 - rect.v0) / 256.0;
+            rect.u0 += 176.0 * du;
+            rect.u1 = rect.u0 + w * du;
+            rect.v1 = rect.v0 + h * dv;
+            batch.rect_uv(ox + x, oy + y, w, h, rect, u32::MAX);
+        }
+        if let Some([x, y, w, h]) = self.turtle_selection() {
+            let color = if self.family == 1 { 0xffffd847 } else { 0xffeeeeee };
+            batch.fill(atlas, ox + x, oy + y, w, 2.0, color);
+            batch.fill(atlas, ox + x, oy + y + h - 2.0, w, 2.0, color);
+            batch.fill(atlas, ox + x, oy + y + 2.0, 2.0, h - 4.0, color);
+            batch.fill(atlas, ox + x + w - 2.0, oy + y + 2.0, 2.0, h - 4.0, color);
         }
         let heading = if self.variant == Variant::Printout && !self.document_title.is_empty() {
             &self.document_title
@@ -927,11 +1004,13 @@ impl State {
         } else {
             title
         };
-        batch.text(atlas, heading, ox + 8.0, oy + 6.0, 0xff404040, false);
+        if self.variant != Variant::Turtle {
+            batch.text(atlas, heading, ox + 8.0, oy + 6.0, 0xff404040, false);
+        }
         if self.variant.has_terminal() {
             let [tx, ty, tw, th] = self.terminal_rect();
             recessed_panel(batch, atlas, [ox + tx, oy + ty, tw, th], 0xff111111);
-            if self.is_on {
+            if self.is_on || self.variant == Variant::Turtle {
                 if let Some(terminal) = &self.terminal {
                     Self::draw_terminal(terminal, batch, atlas, [ox + tx, oy + ty, tw, th]);
                 }
@@ -989,6 +1068,11 @@ impl State {
                 0xffaaaaaa
             };
             recessed_panel(batch, atlas, [ox + x, oy + y, bw, bh], fill);
+            let label = if self.variant == Variant::Turtle {
+                if idx == 0 { "P" } else { "T" }
+            } else {
+                label
+            };
             batch.text(atlas, label, ox + x + 4.0, oy + y + 3.0, 0xff202020, false);
         }
     }
@@ -1048,10 +1132,11 @@ fn terminal_char(ch: char) -> Option<u8> {
 #[cfg(test)]
 pub(super) fn fixture_extra(id: &str) -> Option<Vec<u8>> {
     let variant = Variant::from_id(id)?;
-    Some(if variant.has_terminal() {
-        tests::terminal_extra(variant == Variant::PocketLectern)
-    } else {
-        Vec::new()
+    Some(match variant {
+        // TurtleBlockEntity creates a 39 by 13 terminal.
+        Variant::Turtle => tests::terminal_extra_with_size(false, 39, 13),
+        _ if variant.has_terminal() => tests::terminal_extra(variant == Variant::PocketLectern),
+        _ => Vec::new(),
     })
 }
 
@@ -1120,17 +1205,21 @@ mod tests {
     }
 
     pub(super) fn terminal_extra(lectern: bool) -> Vec<u8> {
+        terminal_extra_with_size(lectern, 51, 19)
+    }
+
+    pub(super) fn terminal_extra_with_size(lectern: bool, width: i32, height: i32) -> Vec<u8> {
         let mut w = Writer::new();
         w.varint(0); // family
         // TerminalState
         w.bool(true); // Colour.
-        w.varint(51);
-        w.varint(19);
+        w.varint(width);
+        w.varint(height);
         w.varint(0);
         w.varint(0);
         w.bool(true);
         w.u8(0);
-        w.byte_array(&vec![0; 51 * 19 * 2 + 48]);
+        w.byte_array(&vec![0; (width * height * 2 + 48) as usize]);
         w.varint(0); // empty display_stack
         w.varint(1024); // upload_max_size
         if lectern {
@@ -1414,5 +1503,157 @@ mod tests {
         r.varint().unwrap();
         r.uuid().unwrap();
         assert_eq!(r.u8().unwrap(), 3);
+    }
+
+    #[test]
+    fn cc_disk_drive_places_disk_before_player_inventory_and_hotbar() {
+        // DiskDriveMenu and DiskDriveScreen.
+        let state = State::open("computercraft:disk_drive", &[]).unwrap().unwrap();
+        assert_eq!(state.variant.size(), (176.0, 166.0));
+        assert_eq!(state.wire_slot_count(), 37);
+        for (wire, slot, point) in [
+            (0, 300, (80.0, 35.0)),
+            (1, 9, (8.0, 84.0)),
+            (27, 35, (152.0, 120.0)),
+            (28, 0, (8.0, 142.0)),
+            (36, 8, (152.0, 142.0)),
+        ] {
+            assert_eq!(state.incoming_slot(wire), Some(slot));
+            assert_eq!(state.slot_position(slot), Some(point));
+        }
+        assert_eq!(state.incoming_slot(37), None);
+        assert!(State::open("computercraft:disk_drive", &[0]).unwrap().is_err());
+    }
+
+    #[test]
+    fn cc_printer_orders_trays_and_only_data_zero_shows_the_page() {
+        // PrinterMenu and PrinterScreen.
+        let mut state = State::open("computercraft:printer", &[]).unwrap().unwrap();
+        assert_eq!(state.variant.size(), (176.0, 166.0));
+        for (wire, slot, point) in [
+            (0, 300, (13.0, 35.0)),
+            (1, 301, (61.0, 22.0)),
+            (6, 306, (151.0, 22.0)),
+            (7, 307, (61.0, 49.0)),
+            (12, 312, (151.0, 49.0)),
+            (13, 9, (8.0, 84.0)),
+            (39, 35, (152.0, 120.0)),
+            (40, 0, (8.0, 142.0)),
+            (48, 8, (152.0, 142.0)),
+        ] {
+            assert_eq!(state.incoming_slot(wire), Some(slot));
+            assert_eq!(state.slot_position(slot), Some(point));
+        }
+        assert_eq!(state.incoming_slot(49), None);
+        state.set_data(1, 1);
+        assert_eq!(state.printing_overlay(), None);
+        state.set_data(0, -1);
+        assert_eq!(state.printing_overlay(), Some([34.0, 21.0, 25.0, 45.0]));
+        state.set_data(0, 0);
+        assert_eq!(state.printing_overlay(), None);
+        assert!(State::open("computercraft:printer", &[0]).unwrap().is_err());
+    }
+
+    #[test]
+    fn cc_turtle_syncs_upgrade_slots_selection_and_sidebar_packets() {
+        // TurtleMenu, TurtleScreen, ComputerSidebar and ComputerActionServerMessage.
+        let id = "computercraft:turtle";
+        let mut extra = terminal_extra_with_size(false, 39, 13);
+        extra[0] = 1; // Advanced family.
+        let mut state = State::open(id, &extra).unwrap().unwrap();
+        assert_eq!(state.family, 1);
+        assert_eq!(state.variant.size(), (295.0, 217.0));
+        for (wire, slot, point) in [
+            (0, 300, (193.0, 135.0)),
+            (15, 315, (247.0, 189.0)),
+            (16, 9, (25.0, 135.0)),
+            (43, 0, (25.0, 193.0)),
+            (51, 8, (169.0, 193.0)),
+            (52, 316, (271.0, 135.0)),
+            (53, 317, (271.0, 153.0)),
+        ] {
+            assert_eq!(state.incoming_slot(wire), Some(slot));
+            assert_eq!(state.slot_position(slot), Some(point));
+        }
+        assert_eq!(state.incoming_slot(54), None);
+        let nodes = state.nodes((0.0, 0.0));
+        assert_eq!(nodes.len(), 3);
+        assert_eq!(nodes[2].rect, [27.0, 10.0, 234.0, 117.0]);
+        state.set_data(1, 6);
+        assert_eq!(state.turtle_selection(), Some([226.0, 150.0, 22.0, 22.0]));
+        assert!(matches!(
+            state.click((5.0, 14.0), 0, 8),
+            Action::Send("computercraft:computer_action", bytes) if bytes == [8, 1]
+        ));
+        state.set_data(0, 1);
+        assert!(matches!(
+            state.click((5.0, 14.0), 0, 8),
+            Action::Send("computercraft:computer_action", bytes) if bytes == [8, 2]
+        ));
+        assert!(matches!(
+            state.click((5.0, 30.0), 0, 8),
+            Action::Send("computercraft:computer_action", bytes) if bytes == [8, 0]
+        ));
+        assert!(matches!(
+            state.click((34.0, 20.0), 0, 8),
+            Action::Send("computercraft:mouse_event", bytes) if bytes == [8, 0, 1, 2, 2]
+        ));
+        assert!(State::open(id, &[]).unwrap().is_err());
+        assert!(State::open(id, &extra[..extra.len() - 1]).unwrap().is_err());
+        extra[0] = 3;
+        assert!(State::open(id, &extra).unwrap().is_err());
+        extra[0] = 1;
+        extra.push(0);
+        assert!(State::open(id, &extra).unwrap().is_err());
+    }
+
+    #[test]
+    fn cc_pocket_no_term_syncs_hidden_hotbar_and_routes_keyboard_without_mouse() {
+        // ComputerMenuWithoutInventory, InvisibleSlot and NoTermComputerScreen.
+        let id = "computercraft:pocket_computer_no_term";
+        let mut extra = terminal_extra(false);
+        let display = extra.len() - 3;
+        drop(extra.splice(display..display + 1, [1, 42, 0, 0]));
+        let mut state = State::open(id, &extra).unwrap().unwrap();
+        assert_eq!(state.display_stack, Some(Stack::new(42, 1)));
+        assert_eq!(state.wire_slot_count(), 9);
+        for slot in 0..9 {
+            assert_eq!(state.incoming_slot(slot), Some(slot));
+        }
+        assert_eq!(state.incoming_slot(9), None);
+        assert!(state.hides_inventory());
+        assert!(state.nodes((0.0, 0.0)).is_empty());
+        assert!(matches!(state.click((15.0, 20.0), 0, 10), Action::Consumed));
+        assert!(matches!(
+            state.key(KeyCode::Enter, 10),
+            Action::Send("computercraft:key_event", bytes) if bytes == [10, 0, 0, 0, 1, 1]
+        ));
+        assert!(State::open(id, &[]).unwrap().is_err());
+        assert!(State::open(id, &extra[..extra.len() - 1]).unwrap().is_err());
+        extra.push(0);
+        assert!(State::open(id, &extra).unwrap().is_err());
+    }
+
+    #[test]
+    fn cc_lectern_reads_signed_position_after_computer_data_and_hides_the_terminal() {
+        // PocketComputerLecternMenu.Data, AbstractComputerMenu and PocketComputerLecternScreen.
+        let id = "computercraft:pocket_computer_lectern";
+        let mut extra = terminal_extra(false);
+        let pos = [-26, -8, 172];
+        extra.extend_from_slice(&[0xff, 0xff, 0xf9, 0x80, 0x00, 0x0a, 0xcf, 0xf8]);
+        let mut state = State::open(id, &extra).unwrap().unwrap();
+        assert_eq!(state.lectern_pos, Some(pos));
+        assert_eq!(state.upload_max_size, 1024);
+        assert_eq!(state.incoming_slot(8), Some(8));
+        state.set_data(0, 1);
+        state.set_data(1, 14);
+        assert!(state.is_on);
+        assert_eq!(state.selected_slot, 0);
+        assert!(state.nodes((0.0, 0.0)).is_empty());
+        assert!(matches!(state.click((15.0, 20.0), 0, 10), Action::Consumed));
+        assert!(State::open(id, &[]).unwrap().is_err());
+        assert!(State::open(id, &extra[..extra.len() - 1]).unwrap().is_err());
+        extra.push(0);
+        assert!(State::open(id, &extra).unwrap().is_err());
     }
 }

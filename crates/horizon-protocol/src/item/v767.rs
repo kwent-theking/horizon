@@ -709,6 +709,20 @@ fn value_767(
     depth: u32,
 ) -> Result<Option<&'static str>> {
     let Some(name) = name_767(kind) else {
+        match crate::translation::server_name(COMPONENT_REGISTRY, kind).as_deref() {
+            Some("create:linked_controller_items") => {
+                let count = r.count(r.remaining())?;
+                for _ in 0..count {
+                    skip_slot(r, depth)?;
+                }
+                return Ok(None);
+            }
+            Some("create:inferred_from_recipe") => {
+                r.bool()?;
+                return Ok(None);
+            }
+            _ => {}
+        }
         // A mod's component: read past by the server's codec tree, if the
         // oracle exported one, and left out.
         if let Some(read) = codec_tree::skip_server(COMPONENT_REGISTRY, kind, r, depth) {

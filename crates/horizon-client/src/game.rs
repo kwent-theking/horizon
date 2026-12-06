@@ -7118,14 +7118,16 @@ impl Game<'_> {
         self.mod_menu_resize(batch.height);
         let (ox, oy) = self.inventory_origin(batch);
         let mod_menu = self.mod_menu_size().is_some();
-        batch.fill(
-            &self.gui.atlas,
-            0.0,
-            0.0,
-            batch.width,
-            batch.height,
-            rgba(16, 16, 16, 160),
-        );
+        if !self.mod_menu_is_pocket_overlay() {
+            batch.fill(
+                &self.gui.atlas,
+                0.0,
+                0.0,
+                batch.width,
+                batch.height,
+                rgba(16, 16, 16, 160),
+            );
+        }
         if mod_menu {
             self.draw_mod_menu(batch);
         } else {

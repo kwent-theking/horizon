@@ -5,6 +5,8 @@ use super::ae2::Click;
 use super::ae2_machines::{contains, recessed_panel};
 use horizon_client::{
     hud::{HudAtlas, HudBatch},
+    items::ItemStack,
+    menu::Input,
     widgets::{Kind, Node},
 };
 use horizon_protocol::{
@@ -20,12 +22,11 @@ pub(super) const LOGISTICS_STOCK_RESPONSE_CHANNEL: &str = "create:logistics_stoc
 pub(super) const VEINS_INFO_CHANNEL: &str = "createoreexcavation:veins_info";
 pub(super) const REDSTONE_REQUESTER_EFFECT_CHANNEL: &str = "create:redstone_requester_effect";
 
-const CLEAR_CONTAINER_CHANNEL: &str = "create:clear_container";
+pub(super) const CLEAR_CONTAINER_CHANNEL: &str = "create:clear_container";
 const TOOLBOX_DISPOSE_ALL_CHANNEL: &str = "create:toolbox_dispose_all";
 const LOGISTICS_STOCK_REQUEST_CHANNEL: &str = "create:logistics_stock_request";
 const LOCK_STOCK_KEEPER_CHANNEL: &str = "create:lock_stock_keeper";
 const CBC_NEOFORGE_CHANNEL: &str = "createbigcannons:neoforge_packet";
-const ATLAS_CLICK_CHANNEL: &str = "createoreexcavation:atlas_click";
 const TYPEWRITER_DISCONNECT_CHANNEL: &str = "simulated:typewriter_disconnect_user";
 const MIN_TRACER_SPACING: i32 = 1;
 const MAX_TRACER_SPACING: i32 = 6;
@@ -158,6 +159,10 @@ impl Variant {
         )
     }
 
+    pub(super) fn is_ghost_editor(self) -> bool {
+        matches!(self, Self::CraftingBlueprint | Self::LinkedController)
+    }
+
     fn hotbar_first(self) -> bool {
         matches!(self, Self::LinkedTypewriter)
     }
@@ -169,7 +174,7 @@ impl Variant {
             Self::Filter => (214.0, 206.0),
             Self::AttributeFilter => (284.0, 236.0),
             Self::PackageFilter => (216.0, 186.0),
-            Self::CraftingBlueprint | Self::LinkedController => (176.0, 216.0),
+            Self::CraftingBlueprint | Self::LinkedController => (179.0, 221.0),
             Self::Toolbox => (176.0, 248.0),
             Self::Schedule => (400.0, 224.0),
             Self::StockKeeperCategory => (400.0, 190.0),
@@ -178,8 +183,8 @@ impl Variant {
             Self::RedstoneRequester => (400.0, 226.0),
             Self::FactoryPanelSetItem => (188.0, 196.0),
             Self::AutocannonAmmoContainer => (176.0, 188.0),
-            Self::LinkedTypewriter => (236.0, 160.0),
-            Self::VeinAtlas => (220.0, 176.0),
+            Self::LinkedTypewriter => (246.0, 127.0),
+            Self::VeinAtlas => (282.0, 182.0),
         }
     }
 }
@@ -225,11 +230,14 @@ pub(super) struct State {
     pos_raw: Option<i64>,
     pos: Option<[i32; 3]>,
     panel_slot: Option<i32>,
+    blueprint_target: Option<(i32, i32)>,
+    controller_stack: Option<Stack>,
     is_admin: bool,
     is_locked: bool,
     is_creative: bool,
     tracer_spacing: i32,
     vein_data: [i32; 3],
+    show_hidden_veins: bool,
     stock_response_batches: usize,
     stock_item_count: usize,
     stock_response_complete: bool,
@@ -288,6 +296,8 @@ impl State {
         let mut pos_raw = None;
         let mut pos = None;
         let mut panel_slot = None;
+        let mut blueprint_target = None;
+        let mut controller_stack = None;
         let mut is_admin = false;
         let mut is_locked = false;
         let mut is_creative = false;
@@ -296,10 +306,7 @@ impl State {
         let mut block_tag = None;
 
         match variant {
-            Variant::SchematicTable
-            | Variant::Schematicannon
-            | Variant::Toolbox
-            | Variant::LinkedTypewriter => {
+            Variant::SchematicTable | Variant::Schematicannon | Variant::Toolbox => {
                 if !extra.is_empty() {
                     let raw = r.i64()?;
                     pos_raw = Some(raw);
@@ -318,6 +325,18 @@ impl State {
                     }
                 }
             }
+            Variant::LinkedTypewriter => {
+                let raw = r.i64()?;
+                pos_raw = Some(raw);
+                pos = Some(unpack_block_pos(raw));
+                let snapshot = r.nbt()?;
+                if !matches!(snapshot, Tag::Compound(_)) {
+                    return Err(Error::new("expected linked typewriter snapshot compound"));
+                }
+                if r.remaining() != 0 {
+                    return Err(Error::new("trailing linked typewriter extra data"));
+                }
+            }
             Variant::StockKeeperCategory | Variant::PackagePort | Variant::RedstoneRequester => {
                 if !extra.is_empty() {
                     let raw = r.i64()?;
@@ -331,7 +350,6 @@ impl State {
             Variant::Filter
             | Variant::AttributeFilter
             | Variant::PackageFilter
-            | Variant::LinkedController
             | Variant::Schedule => {
                 if !extra.is_empty() {
                     held_stack = decode_slot_767(&mut r)?;
@@ -341,12 +359,18 @@ impl State {
                 }
             }
             Variant::CraftingBlueprint => {
-                if !extra.is_empty() {
-                    let _entity = r.varint()?;
-                    let _section = r.varint()?;
-                    if r.remaining() != 0 {
-                        return Err(Error::new("trailing BlueprintMenu extra data"));
-                    }
+                blueprint_target = Some((r.varint()?, r.varint()?));
+                if r.remaining() != 0 {
+                    return Err(Error::new("trailing BlueprintMenu extra data"));
+                }
+            }
+            Variant::LinkedController => {
+                controller_stack = Some(
+                    decode_slot_767(&mut r)?
+                        .ok_or_else(|| Error::new("empty LinkedControllerMenu holder"))?,
+                );
+                if r.remaining() != 0 {
+                    return Err(Error::new("trailing LinkedControllerMenu extra data"));
                 }
             }
             Variant::StockKeeperRequest => {
@@ -373,19 +397,17 @@ impl State {
                 }
             }
             Variant::AutocannonAmmoContainer => {
-                if !extra.is_empty() {
-                    is_creative = r.bool()?;
-                    tracer_spacing = r.varint()?.clamp(MIN_TRACER_SPACING, MAX_TRACER_SPACING);
-                    if r.bool()? {
-                        let raw = r.i64()?;
-                        pos_raw = Some(raw);
-                        pos = Some(unpack_block_pos(raw));
-                    } else {
-                        let _ = decode_slot_767(&mut r)?;
-                    }
-                    if r.remaining() != 0 {
-                        return Err(Error::new("trailing AutocannonAmmoContainer extra data"));
-                    }
+                is_creative = r.bool()?;
+                tracer_spacing = r.varint()?.clamp(MIN_TRACER_SPACING, MAX_TRACER_SPACING);
+                if r.bool()? {
+                    let raw = r.i64()?;
+                    pos_raw = Some(raw);
+                    pos = Some(unpack_block_pos(raw));
+                } else if decode_slot_767(&mut r)?.is_none() {
+                    return Err(Error::new("empty item-backed AutocannonAmmoContainer"));
+                }
+                if r.remaining() != 0 {
+                    return Err(Error::new("trailing AutocannonAmmoContainer extra data"));
                 }
             }
             Variant::VeinAtlas => {
@@ -400,11 +422,14 @@ impl State {
             pos_raw,
             pos,
             panel_slot,
+            blueprint_target,
+            controller_stack,
             is_admin,
             is_locked,
             is_creative,
             tracer_spacing,
             vein_data: [0; 3],
+            show_hidden_veins: false,
             stock_response_batches: 0,
             stock_item_count: 0,
             stock_response_complete: false,
@@ -525,6 +550,36 @@ impl State {
                 _ => None,
             }
         }
+    }
+
+    pub(super) fn blocks_controller_slot(
+        &self,
+        slot: usize,
+        selected: usize,
+        input: Input,
+    ) -> bool {
+        self.variant == Variant::LinkedController
+            && slot == selected
+            && !matches!(input, Input::Throw | Input::Clone)
+    }
+
+    pub(super) fn ghost_edit(
+        &self,
+        slot: usize,
+        input: Input,
+        carried: Option<&ItemStack>,
+    ) -> Option<Option<ItemStack>> {
+        if !self.variant.is_ghost_editor()
+            || !(300..300 + self.slot_count()).contains(&slot)
+            || matches!(input, Input::Throw | Input::Clone)
+        {
+            return None;
+        }
+        // GhostItemMenu copies the carried item with count one, including on right click.
+        Some(carried.cloned().map(|mut stack| {
+            stack.count = 1;
+            stack
+        }))
     }
 
     pub(super) fn set_data(&mut self, index: i32, value: i32) {
@@ -650,7 +705,9 @@ impl State {
                 ("blacklist", "Deny"),
             ],
             Variant::PackageFilter => &[("clear", "Clear"), ("address", "Apply")],
-            Variant::CraftingBlueprint | Variant::LinkedController => &[("clear", "Clear")],
+            Variant::CraftingBlueprint | Variant::LinkedController => {
+                &[("clear", "Clear"), ("confirm", "OK")]
+            }
             Variant::FactoryPanelSetItem => &[("confirm", "OK")],
             Variant::RedstoneRequester => &[
                 ("clear", "Clear"),
@@ -694,18 +751,25 @@ impl State {
                 ("next", "Next"),
             ],
             Variant::AutocannonAmmoContainer => &[("spacing_dec", "-"), ("spacing_inc", "+")],
-            Variant::VeinAtlas => &[("toggle", "Toggle Vein")],
+            Variant::VeinAtlas if self.show_hidden_veins => &[("toggle", "-")],
+            Variant::VeinAtlas => &[("toggle", "+")],
             Variant::LinkedTypewriter => &[("disconnect", "Disconnect")],
             _ => &[],
         }
     }
 
     fn button_rect(&self, idx: usize) -> [f32; 4] {
+        if self.variant == Variant::VeinAtlas {
+            return [118.0, 9.0, 16.0, 16.0];
+        }
         if self.variant == Variant::Toolbox {
             return [111.0, 69.0, 18.0, 18.0];
         }
         if self.variant == Variant::FactoryPanelSetItem {
             return [148.0, 69.0, 18.0, 18.0];
+        }
+        if self.variant.is_ghost_editor() {
+            return [if idx == 0 { 117.0 } else { 146.0 }, 85.0, 18.0, 18.0];
         }
         if self.variant == Variant::StockKeeperRequest {
             return [150.0, 18.0 + idx as f32 * 18.0, 68.0, 15.0];
@@ -732,9 +796,16 @@ impl State {
     }
 
     pub(super) fn confirm_at(&self, point: (f32, f32), button: u8) -> bool {
-        self.variant == Variant::FactoryPanelSetItem
-            && button == 0
-            && contains(self.button_rect(0), point)
+        if button != 0 {
+            return false;
+        }
+        match self.variant {
+            Variant::FactoryPanelSetItem => contains(self.button_rect(0), point),
+            Variant::CraftingBlueprint | Variant::LinkedController => {
+                contains(self.button_rect(1), point)
+            }
+            _ => false,
+        }
     }
 
     fn button_enabled(&self, action: &str) -> bool {
@@ -1149,11 +1220,9 @@ impl State {
                         Click::Send(CBC_NEOFORGE_CHANNEL, w.data)
                     }
                     "toggle" => {
-                        let mut w = Writer::new();
-                        w.varint(0); // Option::TOGGLE_HIDE
-                        w.bool(false);
-                        w.varint(0);
-                        Click::Send(ATLAS_CLICK_CHANNEL, w.data)
+                        // With no selected discovery, the Java toggle only changes the local view.
+                        self.show_hidden_veins = !self.show_hidden_veins;
+                        Click::Consumed
                     }
                     "disconnect" => {
                         let Some(raw) = self.pos_raw else {
@@ -2347,9 +2416,13 @@ impl State {
             "id": self.variant.id(),
             "pos": self.pos,
             "panel_slot": self.panel_slot,
+            "blueprint_target": self.blueprint_target,
+            "controller_item": self.controller_stack.as_ref().map(|stack| stack.item),
             "admin": self.is_admin,
             "locked": self.is_locked,
             "tracer_spacing": self.tracer_spacing,
+            "vein_finite_base": (self.vein_data[1] << 16) | self.vein_data[0],
+            "vein_default_infinite": self.vein_data[2] != 0,
             "stock_batches": self.stock_response_batches,
             "stock_items": self.stock_item_count,
             "catalog_items": self.stock.len(),
@@ -3105,20 +3178,19 @@ mod tests {
     pub(super) fn extra_for(v: Variant) -> Vec<u8> {
         let mut w = Writer::new();
         match v {
-            Variant::SchematicTable | Variant::Toolbox => {
+            Variant::SchematicTable | Variant::Toolbox | Variant::LinkedTypewriter => {
                 w.i64(pack_block_pos([1, 64, 1]));
                 w.nbt(&Tag::Compound(Default::default()));
             }
             Variant::Schematicannon
-            | Variant::LinkedTypewriter
             | Variant::StockKeeperCategory
             | Variant::PackagePort
             | Variant::RedstoneRequester => w.i64(pack_block_pos([1, 64, 1])),
             Variant::Filter
             | Variant::AttributeFilter
             | Variant::PackageFilter
-            | Variant::LinkedController
             | Variant::Schedule => w.varint(0),
+            Variant::LinkedController => w.bytes(&[1, 1, 0, 0]),
             Variant::CraftingBlueprint => {
                 w.varint(1);
                 w.varint(0);
@@ -3957,5 +4029,206 @@ mod tests {
         ));
         assert!(matches!(state.click(point, 1), Click::Ignored));
         assert!(matches!(state.click((113.0, 32.0), 0), Click::Ignored));
+    }
+
+    fn assert_create_open_extra_bounds(variant: Variant, extra: &[u8]) {
+        let id = variant.id();
+        for end in 0..extra.len() {
+            assert!(State::open(id, &extra[..end]).unwrap().is_err(), "{id}: {end}");
+        }
+        let mut trailing = extra.to_vec();
+        trailing.push(0);
+        assert!(State::open(id, &trailing).unwrap().is_err(), "{id}");
+    }
+
+    #[test]
+    fn cbc_ammo_container_decodes_both_hosts_and_uses_java_slot_order() {
+        // AutocannonAmmoContainerMenu.getClientMenu and AutocannonAmmoContainerScreen.
+        let variant = Variant::AutocannonAmmoContainer;
+        let id = variant.id();
+        let pos = [-8, 62, -19];
+        let mut block = Writer::new();
+        block.bool(true);
+        block.varint(5);
+        block.bool(true);
+        block.i64(pack_block_pos(pos));
+        let mut item = Writer::new();
+        item.bool(false);
+        item.varint(2);
+        item.bool(false);
+        for field in [1, 7, 0, 0] {
+            item.varint(field);
+        }
+
+        for (extra, host, player_x, initial) in [
+            (block.data.as_slice(), Some(pos), 18.0, 5),
+            (item.data.as_slice(), None, 8.0, 2),
+        ] {
+            let mut state = State::open(id, extra).unwrap().unwrap();
+            assert_create_open_extra_bounds(variant, extra);
+            assert_eq!(state.context_target(), host);
+            assert_eq!(state.tracer_spacing, initial);
+            assert_eq!(state.wire_slot_count(), 38);
+            for (wire, internal, at) in [
+                (0, 300, (32.0, 26.0)),
+                (1, 301, (59.0, 26.0)),
+                (2, 9, (player_x, 105.0)),
+                (28, 35, (player_x + 144.0, 141.0)),
+                (29, 0, (player_x, 163.0)),
+                (37, 8, (player_x + 144.0, 163.0)),
+            ] {
+                assert_eq!(state.incoming_slot(wire), Some(internal));
+                assert_eq!(state.slot_position(internal), Some(at));
+            }
+            assert_eq!(state.incoming_slot(38), None);
+
+            // Container data index 0 supplies the initial 1..=6 ScrollInput state.
+            state.set_data(1, 6);
+            assert_eq!(state.tracer_spacing, initial);
+            state.set_data(0, 9);
+            assert_eq!(state.tracer_spacing, 6);
+            let [x, y, _, _] = state.button_rect(0);
+            assert!(matches!(
+                state.click((x + 1.0, y + 1.0), 0),
+                Click::Send(CBC_NEOFORGE_CHANNEL, bytes) if bytes == [7, 5]
+            ));
+        }
+        // ItemStack.STREAM_CODEC rejects an empty stack in the item-backed branch.
+        assert!(State::open(id, &[0, 2, 0, 0]).unwrap().is_err());
+    }
+
+    #[test]
+    fn create_ore_vein_atlas_reads_menu_properties_and_toggles_visibility_locally() {
+        // OreVeinAtlasMenu and OreVeinAtlasScreen.toggleHide, with no selected vein.
+        let variant = Variant::VeinAtlas;
+        let id = variant.id();
+        let mut state = State::open(id, &[]).unwrap().unwrap();
+        assert!(State::open(id, &[0]).unwrap().is_err());
+        assert_eq!(variant.size(), (282.0, 182.0));
+        assert!(state.hides_inventory());
+        assert_eq!(state.wire_slot_count(), 0);
+        assert_eq!(state.incoming_slot(0), None);
+        assert_eq!(state.slot_position(0), None);
+        state.set_data(0, 34_464);
+        state.set_data(1, 1);
+        state.set_data(2, 1);
+        state.set_data(3, 7);
+        assert_eq!(state.status()["vein_finite_base"], json!(100_000));
+        assert_eq!(state.status()["vein_default_infinite"], json!(true));
+
+        assert_eq!(state.button_rect(0), [118.0, 9.0, 16.0, 16.0]);
+        assert!(!state.show_hidden_veins);
+        let toggle = (119.0, 10.0);
+        assert!(matches!(state.click(toggle, 0), Click::Consumed));
+        assert!(state.show_hidden_veins);
+        assert!(matches!(state.click(toggle, 0), Click::Consumed));
+        assert!(!state.show_hidden_veins);
+    }
+
+    #[test]
+    fn simulated_typewriter_requires_snapshot_and_orders_hotbar_first() {
+        // LinkedTypewriterMenuCommon, LinkedTypewriterMenuImpl and LinkedTypewriterScreen.
+        let variant = Variant::LinkedTypewriter;
+        let pos = [-39, 85, 17];
+        let mut extra = Writer::new();
+        extra.i64(pack_block_pos(pos));
+        extra.nbt(&Tag::compound([("synthetic", Tag::Int(12))]));
+        let state = State::open(variant.id(), &extra.data).unwrap().unwrap();
+        assert_create_open_extra_bounds(variant, &extra.data);
+        let mut bad = Writer::new();
+        bad.i64(pack_block_pos(pos));
+        bad.nbt(&Tag::Int(12));
+        assert!(State::open(variant.id(), &bad.data).unwrap().is_err());
+
+        assert_eq!(variant.size(), (246.0, 127.0));
+        assert_eq!(state.context_target(), Some(pos));
+        assert_eq!(state.wire_slot_count(), 38);
+        for (wire, internal, point) in [
+            (0, 0, (38.0, 117.0)),
+            (8, 8, (182.0, 117.0)),
+            (9, 9, (38.0, 59.0)),
+            (35, 35, (182.0, 95.0)),
+            (36, 300, (105.0, 1.0)),
+            (37, 301, (123.0, 1.0)),
+        ] {
+            assert_eq!(state.incoming_slot(wire), Some(internal));
+            assert_eq!(state.slot_position(internal), Some(point));
+        }
+        assert_eq!(state.incoming_slot(38), None);
+    }
+
+    #[test]
+    fn create_blueprint_retains_target_and_places_recipe_ghosts_and_controls() {
+        // BlueprintMenu, MenuBase, BlueprintScreen and ClearMenuPacket.
+        let id = "create:crafting_blueprint";
+        let extra = [0x82, 1, 3]; // Entity 130, section 3.
+        let mut state = State::open(id, &extra).unwrap().unwrap();
+        assert_eq!(state.blueprint_target, Some((130, 3)));
+        assert_eq!(state.variant.size(), (179.0, 221.0));
+        for (wire, slot, point) in [
+            (0, 9, (8.0, 131.0)),
+            (27, 0, (8.0, 189.0)),
+            (36, 300, (29.0, 21.0)),
+            (40, 304, (47.0, 39.0)),
+            (44, 308, (65.0, 57.0)),
+            (45, 309, (123.0, 40.0)),
+            (46, 310, (135.0, 57.0)),
+        ] {
+            assert_eq!(state.incoming_slot(wire), Some(slot));
+            assert_eq!(state.slot_position(slot), Some(point));
+        }
+        assert_eq!(state.incoming_slot(47), None);
+        assert!(matches!(
+            state.click((118.0, 86.0), 0),
+            Click::Send("create:clear_container", bytes) if bytes.is_empty()
+        ));
+        assert!(state.confirm_at((147.0, 86.0), 0));
+        assert!(!state.confirm_at((147.0, 86.0), 1));
+        assert_create_open_extra_bounds(Variant::CraftingBlueprint, &extra);
+    }
+
+    #[test]
+    fn create_linked_controller_uses_paired_ghosts_without_consuming_carried_stack() {
+        // LinkedControllerMenu, HeldItemGhostItemMenu, GhostItemMenu and LinkedControllerScreen.
+        let id = "create:linked_controller";
+        let extra = [1, 42, 0, 0]; // Required stack, empty patch.
+        let mut state = State::open(id, &extra).unwrap().unwrap();
+        assert_eq!(state.controller_stack, Some(Stack::new(42, 1)));
+        assert_eq!(state.variant.size(), (179.0, 221.0));
+        let expected_x = [12.0, 36.0, 60.0, 84.0, 119.0, 143.0];
+        for (pair, x) in expected_x.into_iter().enumerate() {
+            for (row, y) in [34.0, 52.0].into_iter().enumerate() {
+                let index = pair * 2 + row;
+                assert_eq!(state.incoming_slot(36 + index), Some(300 + index));
+                assert_eq!(state.slot_position(300 + index), Some((x, y)));
+            }
+        }
+        assert_eq!(state.incoming_slot(48), None);
+        assert!(state.blocks_controller_slot(4, 4, Input::Pickup));
+        assert!(!state.blocks_controller_slot(4, 4, Input::Throw));
+        assert!(!state.blocks_controller_slot(4, 4, Input::Clone));
+        assert!(!state.blocks_controller_slot(5, 4, Input::Pickup));
+        let carried = ItemStack {
+            item: "minecraft:redstone".into(),
+            count: 32,
+            damage: 0,
+            extra: None,
+        };
+        for slot in [300, 301] {
+            let ghost = state.ghost_edit(slot, Input::Pickup, Some(&carried)).unwrap().unwrap();
+            assert_eq!(ghost.item, carried.item);
+            assert_eq!(ghost.count, 1);
+        }
+        assert_eq!(carried.count, 32);
+        assert_eq!(state.ghost_edit(301, Input::Pickup, None), Some(None));
+        assert_eq!(state.ghost_edit(301, Input::Throw, Some(&carried)), None);
+        assert_eq!(state.ghost_edit(312, Input::Pickup, Some(&carried)), None);
+        assert!(matches!(
+            state.click((118.0, 86.0), 0),
+            Click::Send("create:clear_container", bytes) if bytes.is_empty()
+        ));
+        assert!(state.confirm_at((147.0, 86.0), 0));
+        assert!(State::open(id, &[0]).unwrap().is_err());
+        assert_create_open_extra_bounds(Variant::LinkedController, &extra);
     }
 }

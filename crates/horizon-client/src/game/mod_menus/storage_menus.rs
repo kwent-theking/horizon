@@ -194,8 +194,8 @@ impl Variant {
                 (332.0, 270.0)
             }
             Self::OccSpiritTransporter => (176.0, 222.0),
-            Self::OccOtherworldButcher => (176.0, 193.0),
-            Self::OccSatchel => (248.0, 256.0),
+            Self::OccOtherworldButcher => (176.0, 192.0),
+            Self::OccSatchel => (247.0, 256.0),
             _ => (176.0, 166.0),
         }
     }
@@ -206,6 +206,7 @@ pub(super) enum Action {
     Ignored,
     Consumed,
     Send(&'static str, Vec<u8>),
+    SendPair([(&'static str, Vec<u8>); 2]),
     Button(i32),
 }
 
@@ -433,33 +434,30 @@ impl State {
                     return Err(Error::new("unexpected extra bytes on storage menu"));
                 }
             }
+            Variant::OccStorageController if extra.is_empty() => {}
             Variant::OccStorageController
             | Variant::OccStableWormhole
             | Variant::OccOtherworldMiner
             | Variant::OccOtherworldButcher => {
-                if !extra.is_empty() {
-                    pos = Some(unpack_block_pos(r.i64()?));
-                    if r.remaining() != 0 {
-                        return Err(Error::new("trailing Occultism BlockPos menu data"));
-                    }
+                pos = Some(unpack_block_pos(r.i64()?));
+                if r.remaining() != 0 {
+                    return Err(Error::new("trailing Occultism BlockPos menu data"));
                 }
             }
             Variant::OccStorageRemote => {
-                if !extra.is_empty() {
-                    let s = r.varint()?;
-                    remote_host_slot = match s {
-                        -1 => Some(504),
-                        0..=35 => Some(s as usize),
-                        _ => None,
-                    };
-                    if r.remaining() != 0 {
-                        return Err(Error::new("trailing storage_remote extra data"));
+                let selected = r.varint()?;
+                if r.remaining() != 0 {
+                    return Err(Error::new("trailing storage_remote extra data"));
+                }
+                match selected {
+                    0..=35 => {
+                        let slot = selected as usize;
+                        remote_host_slot = Some(slot);
+                        locked_player_slot = Some(slot);
                     }
-                    if let Ok(idx) = usize::try_from(s)
-                        && idx < 36
-                    {
-                        locked_player_slot = Some(idx);
-                    }
+                    40 => remote_host_slot = Some(504),
+                    // -1 denotes the equipped Curios remote.
+                    _ => {}
                 }
             }
             Variant::OccSpirit | Variant::OccSpiritTransporter => {
@@ -471,17 +469,11 @@ impl State {
                 }
             }
             Variant::OccSatchel | Variant::OccRitualSatchelT1 | Variant::OccRitualSatchelT2 => {
-                if !extra.is_empty() {
-                    let s = r.varint()?;
-                    let _uuid = r.uuid()?;
-                    if r.remaining() != 0 {
-                        return Err(Error::new("trailing Occultism satchel extra data"));
-                    }
-                    if let Ok(idx) = usize::try_from(s)
-                        && idx < 36
-                    {
-                        locked_player_slot = Some(idx);
-                    }
+                // The server tracks this stack by slot and UUID; player slots are ordinary Slots.
+                let _selected = r.varint()?;
+                let _uuid = r.uuid()?;
+                if r.remaining() != 0 {
+                    return Err(Error::new("trailing Occultism satchel extra data"));
                 }
             }
         }
@@ -1606,6 +1598,15 @@ impl State {
                 self.catalog_row = 0;
             }
             "clear-crafting" => {
+                if matches!(
+                    self.variant,
+                    Variant::OccStableWormhole | Variant::OccStorageRemote
+                ) {
+                    return Some(Action::SendPair([
+                        (OCCULTISM_CLEAR_CRAFTING_CHANNEL, Vec::new()),
+                        (OCCULTISM_REQUEST_STACKS_CHANNEL, Vec::new()),
+                    ]));
+                }
                 return Some(Action::Send(OCCULTISM_CLEAR_CRAFTING_CHANNEL, Vec::new()));
             }
             "machines-prev" => self.catalog_row = self.catalog_row.saturating_sub(1),
@@ -3071,5 +3072,206 @@ mod tests {
         assert_eq!(menu.incoming_slot(72), Some(0));
         assert_eq!(menu.slot_position(0), Some((8.0, 179.0)));
         assert_eq!(menu.incoming_slot(81), None);
+    }
+
+    fn assert_occultism_open_bounds(id: &str, extra: &[u8]) {
+        for end in 0..extra.len() {
+            assert!(State::open(id, &extra[..end]).unwrap().is_err(), "{id}: {end}");
+        }
+        let mut trailing = extra.to_vec();
+        trailing.push(0);
+        assert!(State::open(id, &trailing).unwrap().is_err(), "{id}");
+    }
+
+    fn assert_occultism_player_slots(
+        state: &State,
+        own: usize,
+        x: f32,
+        main_y: f32,
+        hotbar_y: f32,
+    ) {
+        assert_eq!(state.slot_count(), own);
+        assert_eq!(state.wire_slot_count(), own + 36);
+        for index in 0..27 {
+            let internal = 9 + index;
+            assert_eq!(state.incoming_slot(own + index), Some(internal));
+            let point = (
+                x + (index % 9) as f32 * 18.0,
+                main_y + (index / 9) as f32 * 18.0,
+            );
+            assert_eq!(state.slot_position(internal), Some(point));
+        }
+        for index in 0..9 {
+            assert_eq!(state.incoming_slot(own + 27 + index), Some(index));
+            assert_eq!(
+                state.slot_position(index),
+                Some((x + index as f32 * 18.0, hotbar_y))
+            );
+        }
+        assert_eq!(state.incoming_slot(own + 36), None);
+    }
+
+    #[test]
+    fn occultism_butcher_uses_battlefield_slot_order_and_192_pixel_screen() {
+        // OccultismContainers, DimensionalBattlefieldContainer and DimensionalBattlefieldScreen.
+        let id = Variant::OccOtherworldButcher.id();
+        let pos = [-25, 71, 30];
+        let bytes = pack_block_pos(pos).to_be_bytes();
+        let state = State::open(id, &bytes).unwrap().unwrap();
+        assert_occultism_open_bounds(id, &bytes);
+        assert_eq!(state.context_target(), Some(pos));
+        assert_eq!(state.variant.size(), (176.0, 192.0));
+        for wire in 0..25 {
+            assert_eq!(state.incoming_slot(wire), Some(300 + wire));
+            assert_eq!(
+                state.slot_position(300 + wire),
+                Some((80.0 + (wire % 5) as f32 * 18.0, 17.0 + (wire / 5) as f32 * 18.0))
+            );
+        }
+        for (wire, point) in [(25, (27.0, 37.0)), (26, (40.0, 59.0)), (27, (14.0, 59.0))] {
+            assert_eq!(state.incoming_slot(wire), Some(300 + wire));
+            assert_eq!(state.slot_position(300 + wire), Some(point));
+        }
+        assert_occultism_player_slots(&state, 28, 8.0, 111.0, 169.0);
+        assert!(state.nodes((0.0, 0.0)).is_empty());
+    }
+
+    #[test]
+    fn occultism_miner_requires_block_position_and_places_output_before_spirit() {
+        // OccultismContainers, DimensionalMineshaftContainer and DimensionalMineshaftScreen.
+        let id = Variant::OccOtherworldMiner.id();
+        let pos = [19, -20, -33];
+        let bytes = pack_block_pos(pos).to_be_bytes();
+        let state = State::open(id, &bytes).unwrap().unwrap();
+        assert_occultism_open_bounds(id, &bytes);
+        assert_eq!(state.context_target(), Some(pos));
+        assert_eq!(state.variant.size(), (176.0, 166.0));
+        for wire in 0..9 {
+            assert_eq!(state.incoming_slot(wire), Some(300 + wire));
+            assert_eq!(
+                state.slot_position(300 + wire),
+                Some((98.0 + (wire % 3) as f32 * 18.0, 17.0 + (wire / 3) as f32 * 18.0))
+            );
+        }
+        assert_eq!(state.incoming_slot(9), Some(309));
+        assert_eq!(state.slot_position(309), Some((26.0, 35.0)));
+        assert_occultism_player_slots(&state, 10, 8.0, 84.0, 142.0);
+        assert!(state.nodes((0.0, 0.0)).is_empty());
+    }
+
+    fn assert_occultism_satchel(
+        variant: Variant,
+        rows: usize,
+        columns: usize,
+        size: (f32, f32),
+        player: (f32, f32, f32),
+    ) {
+        let id = variant.id();
+        let mut extra = Writer::new();
+        extra.varint(5);
+        extra.uuid(0x01234567_89abcdef_fedcba98_76543210);
+        let state = State::open(id, &extra.data).unwrap().unwrap();
+        assert_occultism_open_bounds(id, &extra.data);
+        assert_eq!(state.variant.size(), size);
+        for wire in 0..rows * columns {
+            let internal = 300 + wire;
+            assert_eq!(state.incoming_slot(wire), Some(internal));
+            assert_eq!(
+                state.slot_position(internal),
+                Some((
+                    8.0 + (wire % columns) as f32 * 18.0,
+                    8.0 + (wire / columns) as f32 * 18.0,
+                ))
+            );
+        }
+        assert_occultism_player_slots(&state, rows * columns, player.0, player.1, player.2);
+        assert!(!state.slot_locked(5));
+        assert!(state.nodes((0.0, 0.0)).is_empty());
+    }
+
+    #[test]
+    fn occultism_ritual_satchel_t1_uses_four_rows_and_regular_player_slots() {
+        // RitualSatchelT1Container, RitualSatchelContainer and RitualSatchelScreen.
+        assert_occultism_satchel(
+            Variant::OccRitualSatchelT1, 4, 9, (176.0, 166.0), (8.0, 84.0, 142.0),
+        );
+    }
+
+    #[test]
+    fn occultism_ritual_satchel_t2_uses_four_rows_and_regular_player_slots() {
+        // RitualSatchelT2Container, RitualSatchelContainer and RitualSatchelScreen.
+        assert_occultism_satchel(
+            Variant::OccRitualSatchelT2, 4, 9, (176.0, 166.0), (8.0, 84.0, 142.0),
+        );
+    }
+
+    #[test]
+    fn occultism_storage_satchel_uses_thirteen_columns_and_centered_player_slots() {
+        // StorageSatchelContainer, AbstractSatchelContainer and SatchelScreen.
+        assert_occultism_satchel(
+            Variant::OccSatchel, 9, 13, (247.0, 256.0), (44.0, 174.0, 232.0),
+        );
+    }
+
+    fn assert_occultism_clear_and_refresh(state: &mut State) {
+        // StorageControllerGuiBase sends these two empty payloads in this order.
+        let Action::SendPair(packets) =
+            state.click((227.0, 37.0), 0, false, false, false, false)
+        else {
+            panic!("Clear Crafting must also refresh the catalog");
+        };
+        assert_eq!(
+            packets,
+            [
+                ("occultism:clear_crafting_matrix", Vec::<u8>::new()),
+                ("occultism:request_stacks", Vec::<u8>::new()),
+            ]
+        );
+    }
+
+    #[test]
+    fn occultism_stable_wormhole_reads_block_pos_before_requesting_catalog() {
+        // OccultismContainers, StableWormholeContainer and StorageControllerGuiBase.
+        let id = Variant::OccStableWormhole.id();
+        let pos = [-81, 62, 250];
+        let extra = pack_block_pos(pos).to_be_bytes();
+        let mut state = State::open(id, &extra).unwrap().unwrap();
+        assert_occultism_open_bounds(id, &extra);
+        assert_eq!(state.context_target(), Some(pos));
+        for (wire, point) in [(0, (178.0, 18.0)), (1, (85.0, 0.0)), (10, (13.0, 18.0))] {
+            assert_eq!(state.incoming_slot(wire), Some(300 + wire));
+            assert_eq!(state.slot_position(300 + wire), Some(point));
+        }
+        assert_eq!(state.incoming_slot(11), Some(9));
+        assert_eq!(state.incoming_slot(38), Some(0));
+        assert!(matches!(
+            state.open_action(),
+            Action::Send(OCCULTISM_REQUEST_STACKS_CHANNEL, bytes) if bytes.is_empty()
+        ));
+        assert_occultism_clear_and_refresh(&mut state);
+    }
+
+    #[test]
+    fn occultism_storage_remote_distinguishes_curios_offhand_and_locked_inventory_slot() {
+        // OccultismContainers, StorageRemoteContainer and StorageRemoteGui.
+        let id = Variant::OccStorageRemote.id();
+        for (raw, host, locked) in [
+            (4, Some(4), Some(4)),
+            (17, Some(17), Some(17)),
+            (40, Some(504), None),
+            (-1, None, None),
+        ] {
+            let mut extra = Writer::new();
+            extra.varint(raw);
+            let mut state = State::open(id, &extra.data).unwrap().unwrap();
+            assert_occultism_open_bounds(id, &extra.data);
+            assert_eq!(state.controller_host_slot(), host, "host {raw}");
+            for slot in (0..36).chain([504]) {
+                assert_eq!(state.slot_locked(slot), Some(slot) == locked, "host {raw}");
+            }
+            assert_eq!(state.incoming_slot(11), Some(9));
+            assert_eq!(state.incoming_slot(38), Some(0));
+            assert_occultism_clear_and_refresh(&mut state);
+        }
     }
 }

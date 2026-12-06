@@ -10,6 +10,7 @@ mod sable_motion;
 mod steering_wheel;
 
 use super::create_contraption::burst;
+use super::mod_menus::Menu;
 use super::remote_chunks::{ChunkDecoder, ChunkFormat, Next};
 use super::{Dim, Game, Hit, Mining, Screen};
 use glam::DVec3;
@@ -86,11 +87,40 @@ impl ChunkGenerator for NoTerrain {
     }
 }
 
+const ELEPHANT: &str = "naturalist:elephant";
+
 /// A server entity the client tracks (position as last sent).
 struct Tracked {
     kind: String,
     position: [f64; 3],
+    elephant_chested: bool,
 }
+
+impl Tracked {
+    fn apply_elephant_data(&mut self, packet: &play::SetEntityData, menu: Option<&mut Menu>) {
+        if self.kind == ELEPHANT
+            && let Some(chested) = packet.values.iter().find_map(|(index, _, value)| {
+                // Elephant.<clinit> defines CHESTED after DATA_VARIANT and SADDLED.
+                match (index, value) {
+                    (21, Value::Bool(chested)) => Some(*chested),
+                    _ => None,
+                }
+            })
+        {
+            self.elephant_chested = chested;
+            if let Some(menu) = menu {
+                menu.sync_elephant_chested(packet.id, chested);
+            }
+        }
+    }
+
+    fn bind_elephant_menu(&self, id: i32, menu: &mut Menu) {
+        if self.kind == ELEPHANT {
+            menu.bind_elephant(id, self.elephant_chested);
+        }
+    }
+}
+
 /// Smooth an entity toward a new position over three ticks (InterpolationHandler).
 #[derive(Clone, Copy)]
 /// `LinearInterpolationHandler`'s target: a position and rotation (yRot,
@@ -213,6 +243,7 @@ pub(super) struct Remote {
     inventory_state_id: i32,
     use_target: Option<[i32; 3]>,
     entities: HashMap<i32, Tracked>,
+    pending_elephant_menu: Option<i32>,
     pub(super) create_contraptions: super::create_contraption::State,
     /// Create Big Cannons' blast waves, blast sounds and screen shake.
     pub(super) cbc_effects: super::cbc_effects::State,
@@ -707,6 +738,7 @@ impl Game<'_> {
             inventory_state_id: 0,
             use_target: None,
             entities: HashMap::new(),
+            pending_elephant_menu: None,
             create_contraptions: Default::default(),
             cbc_effects: Default::default(),
             lerps: HashMap::new(),
@@ -1542,6 +1574,7 @@ impl Game<'_> {
             self.pickups.clear();
             if let Some(r) = self.remote.as_mut() {
                 r.entities.clear();
+                r.pending_elephant_menu = None;
                 r.create_contraptions = Default::default();
                 r.cbc_effects.clear_waves();
                 r.cbc_effects.break_progress = Default::default();
@@ -2077,6 +2110,7 @@ impl Game<'_> {
                 Tracked {
                     kind: kind.to_owned(),
                     position,
+                    elephant_chested: false,
                 },
             );
         }
@@ -2310,6 +2344,9 @@ impl Game<'_> {
             r.create_contraptions.remove(id);
             r.cbc_effects.remove_smoke_emitter(id);
             r.entities.remove(&id);
+            if r.pending_elephant_menu == Some(id) {
+                r.pending_elephant_menu = None;
+            }
             r.entity_decks.remove(&id);
             r.lerps.remove(&id);
             r.stepped.remove(&id);
@@ -2844,6 +2881,7 @@ impl Game<'_> {
                                 Tracked {
                                     kind,
                                     position: p.position,
+                                    elephant_chested: false,
                                 },
                             );
                         }
@@ -2867,6 +2905,7 @@ impl Game<'_> {
                                 Tracked {
                                     kind,
                                     position: p.position,
+                                    elephant_chested: false,
                                 },
                             );
                         }
@@ -3051,6 +3090,11 @@ impl Game<'_> {
                 }
             }
             C::SetEntityData(p) => {
+                if let Some(remote) = self.remote.as_mut()
+                    && let Some(entity) = remote.entities.get_mut(&p.id)
+                {
+                    entity.apply_elephant_data(&p, remote.mod_menu.as_mut());
+                }
                 if let Some(remote) = self.remote.as_mut()
                     && remote.entities.get(&p.id).is_some_and(|entity| entity.kind.starts_with("occultism:"))
                 {
@@ -6254,6 +6298,9 @@ impl Game<'_> {
     /// the server, and whether the click ends there is what this client's
     /// copy of the entity answers (`MultiPlayerGameMode.interact`).
     fn remote_use_entity(&mut self, hand: Hand) -> bool {
+        if let Some(remote) = &mut self.remote {
+            remote.pending_elephant_menu = None;
+        }
         let sneaking = self.keys.contains(&KeyCode::ShiftLeft);
         // A boat, minecart, item frame, armor stand or painting nearer than
         // any mob: the server uses it (AbstractBoat.interact boards it).
@@ -6294,6 +6341,13 @@ impl Game<'_> {
             && self.remote_mob_is_living(i)
         {
             let id = self.mobs[i].id as i32;
+            // Elephant.mobInteract opens its inventory on secondary use.
+            if sneaking
+                && let Some(remote) = &mut self.remote
+                && remote.entities.get(&id).is_some_and(|entity| entity.kind == ELEPHANT)
+            {
+                remote.pending_elephant_menu = Some(id);
+            }
             self.send(S::Interact(play::Interact {
                 id,
                 hand: hand_id(hand),
@@ -7116,17 +7170,19 @@ impl Game<'_> {
     }
 
     fn remote_handle_input(&mut self) {
+        let pocket_overlay = self.screen == Screen::Inventory && self.mod_menu_is_pocket_overlay();
         let Some(r) = self.remote.as_mut() else {
             return;
         };
         let mut input = std::mem::take(&mut r.input);
         let stop = std::mem::take(&mut r.stop_mining);
         let ready = r.loaded_sent && self.screen == Screen::Playing && self.sleeping.is_none();
+        let sync_carried = ready || (r.loaded_sent && pocket_overlay);
         self.steering_wheel_motion(0.0);
         if stop || !ready {
             self.stop_remote_mining();
         }
-        if !ready {
+        if !sync_carried {
             return;
         }
         // MultiPlayerGameMode.tick syncs the carried slot before keybinds.
@@ -7142,6 +7198,9 @@ impl Game<'_> {
             self.send(S::SetCarriedItem(play::SetCarriedItem {
                 slot: self.selected as i16,
             }));
+        }
+        if !ready {
+            return;
         }
         let (attack, use_item) = (self.left, self.right);
         input.tick(&mut RemoteInputWorld(self), attack, use_item);
@@ -7458,6 +7517,12 @@ impl Game<'_> {
         let active_mod = self.remote.as_ref().and_then(|r| r.mod_menu.as_ref());
         let mut clicks = Vec::with_capacity(ops.len());
         for &(slot, button, input) in ops {
+            if slot.is_some_and(|slot| self.mod_menu_blocks_controller_slot(slot, input)) {
+                if input == Input::QuickCraft {
+                    continue;
+                }
+                return true;
+            }
             if active_mod.is_some_and(|active| {
                 slot.is_some_and(|slot| active.slot_locked(slot))
                     || (input == Input::Swap
@@ -7491,6 +7556,15 @@ impl Game<'_> {
             .iter()
             .map(|&(slot, button, input)| (slot, button, input, Vec::new(), self.carried.clone()))
             .collect();
+        if let ([(Some(slot), _, input)], [(wire, _, _, changed, _)]) = (ops, sent.as_mut_slice())
+            && let Some(ghost) = self.mod_menu_ghost_edit(*slot, *input)
+        {
+            let item = self.slot_mut(*slot);
+            if *item != ghost {
+                *item = ghost.clone();
+                changed.push((*wire, ghost));
+            }
+        }
         let mut threw = false;
         // The engine's slot indices are the menu's own, as on the network.
         self.menu_session(|m, env, _| {
@@ -7753,12 +7827,18 @@ impl Game<'_> {
             .unwrap_or_default();
         let target = super::mod_menus::block_position(extra)
             .or_else(|| self.remote.as_ref().and_then(|r| r.use_target));
-        if let Some(remote) = self.remote.as_mut() {
+        let pending_elephant = self.remote.as_mut().and_then(|remote| {
             remote.menu_target = target;
-        }
-        if let Some(mod_menu) =
-            super::mod_menus::Menu::open(&menu, target, extra, self.ae2_toolbox_slot())
-        {
+            remote.pending_elephant_menu.take()
+        });
+        if let Some(mut mod_menu) = Menu::open(&menu, target, extra, self.ae2_toolbox_slot()) {
+            // Elephant.openCustomInventory sends a normal open with no entity id.
+            if menu == ELEPHANT
+                && let Some(id) = pending_elephant
+                && let Some(entity) = self.remote.as_ref().and_then(|r| r.entities.get(&id))
+            {
+                entity.bind_elephant_menu(id, &mut mod_menu);
+            }
             let own = mod_menu.slot_count();
             let title = menu_title(&p.title);
             if let Some(r) = self.remote.as_mut() {
@@ -8867,12 +8947,94 @@ fn stand_in_mob(kind: &str) -> Option<&'static str> {
 #[cfg(test)]
 mod tests {
     use super::{
-        MobInterpolationInput, generic_menu_layout_name, generic_menu_name, generic_menu_rows,
-        generic_menu_slots, interpolate_mob, non_living_name, remap_attributes, stand_in_mob,
-        terrain_wait_opens_death_screen, terrain_wait_requests_immediate_respawn,
+        C, Menu, MobInterpolationInput, Tracked, generic_menu_layout_name, generic_menu_name,
+        generic_menu_rows, generic_menu_slots, interpolate_mob, non_living_name, remap_attributes,
+        stand_in_mob, terrain_wait_opens_death_screen, terrain_wait_requests_immediate_respawn,
     };
-    use horizon_protocol::packets::play::AttributeSnapshot;
+    use horizon_protocol::packets::play::{AttributeSnapshot, SetEntityData};
+    use horizon_protocol::{ids::play::clientbound::SET_ENTITY_DATA, translation::p767};
     use horizon_world::stepped_interpolation::{Path, PosRot, SteppedInterpolation};
+
+    fn elephant_chest_metadata_767(body: &[u8]) -> SetEntityData {
+        let translated = p767::body767_to_777(SET_ENTITY_DATA, body).unwrap();
+        let C::SetEntityData(packet) = C::decode(SET_ENTITY_DATA, &translated).unwrap() else {
+            panic!("expected SetEntityData");
+        };
+        packet
+    }
+
+    #[test]
+    fn naturalist_elephant_metadata_updates_only_the_bound_menu_chest_slots() {
+        // Elephant.<clinit>: SADDLED is index 20 and CHESTED is index 21.
+        // ElephantInventoryMenu$ChestSlot gates slots 0 through 24, before saddle and banner.
+        let mut elephant = Tracked {
+            kind: "naturalist:elephant".into(),
+            position: [0.0; 3],
+            elephant_chested: false,
+        };
+        let mut other_elephant = Tracked {
+            kind: "naturalist:elephant".into(),
+            position: [0.0; 3],
+            elephant_chested: true,
+        };
+        let mut menu = Menu::open("naturalist:elephant", None, &[], None).unwrap();
+        elephant.bind_elephant_menu(42, &mut menu);
+        let all_slots: Vec<_> = (300..327).chain([9, 0]).collect();
+        for (body, visible) in [
+            ([42, 21, 8, 1, 0xff], true),
+            ([43, 21, 8, 0, 0xff], true),
+            ([42, 20, 8, 0, 0xff], true),
+            ([42, 21, 0, 0, 0xff], true),
+            ([42, 21, 8, 0, 0xff], false),
+            ([42, 20, 8, 1, 0xff], false),
+        ] {
+            let packet = elephant_chest_metadata_767(&body);
+            let tracked = if packet.id == 42 {
+                &mut elephant
+            } else {
+                &mut other_elephant
+            };
+            tracked.apply_elephant_data(&packet, Some(&mut menu));
+            assert_eq!(elephant.elephant_chested, visible);
+            let mut slots = all_slots.clone();
+            menu.filter_slots(&mut slots, &[]);
+            if visible {
+                assert_eq!(slots, all_slots);
+            } else {
+                assert_eq!(slots, [325, 326, 9, 0]);
+            }
+            assert_eq!(menu.slot_count(), 27);
+            assert_eq!(menu.wire_slot_count(), 63);
+        }
+    }
+
+    #[test]
+    fn naturalist_elephant_cached_chested_data_is_used_when_its_menu_binds() {
+        // ElephantInventoryScreen reads Elephant.isChested even on initial render.
+        let packet = elephant_chest_metadata_767(&[42, 21, 8, 1, 0xff]);
+        let mut elephant = Tracked {
+            kind: "naturalist:elephant".into(),
+            position: [0.0; 3],
+            elephant_chested: false,
+        };
+        let mut other = Tracked {
+            kind: "minecraft:wolf".into(),
+            position: [0.0; 3],
+            elephant_chested: false,
+        };
+        other.apply_elephant_data(&packet, None);
+        assert!(!other.elephant_chested);
+
+        for (chested, expected) in [(1, vec![300, 324, 325, 326]), (0, vec![325, 326])] {
+            let packet = elephant_chest_metadata_767(&[42, 21, 8, chested, 0xff]);
+            elephant.apply_elephant_data(&packet, None);
+            let mut menu = Menu::open("naturalist:elephant", None, &[], None).unwrap();
+            elephant.bind_elephant_menu(42, &mut menu);
+            let mut slots = vec![300, 324, 325, 326];
+            menu.filter_slots(&mut slots, &[]);
+            assert_eq!(slots, expected);
+        }
+    }
 
     #[test]
     fn mob_interpolation_without_a_handler_leaves_no_result() {

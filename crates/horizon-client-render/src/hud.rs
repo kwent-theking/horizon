@@ -825,7 +825,7 @@ impl HudAtlas {
             dumped_tree,
             max_mod_side,
         ))?;
-        horizon_world::resource_cache::Cache::for_tree(root, "hud-atlas-v5", &identity)
+        horizon_world::resource_cache::Cache::for_tree(root, "hud-atlas-v6", &identity)
     }
 
     fn downscale_rect(pixels: &[u8], w: u32, h: u32, nw: u32, nh: u32) -> Vec<u8> {
@@ -870,6 +870,16 @@ impl HudAtlas {
                     "aether/textures/gui/menu/altar.png",
                     "aether/textures/gui/menu/freezer.png",
                     "aether/textures/gui/menu/incubator.png",
+                    "aether/textures/gui/sprites/menu/lit_progress.png",
+                    "aether/textures/gui/sprites/menu/burn_progress.png",
+                    "aether/textures/gui/sprites/menu/incubation_progress.png",
+                    "cataclysm/textures/gui/fusion.png",
+                    "createfood/textures/gui/cloth_sack.png",
+                    "createfood/textures/gui/ration_box.png",
+                    "deep_aether/textures/gui/combiner_gui.png",
+                    "mowziesmobs/textures/gui/container/umvuthi_trade.png",
+                    "mowziesmobs/textures/gui/container/umvuthana.png",
+                    "naturalist/textures/gui/container/elephant.png",
                     "apotheosis/textures/gui/augmenting.png",
                     "apotheosis/textures/gui/gem_cutting.png",
                     "apotheosis/textures/gui/salvage.png",

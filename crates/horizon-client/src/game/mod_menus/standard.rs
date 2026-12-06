@@ -20,11 +20,11 @@ use horizon_world::nbt::Tag;
 pub(super) enum ExtraCodec {
     /// Empty or ignored extra data.
     Empty,
-    /// Fixed 8-byte BlockPos (i64).
+    /// Required BlockPos (i64), with any remaining factory bytes ignored.
     BlockPos,
     /// Optional 8-byte BlockPos (either 0 or 8 bytes) or arbitrary ignored bytes.
     OptionalBlockPos,
-    /// Fixed 4-byte i32.
+    /// Required inventory index (i32), with any remaining factory bytes ignored.
     I32,
     /// BlockPos + Direction(VarInt).
     BlockPosDirection,
@@ -83,11 +83,72 @@ const fn s(x: i16, y: i16) -> SlotRect {
     SlotRect { x, y }
 }
 
+const AETHER_LIT_PROGRESS: &str = "aether:gui/sprites/menu/lit_progress";
+const AETHER_BURN_PROGRESS: &str = "aether:gui/sprites/menu/burn_progress";
+const AETHER_INCUBATION_PROGRESS: &str = "aether:gui/sprites/menu/incubation_progress";
+
+struct AetherProgressLayer {
+    sprite: &'static str,
+    rect: [i32; 4],
+    full_size: [i32; 2],
+    fallback: u32,
+}
+
+impl AetherProgressLayer {
+    fn draw(&self, batch: &mut HudBatch, atlas: &HudAtlas, (ox, oy): (f32, f32)) {
+        let [x, y, w, h] = self.rect.map(|value| value as f32);
+        if let Some(mut uv) = atlas.sprites.get(self.sprite).copied() {
+            let [full_w, full_h] = self.full_size.map(|value| value as f32);
+            uv.u1 = uv.u0 + (uv.u1 - uv.u0) * (w / full_w);
+            uv.v0 = uv.v1 - (uv.v1 - uv.v0) * (h / full_h);
+            batch.rect_uv(ox + x, oy + y, w, h, uv, u32::MAX);
+        } else {
+            batch.fill(atlas, ox + x, oy + y, w, h, self.fallback);
+        }
+    }
+}
+
+fn draw_menu_sheet(
+    batch: &mut HudBatch,
+    atlas: &HudAtlas,
+    (ox, oy): (f32, f32),
+    [x, y, w, h]: [i32; 4],
+    sprite: &str,
+    [u, v]: [i32; 2],
+    sheet: f32,
+) -> bool {
+    let Some(mut uv) = atlas.sprites.get(sprite).copied() else {
+        return false;
+    };
+    let du = (uv.u1 - uv.u0) / sheet;
+    let dv = (uv.v1 - uv.v0) / sheet;
+    let (w, h) = (w as f32, h as f32);
+    uv.u0 += u as f32 * du;
+    uv.v0 += v as f32 * dv;
+    uv.u1 = uv.u0 + w * du;
+    uv.v1 = uv.v0 + h * dv;
+    batch.rect_uv(ox + x as f32, oy + y as f32, w, h, uv, u32::MAX);
+    true
+}
+
+fn scale_aether_progress(value: i32, total: i32, pixels: i32) -> i32 {
+    if total > 0 {
+        (value.saturating_mul(pixels) / total).max(0)
+    } else {
+        0
+    }
+}
+
 const FURNACE_SLOTS: [SlotRect; 3] = [s(56, 17), s(56, 53), s(116, 35)];
 const INCUBATOR_SLOTS: [SlotRect; 2] = [s(73, 17), s(73, 53)];
 const COMBINER_SLOTS: [SlotRect; 4] = [s(57, 17), s(80, 17), s(103, 17), s(80, 53)];
 const ANVIL3_SLOTS: [SlotRect; 3] = [s(27, 47), s(76, 47), s(134, 47)];
 const OSSUARY_SLOTS: [SlotRect; 2] = [s(20, 33), s(143, 33)];
+const OSSUARY_COLUMNS: usize = 4;
+const OSSUARY_ROWS: usize = 3;
+const OSSUARY_VISIBLE_RECIPES: usize = OSSUARY_COLUMNS * OSSUARY_ROWS;
+const SCULPTOR_BEGIN_RECT: [f32; 4] = [115.0, 52.0, 56.0, 20.0];
+const ELEPHANT_CHEST_SLOTS: usize = 25;
 const UMVUTHANA_SLOTS: [SlotRect; 2] = [s(80, 54), s(133, 54)];
 const SINGLE_69_54: [SlotRect; 1] = [s(69, 54)];
 const RATION_SLOTS: [SlotRect; 5] = [s(44, 35), s(62, 35), s(80, 35), s(98, 35), s(116, 35)];
@@ -106,7 +167,7 @@ const SHULKER_SLOTS: [SlotRect; 27] = {
 const ELEPHANT_SLOTS: [SlotRect; 27] = {
     let mut out = [s(0, 0); 27];
     let mut i = 0;
-    while i < 25 {
+    while i < ELEPHANT_CHEST_SLOTS {
         out[i] = s(80 + (i % 5) as i16 * 18, 18 + (i / 5) as i16 * 18);
         i += 1;
     }
@@ -223,12 +284,7 @@ pub(super) const SPECS: &[Spec] = &[
         main_y: 84.0,
         hotbar_y: 142.0,
         own_coords: &OSSUARY_SLOTS,
-        buttons: &[
-            (0, "Carve #1"),
-            (1, "Carve #2"),
-            (2, "Carve #3"),
-            (3, "Carve #4"),
-        ],
+        buttons: &[],
     },
     // Mowzie's Mobs
     Spec {
@@ -327,7 +383,7 @@ pub(super) const SPECS: &[Spec] = &[
     Spec {
         id: "createfood:ration_box",
         width: 176.0,
-        height: 166.0,
+        height: 168.0,
         own_slots: 5,
         dynamic_own: false,
         data_slots: 0,
@@ -342,7 +398,7 @@ pub(super) const SPECS: &[Spec] = &[
     Spec {
         id: "createfood:ration_box_item",
         width: 176.0,
-        height: 166.0,
+        height: 168.0,
         own_slots: 5,
         dynamic_own: false,
         data_slots: 0,
@@ -357,7 +413,7 @@ pub(super) const SPECS: &[Spec] = &[
     Spec {
         id: "createfood:cloth_sack",
         width: 176.0,
-        height: 166.0,
+        height: 168.0,
         own_slots: 4,
         dynamic_own: false,
         data_slots: 0,
@@ -372,7 +428,7 @@ pub(super) const SPECS: &[Spec] = &[
     Spec {
         id: "createfood:cloth_sack_item",
         width: 176.0,
-        height: 166.0,
+        height: 168.0,
         own_slots: 4,
         dynamic_own: false,
         data_slots: 0,
@@ -1020,6 +1076,10 @@ pub(super) struct State {
     target_pos: Option<[i32; 3]>,
     target_entity: Option<i32>,
     slot_arg: Option<i32>,
+    sculptor_can_begin: bool,
+    ossuary_recipe_count: usize,
+    ossuary_scroll: f32,
+    elephant_chested: Option<bool>,
     kube_inv_w: usize,
     kube_inv_h: usize,
     titanium_locator: Vec<u8>,
@@ -1084,13 +1144,7 @@ impl State {
                 // except keep strict empty or accept standard empty buffer.
             }
             ExtraCodec::BlockPos => {
-                if !extra.is_empty() {
-                    let [x, y, z] = unpack_block_pos(r.i64()?);
-                    target_pos = Some([x, y, z]);
-                    if r.remaining() != 0 {
-                        return Err(Error::new("trailing BlockPos extra menu data"));
-                    }
-                }
+                target_pos = Some(unpack_block_pos(r.i64()?));
             }
             ExtraCodec::OptionalBlockPos => {
                 if !extra.is_empty() {
@@ -1104,9 +1158,6 @@ impl State {
             }
             ExtraCodec::I32 => {
                 slot_arg = Some(r.i32()?);
-                if r.remaining() != 0 {
-                    return Err(Error::new("trailing i32 extra menu data"));
-                }
             }
             ExtraCodec::BlockPosDirection => {
                 let [x, y, z] = unpack_block_pos(r.i64()?);
@@ -1236,6 +1287,10 @@ impl State {
             target_pos,
             target_entity,
             slot_arg,
+            sculptor_can_begin: false,
+            ossuary_recipe_count: 0,
+            ossuary_scroll: 0.0,
+            elephant_chested: None,
             kube_inv_w,
             kube_inv_h,
             titanium_locator: if spec.extra == ExtraCodec::TitaniumLocator {
@@ -1441,6 +1496,28 @@ impl State {
     }
 
     pub(super) fn click_action(&mut self, point: (f32, f32), button: u8) -> Action {
+        match self.id() {
+            "mowziesmobs:sculptor_trade" if button == 0 && contains(SCULPTOR_BEGIN_RECT, point) => {
+                if let Some(entity) = self.target_entity.filter(|_| self.sculptor_can_begin) {
+                    let mut writer = Writer::new();
+                    writer.i32(entity);
+                    return Action::Send("mowziesmobs:message_sculptor_trade", writer.data);
+                }
+                return Action::Ignored;
+            }
+            "graveyard:ossuary_screen_handler" => {
+                let Some(id) = self.click_button(point, button) else {
+                    return Action::Ignored;
+                };
+                // The screen calls clickMenuButton locally before sending the packet.
+                // Invalid indexes within the visible grid still send but leave selection alone.
+                if (id as usize) < self.ossuary_recipe_count {
+                    self.set_data(0, id);
+                }
+                return Action::Button(id);
+            }
+            _ => {}
+        }
         if self.spec.extra != ExtraCodec::TitaniumLocator {
             return Action::Ignored;
         }
@@ -1517,7 +1594,11 @@ impl State {
     }
 
     pub(super) fn status(&self) -> serde_json::Value {
-        serde_json::json!({"id":self.id(),"data":self.data,"target":self.target_pos,"locator_bytes":self.titanium_locator.len(),"provider":self.titanium_provider,"addon_controls":self.titanium_controls().len(),"fields":self.titanium_fields.as_ref().map(horizon_client::scoreboard::tag_to_json)})
+        let mut status = serde_json::json!({"id":self.id(),"data":self.data,"target":self.target_pos,"locator_bytes":self.titanium_locator.len(),"provider":self.titanium_provider,"addon_controls":self.titanium_controls().len(),"fields":self.titanium_fields.as_ref().map(horizon_client::scoreboard::tag_to_json)});
+        if let Some(pos) = self.aether_incubator_position() {
+            status["incubator_pos"] = serde_json::json!(pos);
+        }
+        status
     }
 
     pub(super) fn id(&self) -> &'static str {
@@ -1651,11 +1732,183 @@ impl State {
         ))
     }
 
+    fn aether_progress_layers(&self) -> [Option<AetherProgressLayer>; 2] {
+        let (flame_x, fuel_pixels, default_fuel_duration) = match self.id() {
+            "aether:altar" | "aether:freezer" => (57, 13, 200),
+            "aether:incubator" => (74, 11, 1000),
+            _ => return [None, None],
+        };
+        let [fuel_left, fuel_duration, elapsed, duration, ..] = self.data[..] else {
+            return [None, None];
+        };
+        let flame = (fuel_left > 0).then(|| {
+            let fuel_duration = if fuel_duration == 0 {
+                default_fuel_duration
+            } else {
+                fuel_duration
+            };
+            let height = scale_aether_progress(fuel_left, fuel_duration, fuel_pixels).min(13) + 1;
+            AetherProgressLayer {
+                sprite: AETHER_LIT_PROGRESS,
+                rect: [flame_x, 49 - height, 14, height],
+                full_size: [14, 14],
+                fallback: 0xffd99c3a,
+            }
+        });
+        let process = if self.id() == "aether:incubator" {
+            // IncubatorScreen crops the vertical progress sprite from the bottom.
+            let height = scale_aether_progress(elapsed, duration, 54).min(54);
+            (height > 0).then_some(AetherProgressLayer {
+                sprite: AETHER_INCUBATION_PROGRESS,
+                rect: [103, 70 - height, 10, height],
+                full_size: [10, 54],
+                fallback: 0xffd9c16d,
+            })
+        } else {
+            // AbstractAetherFurnaceScreen always draws at least the first column.
+            let width = scale_aether_progress(elapsed, duration, 24).min(23) + 1;
+            Some(AetherProgressLayer {
+                sprite: AETHER_BURN_PROGRESS,
+                rect: [79, 34, width, 16],
+                full_size: [24, 16],
+                fallback: 0xffd9c16d,
+            })
+        };
+        [flame, process]
+    }
+
+    fn aether_incubator_position(&self) -> Option<[i32; 3]> {
+        if self.id() != "aether:incubator" {
+            return None;
+        }
+        let [_, _, _, _, x, y, z, ..] = self.data[..] else {
+            return None;
+        };
+        Some([x, y, z])
+    }
+
+    pub(super) fn set_sculptor_context(
+        &mut self,
+        entity: Option<i32>,
+        satisfies_desire: bool,
+        obstructed: bool,
+    ) {
+        if self.id() == "mowziesmobs:sculptor_trade" {
+            self.target_entity = entity;
+            self.sculptor_can_begin = entity.is_some() && satisfies_desire && !obstructed;
+        }
+    }
+
+    pub(super) fn set_ossuary_recipes(&mut self, count: usize, input_changed: bool) {
+        if self.id() == "graveyard:ossuary_screen_handler" {
+            self.ossuary_recipe_count = count;
+            if input_changed {
+                self.set_data(0, -1);
+            }
+            if count == 0 {
+                self.ossuary_scroll = 0.0;
+            }
+        }
+    }
+
+    fn ossuary_offset(&self) -> usize {
+        let rows = self.ossuary_recipe_count.div_ceil(OSSUARY_COLUMNS);
+        let max_scroll = rows.saturating_sub(OSSUARY_ROWS);
+        (self.ossuary_scroll * max_scroll as f32).round() as usize * OSSUARY_COLUMNS
+    }
+
+    fn ossuary_recipe_rect(index: usize) -> [f32; 4] {
+        [
+            52.0 + (index % OSSUARY_COLUMNS) as f32 * 16.0,
+            14.0 + (index / OSSUARY_COLUMNS) as f32 * 18.0,
+            16.0,
+            18.0,
+        ]
+    }
+
+    pub(super) fn wheel(&mut self, delta: f32) -> bool {
+        if self.id() != "graveyard:ossuary_screen_handler" {
+            return false;
+        }
+        let rows = self.ossuary_recipe_count.div_ceil(OSSUARY_COLUMNS);
+        if rows > OSSUARY_ROWS {
+            self.ossuary_scroll =
+                (self.ossuary_scroll - delta / (rows - OSSUARY_ROWS) as f32).clamp(0.0, 1.0);
+        }
+        true
+    }
+
+    pub(super) fn bind_elephant(&mut self, entity: i32, chested: bool) {
+        if self.id() == "naturalist:elephant" {
+            self.target_entity = Some(entity);
+            self.elephant_chested = Some(chested);
+        }
+    }
+
+    pub(super) fn sync_elephant_chested(&mut self, entity: i32, chested: bool) {
+        if self.id() == "naturalist:elephant" && self.target_entity == Some(entity) {
+            self.elephant_chested = Some(chested);
+        }
+    }
+
+    pub(super) fn slot_active(&self, slot: usize) -> bool {
+        self.elephant_chested != Some(false)
+            || own_slot_index(slot).is_none_or(|index| index >= ELEPHANT_CHEST_SLOTS)
+    }
+
+    fn combiner_progress_rect(&self) -> Option<[i32; 4]> {
+        if self.id() != "deep_aether:combiner_menu" {
+            return None;
+        }
+        // CombinerMenu: DataSlot 0 is elapsed time, 1 is total time.
+        let [elapsed, duration, ..] = self.data[..] else {
+            return None;
+        };
+        if elapsed <= 0 || duration == 0 {
+            return None;
+        }
+        let height = elapsed.wrapping_mul(14).wrapping_div(duration);
+        (height > 0).then_some([63, 36, 51, height])
+    }
+
+    fn weapon_fusion_error_rect(&self, [base, addition, result]: [bool; 3]) -> Option<[i32; 4]> {
+        (self.id() == "cataclysm:weapon_fusion" && (base || addition) && !result)
+            .then_some([99, 45, 28, 21])
+    }
+
+    pub(super) fn draw_weapon_fusion_error(
+        &self,
+        batch: &mut HudBatch,
+        atlas: &HudAtlas,
+        origin: (f32, f32),
+        occupied: [bool; 3],
+    ) {
+        if let Some(rect @ [x, y, _, _]) = self.weapon_fusion_error_rect(occupied)
+            && !draw_menu_sheet(
+                batch, atlas, origin, rect, "cataclysm:gui/fusion", [176, 0], 256.0,
+            )
+        {
+            batch.text(
+                atlas, "×", origin.0 + x as f32 + 9.0, origin.1 + y as f32 + 6.0,
+                0xff902020, false,
+            );
+        }
+    }
+
     pub(super) fn button_rect(&self, index: usize) -> [f32; 4] {
         [self.width - 78.0, 22.0 + index as f32 * 16.0, 70.0, 14.0]
     }
 
     pub(super) fn click_button(&self, point: (f32, f32), button: u8) -> Option<i32> {
+        if self.id() == "graveyard:ossuary_screen_handler" {
+            // OssuaryScreen forwards clicks over any of the twelve cells when canCraft.
+            if self.ossuary_recipe_count == 0 {
+                return None;
+            }
+            let cell = (0..OSSUARY_VISIBLE_RECIPES)
+                .find(|&cell| contains(Self::ossuary_recipe_rect(cell), point))?;
+            return self.ossuary_offset().checked_add(cell)?.try_into().ok();
+        }
         if button != 0 {
             return None;
         }
@@ -1713,6 +1966,30 @@ impl State {
                 });
             }
         }
+        if self.id() == "mowziesmobs:sculptor_trade" {
+            let [x, y, w, h] = SCULPTOR_BEGIN_RECT;
+            nodes.push(Node {
+                id: "mowziesmobs:sculptor_trade-begin".into(),
+                kind: Kind::Button,
+                label: Some("Begin".into()),
+                rect: [ox + x, oy + y, w, h],
+                enabled: self.sculptor_can_begin,
+            });
+        }
+        if self.id() == "graveyard:ossuary_screen_handler" {
+            let offset = self.ossuary_offset();
+            for cell in 0..OSSUARY_VISIBLE_RECIPES.min(self.ossuary_recipe_count.saturating_sub(offset)) {
+                let [x, y, w, h] = Self::ossuary_recipe_rect(cell);
+                let id = offset + cell;
+                nodes.push(Node {
+                    id: format!("graveyard:ossuary_screen_handler-btn-{id}"),
+                    kind: Kind::Button,
+                    label: Some((id + 1).to_string()),
+                    rect: [ox + x, oy + y, w, h],
+                    enabled: true,
+                });
+            }
+        }
         for (idx, (id, label)) in self.spec.buttons.iter().enumerate() {
             let [x, y, w, h] = self.button_rect(idx);
             nodes.push(Node {
@@ -1733,19 +2010,85 @@ impl State {
         (ox, oy): (f32, f32),
         title: &str,
         cursor: (f32, f32),
-        _translate: impl Fn(&str, &str) -> String,
+        translate: impl Fn(&str, &str) -> String,
         background_drawn: bool,
     ) {
         if !background_drawn {
             recessed_panel(batch, atlas, [ox, oy, self.width, self.height], 0xffc6c6c6);
         }
-        let heading = if title.is_empty() {
+        for layer in self.aether_progress_layers().iter().flatten() {
+            layer.draw(batch, atlas, (ox, oy));
+        }
+        if let Some(rect @ [x, y, w, h]) = self.combiner_progress_rect()
+            && !draw_menu_sheet(
+                batch, atlas, (ox, oy), rect, "deep_aether:gui/combiner_gui", [176, 0], 256.0,
+            )
+        {
+            batch.fill(atlas, ox + x as f32, oy + y as f32, w as f32, h as f32, 0xffd9c16d);
+        }
+        if self.elephant_chested == Some(true) {
+            draw_menu_sheet(
+                batch,
+                atlas,
+                (ox, oy),
+                [79, 17, 90, 90],
+                "naturalist:gui/container/elephant",
+                [176, 17],
+                288.0,
+            );
+        }
+        let trade_heading;
+        let heading: &str = if self.id() == "mowziesmobs:umvuthana_trade" {
+            trade_heading = translate("entity.mowziesmobs.umvuthana.trade", "Trade");
+            &trade_heading
+        } else if title.is_empty() {
             self.spec.id
         } else {
             title
         };
-        batch.text(atlas, heading, ox + 8.0, oy + 6.0, 0xff404040, false);
+        let (label_x, label_y) = match self.id() {
+            "cataclysm:weapon_fusion" => (66.0, 18.0),
+            "graveyard:ossuary_screen_handler" => (8.0, 5.0),
+            "mowziesmobs:sculptor_trade" => {
+                ((self.width - HudBatch::text_width(atlas, heading)) / 2.0 + 30.0, 6.0)
+            }
+            "mowziesmobs:umvuthana_trade" => {
+                ((self.width - HudBatch::text_width(atlas, heading)) / 2.0 + 26.0, 6.0)
+            }
+            _ => (8.0, 6.0),
+        };
+        batch.text(atlas, heading, ox + label_x, oy + label_y, 0xff404040, false);
         let point = (cursor.0 - ox, cursor.1 - oy);
+        if self.id() == "mowziesmobs:sculptor_trade" {
+            let [x, y, w, h] = SCULPTOR_BEGIN_RECT;
+            let fill = if self.sculptor_can_begin && contains(SCULPTOR_BEGIN_RECT, point) {
+                0xffeeeeee
+            } else if self.sculptor_can_begin {
+                0xffaaaaaa
+            } else {
+                0xff999999
+            };
+            recessed_panel(batch, atlas, [ox + x, oy + y, w, h], fill);
+            let label = translate("entity.mowziesmobs.sculptor.trade.button.text", "Begin");
+            let label_x = ox + x + (w - HudBatch::text_width(atlas, &label)) / 2.0;
+            batch.text(atlas, &label, label_x, oy + y + 6.0, 0xff202020, false);
+        }
+        if self.id() == "graveyard:ossuary_screen_handler" {
+            let offset = self.ossuary_offset();
+            for cell in 0..OSSUARY_VISIBLE_RECIPES.min(self.ossuary_recipe_count.saturating_sub(offset)) {
+                let rect @ [x, y, w, h] = Self::ossuary_recipe_rect(cell);
+                let id = offset + cell;
+                let fill = if self.data[0] == id as i32 {
+                    0xffd8b77f
+                } else if contains(rect, point) {
+                    0xffeeeeee
+                } else {
+                    0xffaaaaaa
+                };
+                recessed_panel(batch, atlas, [ox + x, oy + y + 1.0, w, h], fill);
+                batch.text(atlas, &(id + 1).to_string(), ox + x + 2.0, oy + y + 6.0, 0xff202020, false);
+            }
+        }
         for (idx, (_, label)) in self.spec.buttons.iter().enumerate() {
             let rect @ [x, y, w, h] = self.button_rect(idx);
             let fill = if contains(rect, point) {
@@ -2054,6 +2397,11 @@ mod tests {
                 }
             }
             st.set_data(0, 77);
+            if spec.id == "graveyard:ossuary_screen_handler" {
+                st.set_ossuary_recipes(4, false);
+                assert_eq!(st.click_button((54.0, 16.0), 0), Some(0));
+                assert!(!st.nodes((0.0, 0.0)).is_empty());
+            }
             if !spec.buttons.is_empty() {
                 let rect = st.button_rect(0);
                 assert_eq!(
@@ -2171,4 +2519,331 @@ mod tests {
             assert_eq!(pulley.outgoing_slot(300), Some(0));
         }
     }
+
+    fn assert_aether_layout(state: &State, machine_slots: &[(f32, f32)]) {
+        assert_eq!(state.size(), (176.0, 166.0));
+        assert_eq!(state.own_slots(), machine_slots.len());
+        assert_eq!(state.context_target(), None);
+        assert_eq!(state.target_entity, None);
+        assert_eq!(state.slot_arg, None);
+        let expected = machine_slots
+            .iter()
+            .copied()
+            .enumerate()
+            .map(|(i, position)| (300 + i, position))
+            .chain((0..27).map(|i| {
+                (9 + i, (8.0 + (i % 9) as f32 * 18.0, 84.0 + (i / 9) as f32 * 18.0))
+            }))
+            .chain((0..9).map(|i| (i, (8.0 + i as f32 * 18.0, 142.0))));
+        for (wire, (slot, position)) in expected.enumerate() {
+            assert_eq!(state.incoming_slot(wire), Some(slot));
+            assert_eq!(state.outgoing_slot(slot), Some(wire));
+            assert_eq!(state.slot_position(slot), Some(position));
+        }
+        assert_eq!(state.wire_slot_count(), machine_slots.len() + 36);
+        assert_eq!(state.incoming_slot(machine_slots.len() + 36), None);
+    }
+
+    fn aether_layer_rects(state: &State) -> [Option<[i32; 4]>; 2] {
+        state.aether_progress_layers().map(|layer| layer.map(|layer| layer.rect))
+    }
+
+    #[test]
+    fn aether_altar_maps_furnace_slots_and_scales_synced_progress() {
+        // AltarMenu, AbstractAetherFurnaceMenu, AltarScreen, AbstractAetherFurnaceScreen.
+        let mut altar = State::open("aether:altar", &[]).unwrap().unwrap();
+        assert_aether_layout(&altar, &[(56.0, 17.0), (56.0, 53.0), (116.0, 35.0)]);
+        assert_eq!(altar.data, [0; 4]);
+        assert_eq!(aether_layer_rects(&altar), [None, Some([79, 34, 1, 16])]);
+        for (index, value) in [45, 90, 75, 100].into_iter().enumerate() {
+            altar.set_data(index, value);
+        }
+        assert_eq!(
+            aether_layer_rects(&altar),
+            [Some([57, 42, 14, 7]), Some([79, 34, 19, 16])]
+        );
+        assert_eq!(altar.click_button((21.0, 35.0), 0), None);
+    }
+
+    #[test]
+    fn aether_freezer_keeps_fuel_and_recipe_progress_independent() {
+        // FreezerMenu, AbstractAetherFurnaceMenu, FreezerScreen, AbstractAetherFurnaceScreen.
+        let mut freezer = State::open("aether:freezer", &[]).unwrap().unwrap();
+        assert_aether_layout(&freezer, &[(56.0, 17.0), (56.0, 53.0), (116.0, 35.0)]);
+        assert_eq!(freezer.data, [0; 4]);
+        freezer.set_data(0, 100);
+        freezer.set_data(2, 25);
+        assert_eq!(
+            aether_layer_rects(&freezer),
+            [Some([57, 42, 14, 7]), Some([79, 34, 1, 16])]
+        );
+        freezer.set_data(3, 100);
+        freezer.set_data(0, 0);
+        assert_eq!(aether_layer_rects(&freezer), [None, Some([79, 34, 7, 16])]);
+        assert_eq!(freezer.click_button((21.0, 35.0), 0), None);
+    }
+
+    #[test]
+    fn aether_incubator_uses_seven_data_slots_and_bottom_up_progress() {
+        // IncubatorMenu, IncubatorBlockEntity$1, IncubatorScreen.
+        let mut incubator = State::open("aether:incubator", &[]).unwrap().unwrap();
+        assert_aether_layout(&incubator, &[(73.0, 17.0), (73.0, 53.0)]);
+        assert_eq!(incubator.data, [0; 7]);
+        assert_eq!(aether_layer_rects(&incubator), [None, None]);
+        for (index, value) in [250, 0, 56, 112, -17, 64, 23].into_iter().enumerate() {
+            incubator.set_data(index, value);
+        }
+        assert_eq!(
+            aether_layer_rects(&incubator),
+            [Some([74, 46, 14, 3]), Some([103, 43, 10, 27])]
+        );
+        assert_eq!(incubator.status()["incubator_pos"], serde_json::json!([-17, 64, 23]));
+        incubator.set_data(1, 500);
+        incubator.set_data(3, 0);
+        assert_eq!(aether_layer_rects(&incubator), [Some([74, 43, 14, 6]), None]);
+        incubator.set_data(0, 0);
+        assert_eq!(aether_layer_rects(&incubator), [None, None]);
+        assert_eq!(incubator.click_button((38.0, 35.0), 0), None);
+    }
+
+    fn assert_menu_k_layout(
+        state: &State,
+        size: (f32, f32),
+        own: &[(f32, f32)],
+        main_y: f32,
+        hotbar_y: f32,
+    ) {
+        assert_eq!(state.size(), size);
+        assert_eq!(state.own_slots(), own.len());
+        assert_eq!(state.wire_slot_count(), own.len() + 36);
+        let slots = own
+            .iter()
+            .copied()
+            .enumerate()
+            .map(|(i, position)| (300 + i, position))
+            .chain((0..27).map(|i| {
+                (9 + i, (8.0 + (i % 9) as f32 * 18.0, main_y + (i / 9) as f32 * 18.0))
+            }))
+            .chain((0..9).map(|i| (i, (8.0 + i as f32 * 18.0, hotbar_y))));
+        for (wire, (slot, position)) in slots.enumerate() {
+            assert_eq!(state.incoming_slot(wire), Some(slot));
+            assert_eq!(state.outgoing_slot(slot), Some(wire));
+            assert_eq!(state.slot_position(slot), Some(position));
+        }
+        assert_eq!(state.incoming_slot(own.len() + 36), None);
+    }
+
+    fn assert_createfood_factory(id: &str, extra: &[u8], own: &[(f32, f32)]) -> State {
+        for length in 0..extra.len() {
+            assert!(State::open(id, &extra[..length]).unwrap().is_err());
+        }
+        let mut framed = extra.to_vec();
+        framed.extend_from_slice(&[0xa5, 0x5a]);
+        let state = State::open(id, extra).unwrap().unwrap();
+        let suffixed = State::open(id, &framed).unwrap().unwrap();
+        // MenuRegistration reads only the argument from the NeoForge factory buffer.
+        assert_eq!(state.context_target(), suffixed.context_target());
+        assert_eq!(state.slot_arg, suffixed.slot_arg);
+        assert_menu_k_layout(&state, (176.0, 168.0), own, 84.0, 142.0);
+        assert!(state.data.is_empty());
+        assert!(state.nodes((0.0, 0.0)).is_empty());
+        assert_eq!(state.click_button((115.0, 52.0), 0), None);
+        state
+    }
+
+    #[test]
+    fn createfood_cloth_sack_block_uses_signed_position_and_four_storage_slots() {
+        // MenuRegistration, NeoForge ClothSackBlockMenu, ClothSackBlockScreen.
+        let state = assert_createfood_factory(
+            "createfood:cloth_sack",
+            &pack_block_pos([-38, -29, 12]).to_be_bytes(),
+            &[(71.0, 25.0), (89.0, 25.0), (71.0, 43.0), (89.0, 43.0)],
+        );
+        assert_eq!(state.context_target(), Some([-38, -29, 12]));
+        assert_eq!(state.slot_arg, None);
+    }
+
+    #[test]
+    fn createfood_cloth_sack_item_reads_fixed_inventory_index_before_slot_sync() {
+        // MenuRegistration, NeoForge ClothSackItemMenu, ClothSackItemScreen.
+        let state = assert_createfood_factory(
+            "createfood:cloth_sack_item",
+            &[0, 0, 0, 18],
+            &[(71.0, 25.0), (89.0, 25.0), (71.0, 43.0), (89.0, 43.0)],
+        );
+        assert_eq!(state.slot_arg, Some(18));
+        assert_eq!(state.context_target(), None);
+        assert_eq!(state.outgoing_slot(18), Some(13));
+    }
+
+    #[test]
+    fn createfood_ration_box_block_places_its_five_storage_slots_left_to_right() {
+        // MenuRegistration, NeoForge RationBoxBlockMenu, RationBoxBlockScreen.
+        let state = assert_createfood_factory(
+            "createfood:ration_box",
+            &pack_block_pos([17, 67, -24]).to_be_bytes(),
+            &[(44.0, 35.0), (62.0, 35.0), (80.0, 35.0), (98.0, 35.0), (116.0, 35.0)],
+        );
+        assert_eq!(state.context_target(), Some([17, 67, -24]));
+        assert_eq!(state.slot_arg, None);
+    }
+
+    #[test]
+    fn createfood_ration_box_item_preserves_the_hotbar_host_index() {
+        // MenuRegistration, NeoForge RationBoxItemMenu, RationBoxItemScreen.
+        let state = assert_createfood_factory(
+            "createfood:ration_box_item",
+            &[0, 0, 0, 8],
+            &[(44.0, 35.0), (62.0, 35.0), (80.0, 35.0), (98.0, 35.0), (116.0, 35.0)],
+        );
+        assert_eq!(state.slot_arg, Some(8));
+        assert_eq!(state.context_target(), None);
+        assert_eq!(state.outgoing_slot(8), Some(40));
+    }
+
+    #[test]
+    fn mowzies_sculptor_begin_uses_referenced_entity_and_requires_valid_payment() {
+        // ContainerSculptorTrade, ContainerTradeBase, GuiSculptorTrade, MessageSculptorTrade.
+        let mut state = State::open("mowziesmobs:sculptor_trade", &[]).unwrap().unwrap();
+        assert_menu_k_layout(&state, (176.0, 166.0), &[(69.0, 54.0)], 84.0, 142.0);
+        assert!(state.data.is_empty());
+        assert_eq!(state.target_entity, None);
+        assert_eq!(state.nodes((0.0, 0.0))[0].rect, [115.0, 52.0, 56.0, 20.0]);
+        let point = (116.0, 53.0);
+        for (entity, payment, obstructed) in [
+            (None, true, false),
+            (Some(0x10203), false, false),
+            (Some(0x10203), true, true),
+        ] {
+            state.set_sculptor_context(entity, payment, obstructed);
+            assert!(!state.nodes((0.0, 0.0))[0].enabled);
+            assert!(matches!(state.click_action(point, 0), Action::Ignored));
+        }
+        state.set_sculptor_context(Some(0x10203), true, false);
+        assert!(state.nodes((0.0, 0.0))[0].enabled);
+        let Action::Send(channel, body) = state.click_action(point, 0) else {
+            panic!("expected MessageSculptorTrade");
+        };
+        assert_eq!(channel, "mowziesmobs:message_sculptor_trade");
+        assert_eq!(body, [0, 1, 2, 3]);
+        assert!(matches!(state.click_action(point, 1), Action::Ignored));
+        assert!(matches!(state.click_action((171.0, 53.0), 0), Action::Ignored));
+        assert_eq!(state.click_button(point, 0), None);
+    }
+
+    #[test]
+    fn mowzies_umvuthana_trade_has_input_then_result_and_no_trade_button() {
+        // ContainerUmvuthanaTrade, ContainerTradeBase, GuiUmvuthanaTrade.
+        let mut state = State::open("mowziesmobs:umvuthana_trade", &[]).unwrap().unwrap();
+        assert_menu_k_layout(
+            &state, (176.0, 166.0), &[(80.0, 54.0), (133.0, 54.0)], 84.0, 142.0,
+        );
+        assert!(state.data.is_empty());
+        assert!(state.nodes((0.0, 0.0)).is_empty());
+        for point in [(80.0, 54.0), (133.0, 54.0), (115.0, 52.0)] {
+            assert!(matches!(state.click_action(point, 0), Action::Ignored));
+            assert_eq!(state.click_button(point, 0), None);
+        }
+    }
+
+    #[test]
+    fn cataclysm_weapon_fusion_error_requires_an_input_and_no_result() {
+        // WeaponfusionMenu, ItemCombinerMenu, GUIWeponfusion.
+        let state = State::open("cataclysm:weapon_fusion", &[]).unwrap().unwrap();
+        assert_menu_k_layout(
+            &state, (176.0, 166.0), &[(27.0, 47.0), (76.0, 47.0), (134.0, 47.0)], 84.0, 142.0,
+        );
+        assert!(state.data.is_empty());
+        assert_eq!(state.weapon_fusion_error_rect([false, false, false]), None);
+        for occupied in [[true, false, false], [false, true, false], [true, true, false]] {
+            assert_eq!(state.weapon_fusion_error_rect(occupied), Some([99, 45, 28, 21]));
+        }
+        assert_eq!(state.weapon_fusion_error_rect([true, true, true]), None);
+        assert_eq!(state.click_button((105.0, 50.0), 0), None);
+    }
+
+    #[test]
+    fn deep_aether_combiner_scales_elapsed_and_total_into_vertical_progress() {
+        // CombinerMenu and CombinerScreen.renderProgressArrow.
+        let mut state = State::open("deep_aether:combiner_menu", &[]).unwrap().unwrap();
+        assert_menu_k_layout(
+            &state,
+            (176.0, 166.0),
+            &[(57.0, 17.0), (80.0, 17.0), (103.0, 17.0), (80.0, 53.0)],
+            84.0,
+            142.0,
+        );
+        assert_eq!(state.data, [0, 0]);
+        assert_eq!(state.combiner_progress_rect(), None);
+        state.set_data(0, 73);
+        assert_eq!(state.combiner_progress_rect(), None);
+        state.set_data(1, 120);
+        assert_eq!(state.combiner_progress_rect(), Some([63, 36, 51, 8]));
+        state.set_data(0, 120);
+        assert_eq!(state.combiner_progress_rect(), Some([63, 36, 51, 14]));
+        state.set_data(0, 0);
+        assert_eq!(state.combiner_progress_rect(), None);
+        assert_eq!(state.click_button((20.0, 34.0), 0), None);
+    }
+
+    #[test]
+    fn graveyard_ossuary_scrolls_recipe_ids_and_tracks_local_and_synced_selection() {
+        // OssuaryScreenHandler.clickMenuButton and OssuaryScreen.mouseClicked.
+        let mut state = State::open("graveyard:ossuary_screen_handler", &[]).unwrap().unwrap();
+        assert_menu_k_layout(&state, (176.0, 166.0), &[(20.0, 33.0), (143.0, 33.0)], 84.0, 142.0);
+        assert_eq!(state.data, [0]);
+        let point = (53.0, 15.0);
+        assert!(state.nodes((0.0, 0.0)).is_empty());
+        assert!(matches!(state.click_action(point, 0), Action::Ignored));
+        state.set_ossuary_recipes(17, true);
+        assert_eq!(state.data, [-1]);
+        let nodes = state.nodes((0.0, 0.0));
+        assert_eq!(nodes.len(), 12);
+        assert_eq!(nodes[11].rect, [100.0, 50.0, 16.0, 18.0]);
+        assert!(matches!(state.click_action((101.0, 51.0), 0), Action::Button(11)));
+        assert_eq!(state.data, [11]);
+        assert!(state.wheel(-1.0));
+        assert_eq!(state.click_button(point, 0), Some(4));
+        assert!(state.wheel(-1.0));
+        assert_eq!(state.click_button(point, 1), Some(8));
+        assert!(matches!(state.click_action((53.0, 51.0), 0), Action::Button(16)));
+        assert_eq!(state.data, [16]);
+        // Padded grid cells still send a button id, but the handler leaves selection unchanged.
+        assert!(matches!(state.click_action((69.0, 51.0), 0), Action::Button(17)));
+        assert_eq!(state.data, [16]);
+        state.set_data(0, 9);
+        assert_eq!(state.data, [9]);
+        state.set_ossuary_recipes(0, true);
+        assert_eq!(state.data, [-1]);
+        state.set_ossuary_recipes(3, true);
+        assert_eq!(state.click_button(point, 0), Some(0));
+        assert_eq!(state.click_button((116.0, 15.0), 0), None);
+    }
+
+    #[test]
+    fn naturalist_elephant_chest_visibility_keeps_all_twenty_seven_wire_slots() {
+        // ElephantInventoryMenu, ElephantInventoryMenu$ChestSlot, ElephantInventoryScreen.
+        let mut state = State::open("naturalist:elephant", &[]).unwrap().unwrap();
+        let slots: Vec<_> = (0..25)
+            .map(|i| (80.0 + 18.0 * (i % 5) as f32, 18.0 + 18.0 * (i / 5) as f32))
+            .chain([(8.0, 90.0), (26.0, 90.0)])
+            .collect();
+        assert_menu_k_layout(&state, (176.0, 204.0), &slots, 122.0, 180.0);
+        assert!(state.data.is_empty());
+        assert!(state.nodes((0.0, 0.0)).is_empty());
+        state.bind_elephant(42, false);
+        state.sync_elephant_chested(43, true);
+        assert!(!state.slot_active(300));
+        for chested in [false, true, false] {
+            state.sync_elephant_chested(42, chested);
+            assert!((300..325).all(|slot| state.slot_active(slot) == chested));
+            assert!(state.slot_active(325));
+            assert!(state.slot_active(326));
+            assert!(state.slot_active(9));
+            assert_eq!(state.incoming_slot(24), Some(324));
+            assert_eq!(state.incoming_slot(27), Some(9));
+            assert_eq!(state.wire_slot_count(), 63);
+        }
+    }
+
 }
