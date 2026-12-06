@@ -53,6 +53,12 @@ jobs:
           suites = [
               ("Mod menus", client_bin, "game::mod_menus::", (
                   "all_157_menus_open_and_round_trip",
+                  "wide_mod_menu_side_panels_match_java_textures_and_controls",
+                  "adventure_menu_labels_follow_java_empty_render_labels",
+                  "edit_screen_saves_on_close_on_enter_and_with_the_save_button_but_never_twice",
+                  "edit_screen_modifier_button_sends_the_save_first_then_the_modifier_request",
+                  "toms_level_emitter_amount_click_sends_two_identical_packets_and_text_caps_at_100_chars",
+                  "toms_filing_cabinet_wheel_scrolls_like_java_mouse_scrolled",
                   "aether_altar_maps_furnace_slots_and_scales_synced_progress",
                   "aether_freezer_keeps_fuel_and_recipe_progress_independent",
                   "aether_incubator_uses_seven_data_slots_and_bottom_up_progress",

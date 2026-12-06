@@ -171,6 +171,8 @@ const RAVEN_SLIDERS: [[f32; 4]; 3] = [
     [58.0, 81.0, 112.0, 13.0],
     [58.0, 91.0, 112.0, 13.0],
 ];
+const LABEL_COLOR: u32 = 0xff404040;
+const SIDE_PANEL_PAD: f32 = 2.0;
 const VISIBLE_TRADES: usize = 7;
 const TRADE_PREV: [f32; 4] = [8.0, 144.0, 40.0, 14.0];
 const TRADE_NEXT: [f32; 4] = [52.0, 144.0, 40.0, 14.0];
@@ -573,6 +575,39 @@ impl Variant {
             Self::PipezFilter => (360.0, 222.0),
             Self::ChippedWorkbench => (360.0, 256.0),
             _ => (176.0, 166.0),
+        }
+    }
+
+    /// Java screens whose renderLabels draws nothing: AdventureContainerScreen (augmenting,
+    /// gem cutting, salvage), GemCaseScreen and EnchLibraryScreen all override it with an
+    /// empty body. Every other menu keeps the vanilla 0x404040 labels.
+    fn draws_java_labels(self) -> bool {
+        !matches!(
+            self,
+            Self::ApothAugmenting
+                | Self::ApothGemCutting
+                | Self::ApothSalvage
+                | Self::ApothGemCase
+                | Self::ApothLibrary
+        )
+    }
+
+    pub(super) fn title_color(self) -> Option<u32> {
+        self.draws_java_labels().then_some(LABEL_COLOR)
+    }
+
+    pub(super) fn inventory_label_color(self) -> Option<u32> {
+        self.draws_java_labels().then_some(LABEL_COLOR)
+    }
+
+    /// Horizon-only text drawn beside the Java texture, relative to the menu origin.
+    fn side_text_regions(self) -> &'static [[f32; 4]] {
+        match self {
+            // The reroll result line, drawn at (182, 80) like every details line.
+            Self::ApothAugmenting => &[[182.0, 80.0, 170.0, 12.0]],
+            // "Page n/m" at (182, 18) and up to 16 lines of 27 glyphs from (182, 64).
+            Self::SuppNoticeBoard => &[[182.0, 18.0, 60.0, 10.0], [182.0, 64.0, 164.0, 160.0]],
+            _ => &[],
         }
     }
 }
@@ -3020,6 +3055,29 @@ impl State {
         nodes
     }
 
+    /// Menu-relative rectangle that holds the Horizon-only controls beyond the Java texture,
+    /// or `None` when the menu has no texture or every control sits on it.
+    pub(super) fn side_panel(&self) -> Option<[f32; 4]> {
+        let texture_width = super::screen_background::texture_width(self.variant.id())?;
+        let buttons = (0..self.buttons().len()).map(|idx| self.button_rect(idx));
+        let has_candidates = self.buttons().iter().any(|(action, _)| *action == "cprev");
+        let candidates = (0..6).filter(|_| has_candidates).map(Self::candidate_rect);
+        let (left, top, right, bottom) = buttons
+            .chain(candidates)
+            .chain(self.variant.side_text_regions().iter().copied())
+            .map(|[x, y, w, h]| (x.max(texture_width), y, x + w, y + h))
+            .filter(|(left, _, right, _)| left < right)
+            .reduce(|a, b| (a.0.min(b.0), a.1.min(b.1), a.2.max(b.2), a.3.max(b.3)))?;
+        let left = (left - SIDE_PANEL_PAD).max(texture_width);
+        let top = top - SIDE_PANEL_PAD;
+        Some([
+            left,
+            top,
+            right + SIDE_PANEL_PAD - left,
+            bottom + SIDE_PANEL_PAD - top,
+        ])
+    }
+
     pub(super) fn draw(
         &self,
         batch: &mut HudBatch,
@@ -3038,7 +3096,9 @@ impl State {
         } else {
             title
         };
-        batch.text(atlas, heading, ox + 8.0, oy + 6.0, 0xff404040, false);
+        if let Some(color) = self.variant.title_color() {
+            batch.text(atlas, heading, ox + 8.0, oy + 6.0, color, false);
+        }
         if self.variant == Variant::SuppNoticeBoard {
             let page = format!(
                 "Page {}/{}",
@@ -5329,6 +5389,150 @@ mod tests {
                     );
                 }
             }
+        }
+    }
+
+    // Expected texture sizes come from the Java screens named in each case; the panel is the
+    // bounding box of the Horizon-only controls beyond the texture, padded by SIDE_PANEL_PAD.
+    #[test]
+    fn wide_mod_menu_side_panels_match_java_textures_and_controls() {
+        use crate::game::mod_menus::screen_background::{SidePanel, draw, sprite_name};
+        let cases = [
+            // AugmentingScreen: blit 176x222 of the 256x307 sheet.
+            (
+                "apotheosis:augmenting",
+                [176.0, 222.0],
+                [180.0, 16.0, 174.0, 111.0],
+            ),
+            // EnchLibraryScreen: imageHeight 230.
+            (
+                "apothic_enchanting:library",
+                [176.0, 230.0],
+                [180.0, 16.0, 174.0, 111.0],
+            ),
+            // WorkbenchScreen: the whole 256x256 sheet.
+            (
+                "chipped:workbench",
+                [256.0, 256.0],
+                [256.0, 16.0, 98.0, 131.0],
+            ),
+            // InscriptionTableScreen: 256x166 of the sheet.
+            (
+                "irons_spellbooks:inscription_table_menu",
+                [256.0, 166.0],
+                [256.0, 16.0, 98.0, 111.0],
+            ),
+            // ScrollForgeScreen: 218x166 of the sheet.
+            (
+                "irons_spellbooks:scroll_forge_menu",
+                [218.0, 166.0],
+                [218.0, 16.0, 136.0, 111.0],
+            ),
+            // NoticeBoardScreen: 176x166 sheet region.
+            (
+                "supplementaries:notice_board",
+                [176.0, 166.0],
+                [180.0, 16.0, 174.0, 210.0],
+            ),
+        ];
+        let origin = (10.0, 20.0);
+        for (id, [texture_w, texture_h], expected) in cases {
+            let variant = Variant::from_id(id).unwrap();
+            let state = State::open(id, &extra_for(variant)).unwrap().unwrap();
+            let (menu_w, menu_h) = variant.size();
+            let side = state.side_panel().unwrap();
+            assert_eq!(side, expected, "{id}");
+            assert!(side[0] >= texture_w, "{id} panel overlaps the texture");
+            assert!(side[0] + side[2] <= menu_w && side[1] + side[3] <= menu_h, "{id}");
+
+            let mut controls: Vec<[f32; 4]> = (0..state.buttons().len())
+                .map(|idx| state.button_rect(idx))
+                .collect();
+            if state.buttons().iter().any(|(action, _)| *action == "cprev") {
+                controls.extend((0..6).map(State::candidate_rect));
+            }
+            controls.extend(variant.side_text_regions().iter().copied());
+            let beyond: Vec<[f32; 4]> = controls
+                .into_iter()
+                .filter(|[x, _, w, _]| x + w > texture_w)
+                .collect();
+            for [x, y, w, h] in &beyond {
+                assert!(
+                    x.max(texture_w) >= side[0]
+                        && *y >= side[1]
+                        && x + w <= side[0] + side[2]
+                        && y + h <= side[1] + side[3],
+                    "{id} control outside the panel"
+                );
+            }
+            let left = beyond.iter().map(|r| r[0].max(texture_w)).fold(f32::MAX, f32::min);
+            let top = beyond.iter().map(|r| r[1]).fold(f32::MAX, f32::min);
+            let right = beyond.iter().map(|r| r[0] + r[2]).fold(0.0, f32::max);
+            let bottom = beyond.iter().map(|r| r[1] + r[3]).fold(0.0, f32::max);
+            assert_eq!(side[1], top - SIDE_PANEL_PAD, "{id} empty strip above");
+            assert_eq!(side[1] + side[3], bottom + SIDE_PANEL_PAD, "{id} empty strip below");
+            assert_eq!(side[0] + side[2], right + SIDE_PANEL_PAD, "{id} empty strip right");
+            assert_eq!(side[0], (left - SIDE_PANEL_PAD).max(texture_w), "{id} empty strip left");
+
+            let mut atlas =
+                HudAtlas::build(std::path::Path::new("/nonexistent/horizon-test-assets")).unwrap();
+            let sprite = atlas.sprites["horizon/map0"];
+            atlas.sprites.insert(sprite_name(id).unwrap().into(), sprite);
+            let mut batch = HudBatch::new([1280, 720]);
+            assert!(draw(
+                &mut batch,
+                &atlas,
+                origin,
+                (menu_w, menu_h),
+                id,
+                SidePanel::Rect(side),
+                Vec::<(f32, f32)>::new,
+            ));
+            let mut reference = HudBatch::new([1280, 720]);
+            recessed_panel(
+                &mut reference,
+                &atlas,
+                [origin.0 + side[0], origin.1 + side[1], side[2], side[3]],
+                0xffc6c6c6,
+            );
+            assert_eq!(batch.vertices.len(), 6 + reference.vertices.len(), "{id}");
+            assert_eq!(batch.vertices[0].pos, [origin.0, origin.1], "{id}");
+            assert_eq!(
+                batch.vertices[2].pos,
+                [origin.0 + texture_w, origin.1 + texture_h],
+                "{id}"
+            );
+            let drawn: Vec<[f32; 2]> = batch.vertices[6..].iter().map(|v| v.pos).collect();
+            let wanted: Vec<[f32; 2]> = reference.vertices.iter().map(|v| v.pos).collect();
+            assert_eq!(drawn, wanted, "{id}");
+        }
+    }
+
+    // AdventureContainerScreen, GemCaseScreen and EnchLibraryScreen override renderLabels
+    // with an empty body, so Java draws neither the title nor the "Inventory" label there.
+    #[test]
+    fn adventure_menu_labels_follow_java_empty_render_labels() {
+        for id in [
+            "apotheosis:augmenting",
+            "apotheosis:gem_cutting",
+            "apotheosis:salvage",
+            "apotheosis:gem_case",
+            "apothic_enchanting:library",
+        ] {
+            let variant = Variant::from_id(id).unwrap();
+            assert_eq!(variant.title_color(), None, "{id}");
+            assert_eq!(variant.inventory_label_color(), None, "{id}");
+        }
+        // WorkbenchScreen.renderLabels uses 0x404040; the other screens keep the vanilla colour.
+        for id in [
+            "chipped:workbench",
+            "irons_spellbooks:inscription_table_menu",
+            "irons_spellbooks:scroll_forge_menu",
+            "supplementaries:notice_board",
+        ] {
+            let variant = Variant::from_id(id).unwrap();
+            assert_eq!(variant.title_color(), Some(0xff404040), "{id}");
+            assert_eq!(variant.inventory_label_color(), Some(0xff404040), "{id}");
         }
     }
 }

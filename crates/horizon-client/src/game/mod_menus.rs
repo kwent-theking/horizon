@@ -1248,14 +1248,27 @@ impl Game<'_> {
             Menu::Ae2Extra(_) | Menu::Standard(_) | Menu::Create(_)
                 | Menu::ComputerCraft(_) | Menu::MagicTech(_)
         ) && self.remote_menu_type().is_some_and(|id| {
-            screen_background::draw(batch, atlas, origin, menu.size(), id, || {
+            let side = match menu {
+                Menu::MagicTech(state) => state
+                    .side_panel()
+                    .map_or(screen_background::SidePanel::Hidden, screen_background::SidePanel::Rect),
+                _ => screen_background::SidePanel::Remainder,
+            };
+            screen_background::draw(batch, atlas, origin, menu.size(), id, side, || {
                 self.slots()
                     .into_iter()
                     .filter_map(|slot| menu.slot_position(slot))
             })
         });
-        if background_drawn && let Some((x, y)) = menu.slot_position(9) {
-            batch.text(atlas, &inventory, ox + x, oy + y - 11.0, 0xff404040, false);
+        let inventory_color = match menu {
+            Menu::MagicTech(state) => state.variant.inventory_label_color(),
+            _ => Some(0xff404040),
+        };
+        if background_drawn
+            && let Some(color) = inventory_color
+            && let Some((x, y)) = menu.slot_position(9)
+        {
+            batch.text(atlas, &inventory, ox + x, oy + y - 11.0, color, false);
         }
         match menu {
             Menu::Storage(state) => {
@@ -1730,7 +1743,13 @@ impl Game<'_> {
             return false;
         }
         if let Some(Menu::Waystones(state)) = self.mod_menu_mut() {
-            return state.key(key);
+            let handled = state.key(key);
+            if state.take_close_request() {
+                self.close_container();
+                self.screen = Screen::Playing;
+                self.capture(true);
+            }
+            return handled;
         }
         let id = self.remote_menu_id();
         if key == KeyCode::KeyV
@@ -2002,7 +2021,18 @@ impl Game<'_> {
         }
         if let Some(Menu::Waystones(state)) = self.mod_menu_mut() {
             let action = state.click(pos, button);
-            return self.send_storage_action(action);
+            let pending = state.take_pending();
+            let close = state.take_close_request();
+            for (channel, data) in pending {
+                self.send_storage_action(ae2::Click::Send(channel, data));
+            }
+            let handled = self.send_storage_action(action);
+            if close {
+                self.close_container();
+                self.screen = Screen::Playing;
+                self.capture(true);
+            }
+            return handled;
         }
         let id = self.remote_menu_id();
         let (shift, control) = (self.has_shift_down(), self.has_control_down());
@@ -2178,7 +2208,9 @@ impl Game<'_> {
             return state.wheel(pos, delta);
         }
         if let Some(Menu::StorageMenu(state)) = self.mod_menu_mut() {
-            return state.wheel(pos, delta);
+            let (handled, action) = state.wheel_action(pos, delta);
+            self.handle_storage_menu_action(action);
+            return handled;
         }
         let shift = self.has_shift_down();
         if let Some(Menu::CbcFuze(state)) = self.mod_menu_mut() {
@@ -2202,6 +2234,11 @@ impl Game<'_> {
     }
 
     pub(super) fn submit_mod_menu(&mut self) {
+        if let Some(Menu::Waystones(state)) = self.mod_menu()
+            && let Some(action) = state.close_action()
+        {
+            self.send_storage_action(action);
+        }
         if let Some(Menu::MagicTech(state)) = self.mod_menu_mut() {
             let action = state.close_action();
             self.handle_magic_tech_action(action);

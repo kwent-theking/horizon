@@ -48,6 +48,8 @@ const TOMS_LEVEL_AMOUNTS: [(f32, f32, f32, i32, i32); 8] = [
 ];
 /// FilingCabinetScreen: (512 client slots + 8) / 9 rows minus the 5 visible rows.
 const TOMS_FILING_MAX_ROW: i32 = 52;
+/// LevelEmitterScreen.init: textF.setMaxLength(100), counted in UTF-16 units.
+const TOMS_LEVEL_TEXT_LIMIT: usize = 100;
 
 pub(super) const IDS: [&str; 19] = [
     "toms_storage:storage_terminal",
@@ -382,6 +384,7 @@ pub(super) struct State {
     toms_sort_metadata: BTreeMap<i32, (String, Option<String>, Option<i32>)>,
     toms_sort_generation: u64,
     scroll_row: i32,
+    filing_progress: f32,
     storage_tabs: Vec<String>,
     selected_tab: Option<String>,
     link_channels: Vec<Tag>,
@@ -490,6 +493,7 @@ impl State {
             toms_sort_metadata: BTreeMap::new(),
             toms_sort_generation: 0,
             scroll_row: 0,
+            filing_progress: 0.0,
             storage_tabs: Vec::new(),
             selected_tab: None,
             link_channels: Vec::new(),
@@ -589,18 +593,38 @@ impl State {
         self.data[1] = (count >> 16) & 0xFFFF;
     }
 
-    fn toms_level_payload(&self) -> Action {
+    fn toms_level_data(&self) -> Vec<u8> {
         let tag = Tag::compound([
             ("count", Tag::Int(self.toms_level_count())),
             ("lessThan", Tag::Byte(i8::from(self.data[2] > 0))),
         ]);
         let mut writer = Writer::new();
         writer.nbt(&tag);
-        Action::Send(TOMS_DATA_CHANNEL, writer.data)
+        writer.data
+    }
+
+    fn toms_level_payload(&self) -> Action {
+        Action::Send(TOMS_DATA_CHANNEL, self.toms_level_data())
     }
 
     fn scroll_filing_cabinet(&mut self, delta: i32) -> Action {
         let row = (self.scroll_row + delta).clamp(0, TOMS_FILING_MAX_ROW);
+        if row == self.scroll_row {
+            return Action::Consumed;
+        }
+        self.scroll_row = row;
+        self.filing_progress = row as f32 / TOMS_FILING_MAX_ROW as f32;
+        Action::Button(row)
+    }
+
+    /// FilingCabinetScreen.mouseScrolled: currentScroll -= scrollY / rows, clamped to 0..1,
+    /// wherever the cursor is; containerTick then scrolls to (int)(rows * currentScroll + 0.5)
+    /// when that row changed.
+    fn scroll_filing_cabinet_wheel(&mut self, delta: f32) -> Action {
+        let progress =
+            f64::from(self.filing_progress) - f64::from(delta) / f64::from(TOMS_FILING_MAX_ROW);
+        self.filing_progress = (progress as f32).clamp(0.0, 1.0);
+        let row = (f64::from(TOMS_FILING_MAX_ROW as f32 * self.filing_progress) + 0.5) as i32;
         if row == self.scroll_row {
             return Action::Consumed;
         }
@@ -849,7 +873,14 @@ impl State {
             .map(|(point, entry)| (point, &entry.stack, entry.count))
     }
 
-    pub(super) fn wheel(&mut self, point: (f32, f32), delta: f32) -> bool {
+    pub(super) fn wheel_action(&mut self, point: (f32, f32), delta: f32) -> (bool, Action) {
+        if self.variant == Variant::TomsFilingCabinet {
+            return (true, self.scroll_filing_cabinet_wheel(delta));
+        }
+        (self.wheel(point, delta), Action::Ignored)
+    }
+
+    fn wheel(&mut self, point: (f32, f32), delta: f32) -> bool {
         let Some(layout) = self
             .catalog_layout()
             .filter(|layout| contains(layout.area(), point) || contains(layout.scrollbar(), point))
@@ -1565,7 +1596,12 @@ impl State {
             self.set_toms_level_count(count);
             self.search = count.to_string();
             self.focused = false;
-            return Some(self.toms_level_payload());
+            // AmountBtn.evt: textF.setValue(...) fires the responder (one send), then send().
+            let data = self.toms_level_data();
+            return Some(Action::SendPair([
+                (TOMS_DATA_CHANNEL, data.clone()),
+                (TOMS_DATA_CHANNEL, data),
+            ]));
         }
         if self.variant == Variant::ArsStorageLectern {
             match id.as_str() {
@@ -1893,9 +1929,20 @@ impl State {
         if !self.focused || !self.has_search_field() {
             return Action::Ignored;
         }
-        for ch in text.chars().filter(|c| !c.is_control()) {
-            if self.search.len() < 128 {
+        if self.variant == Variant::TomsLevelEmitter {
+            let mut used = self.search.encode_utf16().count();
+            for ch in text.chars().filter(|c| !c.is_control()) {
+                used += ch.len_utf16();
+                if used > TOMS_LEVEL_TEXT_LIMIT {
+                    break;
+                }
                 self.search.push(ch);
+            }
+        } else {
+            for ch in text.chars().filter(|c| !c.is_control()) {
+                if self.search.len() < 128 {
+                    self.search.push(ch);
+                }
             }
         }
         self.catalog_row = 0;
@@ -2877,6 +2924,16 @@ mod tests {
         (*count, *less_than)
     }
 
+    // LevelEmitterScreen$AmountBtn.evt: textF.setValue fires the responder's send(), then
+    // evt calls send() again, so one click is two identical packets.
+    fn level_emitter_pair(action: Action) -> (i32, i8) {
+        let Action::SendPair([first, second]) = action else {
+            panic!("expected two level emitter data packets");
+        };
+        assert_eq!(first, second);
+        level_emitter_packet(Action::Send(first.0, first.1))
+    }
+
     #[test]
     fn toms_level_emitter_uses_int_data_slots_last_valid_count_and_amount_buttons() {
         let mut menu = State::open("toms_storage:level_emitter", &[])
@@ -2924,27 +2981,27 @@ mod tests {
         let plus = (111.0, 17.0);
         let minus = (111.0, 57.0);
         assert_eq!(
-            level_emitter_packet(menu.click(plus, 0, false, false, false, false)),
+            level_emitter_pair(menu.click(plus, 0, false, false, false, false)),
             (1042, 1)
         );
         assert_eq!(
-            level_emitter_packet(menu.click(plus, 0, true, false, false, false)),
+            level_emitter_pair(menu.click(plus, 0, true, false, false, false)),
             (1106, 1)
         );
         assert_eq!(menu.search, "1106");
         assert_eq!(
-            level_emitter_packet(menu.click(minus, 0, false, false, false, false)),
+            level_emitter_pair(menu.click(minus, 0, false, false, false, false)),
             (106, 1)
         );
         assert_eq!(
-            level_emitter_packet(menu.click(minus, 0, false, false, false, false)),
+            level_emitter_pair(menu.click(minus, 0, false, false, false, false)),
             (0, 1)
         );
         // Java int addition wraps before the clamp: i32::MAX + 1 becomes 0.
         menu.search = i32::MAX.to_string();
         assert_eq!(level_emitter_packet(menu.send_search()), (i32::MAX, 1));
         assert_eq!(
-            level_emitter_packet(menu.click((21.0, 17.0), 0, false, false, false, false)),
+            level_emitter_pair(menu.click((21.0, 17.0), 0, false, false, false, false)),
             (0, 1)
         );
         // PhantomSlot (43, 38), then player rows at y 84 and hotbar at y 142.
@@ -3072,6 +3129,104 @@ mod tests {
         assert_eq!(menu.incoming_slot(72), Some(0));
         assert_eq!(menu.slot_position(0), Some((8.0, 179.0)));
         assert_eq!(menu.incoming_slot(81), None);
+    }
+
+    #[test]
+    fn toms_level_emitter_amount_click_sends_two_identical_packets_and_text_caps_at_100_chars() {
+        let mut menu = State::open("toms_storage:level_emitter", &[])
+            .unwrap()
+            .unwrap();
+        menu.set_data(2, 1);
+        // AmountBtn.evt: count += v; textF.setValue(count) -> responder send(); then send().
+        let Action::SendPair(packets) = menu.click((111.0, 17.0), 0, false, false, false, false)
+        else {
+            panic!("expected the responder send and the explicit send");
+        };
+        let mut expected = Writer::new();
+        expected.nbt(&Tag::compound([
+            ("count", Tag::Int(1000)),
+            ("lessThan", Tag::Byte(1)),
+        ]));
+        assert_eq!(packets[0], (TOMS_DATA_CHANNEL, expected.data.clone()));
+        assert_eq!(packets[1], (TOMS_DATA_CHANNEL, expected.data));
+        // LevelEmitterScreen.init: textF.setMaxLength(100) counts characters, not bytes.
+        menu.search.clear();
+        menu.focused = true;
+        menu.push_text(&"7".repeat(150));
+        assert_eq!(menu.search.chars().count(), 100);
+        menu.push_text("9");
+        assert_eq!(menu.search.chars().count(), 100);
+        menu.search.clear();
+        menu.push_text(&"\u{e9}".repeat(120));
+        assert_eq!(menu.search.chars().count(), 100);
+        assert_eq!(menu.search.len(), 200);
+        // Other Tom's text fields keep the 128-byte cap.
+        let mut filter = State::open("toms_storage:tag_item_filter", &[])
+            .unwrap()
+            .unwrap();
+        filter.focused = true;
+        filter.push_text(&"a".repeat(200));
+        assert_eq!(filter.search.len(), 128);
+    }
+
+    #[test]
+    fn toms_filing_cabinet_wheel_scrolls_like_java_mouse_scrolled() {
+        let mut menu = State::open("toms_storage:filing_cabinet", &[])
+            .unwrap()
+            .unwrap();
+        // FilingCabinetScreen.mouseScrolled: currentScroll -= scrollY / 52 (clamped to 0..1)
+        // anywhere on screen; containerTick scrolls to (int)(52 * currentScroll + 0.5).
+        let outside = (-50.0, -50.0);
+        assert!(matches!(
+            menu.wheel_action(outside, 1.0),
+            (true, Action::Consumed)
+        ));
+        for row in 1..=3 {
+            assert!(
+                matches!(menu.wheel_action(outside, -1.0), (true, Action::Button(b)) if b == row),
+                "row {row}"
+            );
+        }
+        assert!(matches!(
+            menu.wheel_action((10.0, 10.0), 1.0),
+            (true, Action::Button(2))
+        ));
+        // A fractional wheel accumulates in currentScroll before the row changes.
+        assert!(matches!(
+            menu.wheel_action(outside, -0.4),
+            (true, Action::Consumed)
+        ));
+        assert!(matches!(
+            menu.wheel_action(outside, -0.4),
+            (true, Action::Button(3))
+        ));
+        // The scrollbar is clamped at 52 rows.
+        assert!(matches!(
+            menu.wheel_action(outside, -1000.0),
+            (true, Action::Button(52))
+        ));
+        assert!(matches!(
+            menu.wheel_action(outside, -1.0),
+            (true, Action::Consumed)
+        ));
+        // The Up/Down buttons keep the wheel in step.
+        let [ux, uy, _, _] = menu.button_rect(0);
+        assert!(matches!(
+            menu.click((ux + 1.0, uy + 1.0), 0, false, false, false, false),
+            Action::Button(51)
+        ));
+        assert!(matches!(
+            menu.wheel_action(outside, 1.0),
+            (true, Action::Button(50))
+        ));
+        // Other menus keep their own wheel handling and send nothing here.
+        let mut emitter = State::open("toms_storage:level_emitter", &[])
+            .unwrap()
+            .unwrap();
+        assert!(matches!(
+            emitter.wheel_action(outside, 1.0),
+            (false, Action::Ignored)
+        ));
     }
 
     fn assert_occultism_open_bounds(id: &str, extra: &[u8]) {

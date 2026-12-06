@@ -68,6 +68,8 @@ pub(super) const WAYSTONE_GROUPS_CHANNEL: &str = "waystones:waystone_groups";
 pub(super) const SORTING_INDEX_CHANNEL: &str = "waystones:sorting_index";
 pub(super) const PLAYER_COOLDOWNS_CHANNEL: &str = "waystones:player_waystone_cooldowns";
 pub(super) const SET_PREFERENCES_CHANNEL: &str = "waystones:clientbound_set_preferences";
+pub(super) const EDIT_WAYSTONE_CHANNEL: &str = "waystones:edit_waystone";
+pub(super) const MANAGE_MODIFIERS_CHANNEL: &str = "waystones:request_manage_waystone_modifiers";
 pub(super) const SYNC_CONFIG_CHANNEL: &str = "waystones:sync_config";
 
 #[derive(Clone, Debug)]
@@ -267,6 +269,9 @@ pub(super) struct State {
     active_group: Option<String>,
     player_dimension: String,
     player_position: [f64; 3],
+    pending: Vec<(&'static str, Vec<u8>)>,
+    close_requested: bool,
+    edit_saved: bool,
 }
 
 impl State {
@@ -311,6 +316,9 @@ impl State {
             active_group: None,
             player_dimension: String::new(),
             player_position: [0.0; 3],
+            pending: Vec::new(),
+            close_requested: false,
+            edit_saved: false,
         })
     }
 
@@ -353,6 +361,9 @@ impl State {
             active_group: None,
             player_dimension: String::new(),
             player_position: [0.0; 3],
+            pending: Vec::new(),
+            close_requested: false,
+            edit_saved: false,
         })
     }
 
@@ -396,6 +407,9 @@ impl State {
             active_group: None,
             player_dimension: String::new(),
             player_position: [0.0; 3],
+            pending: Vec::new(),
+            close_requested: false,
+            edit_saved: false,
         })
     }
 
@@ -652,7 +666,11 @@ impl State {
                 KeyCode::Backspace => {
                     self.edit_name.pop();
                 }
-                KeyCode::Enter => self.focused = false,
+                KeyCode::Enter => {
+                    // keyPressed: Enter or Escape with the name field focused calls onClose().
+                    self.focused = false;
+                    self.close_requested = true;
+                }
                 KeyCode::Escape => {
                     self.focused = false;
                     return false;
@@ -674,6 +692,34 @@ impl State {
             _ => return false,
         }
         true
+    }
+
+    /// EditWaystoneMessage.encode: writeUUID, writeUtf(name), writeEnum(visibility).
+    fn edit_packet(&self) -> Vec<u8> {
+        let mut w = Writer::new();
+        w.uuid(self.edit_uuid);
+        w.string(&self.edit_name);
+        w.varint(self.edit_visibility);
+        w.data
+    }
+
+    /// WaystoneEditScreen.onClose: saveWaystoneSettings() runs on every close of the edit
+    /// screen unless the Save button already sent it; it sends nothing when !canEdit().
+    pub(super) fn close_action(&self) -> Option<Click> {
+        if self.mode != KindMode::Edit || !self.can_edit() || self.edit_saved {
+            return None;
+        }
+        Some(Click::Send(EDIT_WAYSTONE_CHANNEL, self.edit_packet()))
+    }
+
+    /// Packets that go out before the action a click or key returned.
+    pub(super) fn take_pending(&mut self) -> Vec<(&'static str, Vec<u8>)> {
+        std::mem::take(&mut self.pending)
+    }
+
+    /// True once when the screen asked to close itself (Save button, Enter in the name field).
+    pub(super) fn take_close_request(&mut self) -> bool {
+        std::mem::take(&mut self.close_requested)
     }
 
     pub(super) fn click(&mut self, point: (f32, f32), button: u8) -> Click {
@@ -700,21 +746,25 @@ impl State {
                 self.edit_visibility = self.visibility_options[idx];
                 return Click::Consumed;
             }
+            // The Save button runs onClose(): saveWaystoneSettings(), then the screen closes
+            // without a second save.
             if contains(EDIT_SAVE, point) && can_edit {
-                let mut w = Writer::new();
-                w.uuid(self.edit_uuid);
-                w.string(&self.edit_name);
-                w.varint(self.edit_visibility);
-                return Click::Send("waystones:edit_waystone", w.data);
+                self.close_requested = true;
+                self.edit_saved = true;
+                return Click::Send(EDIT_WAYSTONE_CHANNEL, self.edit_packet());
             }
-            // The modifier button is active only when canEdit and requests Waystone.getPos().
+            // The modifier button is active only when canEdit: saveWaystoneSettings() first,
+            // then RequestManageWaystoneModifiersMessage(Waystone.getPos()).
             if contains(EDIT_MODIFIERS, point)
                 && can_edit
                 && let Some(waystone) = &self.source
             {
                 let mut w = Writer::new();
                 w.i64(pack_block_pos(waystone.position));
-                return Click::Send("waystones:request_manage_waystone_modifiers", w.data);
+                let request = w.data;
+                let save = self.edit_packet();
+                self.pending.push((EDIT_WAYSTONE_CHANNEL, save));
+                return Click::Send(MANAGE_MODIFIERS_CHANNEL, request);
             }
             return Click::Consumed;
         }
@@ -1507,5 +1557,82 @@ mod tests {
         assert_eq!(mods.slot_position(0), Some((8.0, 162.0)));
         assert_eq!(mods.incoming_slot(41), None);
         assert!(matches!(mods.click((81.0, 46.0), 0), Click::Ignored));
+    }
+
+    fn edit_bytes(name: &str, visibility: i32) -> Vec<u8> {
+        let mut expected = Writer::new();
+        expected.uuid(0xABCD);
+        expected.string(name);
+        expected.varint(visibility);
+        expected.data
+    }
+
+    #[test]
+    fn edit_screen_saves_on_close_on_enter_and_with_the_save_button_but_never_twice() {
+        // WaystoneEditScreen.onClose() = saveWaystoneSettings() + super.onClose();
+        // saveWaystoneSettings sends EditWaystoneMessage(uid, nameField.getValue(),
+        // visibilityButton.getVisibility()) only when menu.canEdit().
+        let mut edit = State::open(EDIT_ID, &fixture_edit()).unwrap();
+        edit.click(at(EDIT_NAME), 1);
+        edit.push_search("Town");
+        let Some(Click::Send(channel, bytes)) = edit.close_action() else {
+            panic!("closing the edit screen must save");
+        };
+        assert_eq!(channel, "waystones:edit_waystone");
+        assert_eq!(bytes, edit_bytes("Town", 1));
+        assert_eq!(bytes.len(), 16 + 1 + 4 + 1);
+        // keyPressed: Enter with the focused name field calls onClose(); the key itself
+        // sends nothing, the close path saves once.
+        edit.click(at(EDIT_NAME), 0);
+        assert!(edit.focused);
+        assert!(!edit.take_close_request());
+        assert!(edit.key(KeyCode::Enter));
+        assert!(!edit.focused);
+        assert!(edit.take_close_request());
+        assert!(!edit.take_close_request());
+        assert!(edit.take_pending().is_empty());
+        assert!(matches!(edit.close_action(), Some(Click::Send(..))));
+        // The Save button is onClose(): one save, then the close must not send it again.
+        let Click::Send(channel, bytes) = edit.click(at(EDIT_SAVE), 0) else {
+            panic!("expected edit_waystone");
+        };
+        assert_eq!(channel, "waystones:edit_waystone");
+        assert_eq!(bytes, edit_bytes("Town", 1));
+        assert!(edit.take_close_request());
+        assert!(edit.close_action().is_none());
+        // Without canEdit() saveWaystoneSettings() sends nothing, and only the edit screen
+        // saves.
+        let locked =
+            State::open(EDIT_ID, &edit_extra("Spawn", Some("Not yours"), &[0, 2])).unwrap();
+        assert!(locked.close_action().is_none());
+        let modifiers = State::open(MODIFIERS_ID, &fixture_modifiers()).unwrap();
+        assert!(modifiers.close_action().is_none());
+    }
+
+    #[test]
+    fn edit_screen_modifier_button_sends_the_save_first_then_the_modifier_request() {
+        // WaystoneEditScreen.lambda$init$1: saveWaystoneSettings(), then
+        // RequestManageWaystoneModifiersMessage(menu.getWaystone().getPos()).
+        let mut edit = State::open(EDIT_ID, &fixture_edit()).unwrap();
+        edit.click(at(EDIT_VISIBILITY), 0);
+        assert_eq!(edit.edit_visibility, 0);
+        let Click::Send(channel, bytes) = edit.click(at(EDIT_MODIFIERS), 0) else {
+            panic!("expected request_manage_waystone_modifiers");
+        };
+        let mut request = Writer::new();
+        request.i64(pack_block_pos([0, 0, 0]));
+        assert_eq!(
+            (channel, bytes),
+            ("waystones:request_manage_waystone_modifiers", request.data)
+        );
+        // Two packets in total: the pending save goes out before the returned request.
+        assert_eq!(
+            edit.take_pending(),
+            vec![("waystones:edit_waystone", edit_bytes("Spawn", 0))]
+        );
+        assert!(edit.take_pending().is_empty());
+        // The screen stays open: no close request and a later close still saves.
+        assert!(!edit.take_close_request());
+        assert!(matches!(edit.close_action(), Some(Click::Send(..))));
     }
 }
