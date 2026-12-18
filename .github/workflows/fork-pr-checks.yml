@@ -1,0 +1,56 @@
+name: 'PR checks for #25287'
+on:
+  push:
+    branches: [ci/25287-checks]
+permissions:
+  contents: read
+jobs:
+  ready:
+    if: github.repository == 'kwent-theking/horizon'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 100
+    env:
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_INCREMENTAL: '0'
+      CARGO_BUILD_JOBS: '4'
+      WGPU_BACKEND: dx12
+      CARGO_NET_RETRY: '5'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: 9db4f051df290d4f1c8480681b49ff2ec69a12ea
+          fetch-depth: 4
+          persist-credentials: false
+      - name: Resolve the upstream base
+        run: |
+          git remote add upstream https://github.com/horizon-rust/horizon.git
+          git fetch --no-tags --depth=100 --filter=blob:none upstream main:refs/remotes/upstream/main
+          git merge-base HEAD upstream/main
+          test "$(git rev-parse HEAD)" = "9db4f051df290d4f1c8480681b49ff2ec69a12ea"
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+        with:
+          python-version: '3.12'
+      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec
+        with:
+          toolchain: stable
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+        with:
+          shared-key: horizon-linux-verify
+          cache-on-failure: true
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq libasound2-dev libudev-dev
+      - name: Check the PR head against upstream
+        shell: bash
+        run: |
+          set -o pipefail
+          python3 tools/pr_ready.py --base upstream/main | tee "$RUNNER_TEMP/pr-ready.md"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: always()
+        with:
+          name: self-check-25287
+          retention-days: 1
+          if-no-files-found: warn
+          path: ${{ runner.temp }}/pr-ready.md
