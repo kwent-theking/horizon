@@ -15,10 +15,14 @@ jobs:
       CARGO_BUILD_JOBS: '4'
       RUSTFLAGS: '-Zthreads=2'
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          ref: 305a4f5c1712d82fe49a52f84771a71b388346cf
-          persist-credentials: false
+      - name: Download the source at the fix commit
+        shell: pwsh
+        run: |
+          $archive = Join-Path $env:RUNNER_TEMP 'source.tar.gz'
+          curl.exe -fsSL --retry 4 --retry-all-errors -o $archive https://codeload.github.com/kwent-theking/horizon/tar.gz/305a4f5c1712d82fe49a52f84771a71b388346cf
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          tar.exe -xzf $archive --strip-components=1
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
       - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec
         with:
           toolchain: '1.99.1'
