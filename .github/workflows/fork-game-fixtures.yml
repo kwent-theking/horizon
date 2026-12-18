@@ -1,0 +1,58 @@
+name: 'Fast Windows checks for #19463'
+on:
+  push:
+    branches: [ci/19463-game]
+permissions:
+  contents: read
+env:
+  HORIZON_GAME_BUILD_ID: b9330478546fe28c973bd7d6987f3925e792bb83
+  # Use build, test, or both.
+  MODE: build
+jobs:
+  windows:
+    if: github.repository == 'kwent-theking/horizon'
+    runs-on: windows-latest
+    timeout-minutes: 75
+    env:
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_INCREMENTAL: '0'
+      CARGO_BUILD_JOBS: '4'
+      RUSTFLAGS: '-Zthreads=2'
+      CARGO_NET_RETRY: '5'
+    steps:
+      - name: Download the pinned source
+        shell: pwsh
+        run: |
+          if ($env:MODE -notin 'test','build','both') { throw 'Unknown mode' }
+          $archive = Join-Path $env:RUNNER_TEMP 'source.tar.gz'
+          curl.exe -fsSL --retry 4 --retry-all-errors -o $archive "https://codeload.github.com/kwent-theking/horizon/tar.gz/$env:HORIZON_GAME_BUILD_ID"
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          tar.exe -xzf $archive --strip-components=1
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+      - name: Check the LAN harness
+        if: env.MODE != 'build'
+        run: python -m unittest discover -s tests -p "test_lan_e2e*.py" -v
+      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec
+        with:
+          toolchain: '1.99.1'
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: horizon-windows-dev-v1
+          cache-on-failure: true
+      - name: Compile the server and client fixtures for local execution
+        shell: pwsh
+        run: |
+          cargo test --locked --profile dev --config profile.dev.package.cranelift-codegen.opt-level=0 --config profile.dev.package.wasmtime.opt-level=0 -p horizon-client --features client-lib-default --lib --no-run --message-format=json-render-diagnostics > "$env:RUNNER_TEMP/messages.jsonl"
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          $records = Get-Content "$env:RUNNER_TEMP/messages.jsonl" | Where-Object { $_ -like '*"executable":*' -and $_ -like '*.exe*' } | ForEach-Object { $_ | ConvertFrom-Json -Depth 50 }
+          $file = @($records | Where-Object { $_.profile.test -and $_.executable -and $_.target.kind -contains 'lib' } | ForEach-Object { $_.executable })
+          if ($file.Count -ne 1) { throw "Unexpected binary list: $file" }
+          Copy-Item -LiteralPath $file[0] -Destination 'horizon-fixtures.exe'
+          Get-FileHash -Algorithm SHA256 'horizon-fixtures.exe' | Format-List
+          ./horizon-fixtures.exe --list --ignored | Select-String 'native_stations_tests|focus_target'
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: horizon-fixtures-19463
+          retention-days: 1
+          if-no-files-found: error
+          path: horizon-fixtures.exe
