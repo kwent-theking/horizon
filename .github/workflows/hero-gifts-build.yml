@@ -5,9 +5,9 @@ on:
 permissions:
   contents: read
 env:
-  SOURCE_SHA: 305a4f5c1712d82fe49a52f84771a71b388346cf
-  # Use build, test, or both. The initial build is already running separately.
-  MODE: test
+  HORIZON_GAME_BUILD_ID: 305a4f5c1712d82fe49a52f84771a71b388346cf
+  # Use build, test, or both.
+  MODE: build
 jobs:
   windows:
     if: github.repository == 'kwent-theking/horizon'
@@ -25,7 +25,7 @@ jobs:
         run: |
           if ($env:MODE -notin 'test','build','both') { throw 'Unknown mode' }
           $archive = Join-Path $env:RUNNER_TEMP 'source.tar.gz'
-          curl.exe -fsSL --retry 4 --retry-all-errors -o $archive "https://codeload.github.com/kwent-theking/horizon/tar.gz/$env:SOURCE_SHA"
+          curl.exe -fsSL --retry 4 --retry-all-errors -o $archive "https://codeload.github.com/kwent-theking/horizon/tar.gz/$env:HORIZON_GAME_BUILD_ID"
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           tar.exe -xzf $archive --strip-components=1
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
@@ -38,6 +38,7 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           shared-key: horizon-windows-dev-v1
+          cache-on-failure: true
       - name: Compile and run the LAN mob tests
         if: env.MODE != 'build'
         shell: pwsh
