@@ -1,0 +1,104 @@
+name: 'API and behavior harness for #19473'
+on:
+  push:
+    branches: [ci/19473-proof]
+permissions:
+  contents: read
+jobs:
+  ready:
+    if: github.repository == 'kwent-theking/horizon'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 100
+    env:
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_INCREMENTAL: '0'
+      CARGO_BUILD_JOBS: '4'
+      WGPU_BACKEND: dx12
+      CARGO_NET_RETRY: '5'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        timeout-minutes: 5
+        with:
+          ref: 0cb065f46eb20a75a66d1f3063c0428a425525d7
+          fetch-depth: 32
+          persist-credentials: false
+      - name: Resolve the upstream base
+        run: |
+          git remote add upstream https://github.com/horizon-rust/horizon.git
+          git fetch --no-tags --depth=500 --filter=blob:none upstream main:refs/remotes/upstream/main
+          git merge-base HEAD upstream/main
+          test "$(git rev-parse HEAD)" = "0cb065f46eb20a75a66d1f3063c0428a425525d7"
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+        with:
+          python-version: '3.12'
+      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec
+        with:
+          toolchain: stable
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+        with:
+          shared-key: horizon-linux-proof
+          cache-on-failure: true
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq libasound2-dev libudev-dev
+      - name: Run focused behavior checks
+        if: ${{ !cancelled() }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          scratch=$(mktemp -d)
+          export HORIZON_NO_AUDIO=1 HORIZON_LAUNCHER_NO_SELF_UPDATE=1
+          export HORIZON_HOME="$scratch/home" HORIZON_LAUNCHER_HOME="$scratch/launcher" XDG_DATA_HOME="$scratch/data" XDG_CONFIG_HOME="$scratch/config"
+          export HORIZON_LAUNCHER_TRASH="$scratch/trash" HORIZON_LAUNCHER_CLIPBOARD="$scratch/clipboard" HORIZON_LAUNCHER_DESKTOP="$scratch/desktop"
+          export RUST_MIN_STACK=16777216
+          python3 tools/check_mod_api_unchanged.py --base $(git merge-base HEAD upstream/main) --allow-added 2>&1 | tee "$scratch/compat.log" || failed=1
+          cargo build --locked --lib -p horizon-client-lib -p horizon-world
+          cat > "$scratch/craft_probe.rs" <<'RS'
+          use horizon_client::{brewing::Brewing, crafting::{Ingredient,Recipe,Recipes,Template}, items::{ItemStack,Items}, menu::{Env,Input,Kind,Menu}};
+          use horizon_world::{loot::PackOverlay,native_load_context::{DataLoadOrigin,LoadContext,LoadInputs,LoopSide}};
+          use std::{sync::Arc,collections::BTreeMap};
+          fn main() {
+              let root=std::env::current_dir().unwrap();
+              let inputs=Arc::new(LoadInputs::new(BTreeMap::new(),root.join("settings")));
+              let load=LoadContext::new(DataLoadOrigin::ServerDataLoad,inputs,[]);
+              let context=load.loop_context(LoopSide::Server,[]);
+              let items=Items::empty();
+              let brewing=Brewing::load(&root,&items,&PackOverlay::NONE);
+              let mut recipes=Recipes::empty();
+              recipes.crafting.push(("planks".into(),Recipe::Shapeless{
+                  ingredients:vec![Ingredient::of(vec!["probe:log".into()])],
+                  result:Template{ item:Some("probe:planks".into()),count:4,damage:0,extra:None,components:None }
+              }));
+              let env=Env{crafting_remainder:None,player:Some(7),player_entity_id:Some(41),loop_context:&context,
+                  items:&items,recipes:&recipes,brewing:&brewing,banners:&Default::default(),station_recipes:&Default::default(),
+                  stonecutting:None,enchantments:&Default::default(),names:&Default::default(),trade:None,maps:None,
+                  limited_crafting:false,can_equip:None,known_recipes:None,slot_rules:None,item_names:None};
+              for kind in [Kind::Inventory,Kind::Crafting] {
+                  for action in [Input::Pickup,Input::QuickMove] {
+                      let mut menu=Menu::new(kind);
+                      menu.set_player_item(0,Some(ItemStack::new("probe:log",1)));
+                      menu.place_recipe(&env,"minecraft:planks",false,false,None);
+                      assert_eq!(menu.slot(0),Some(&ItemStack::new("probe:planks",4)));
+                      menu.set_prepared_craft(None);
+                      menu.click(&env,0,0,action).unwrap();
+                      let grid=menu.crafting_inputs().iter().flatten().count();
+                      assert_eq!(grid,1);
+                      assert!(menu.slot(0).is_none() && menu.carried.is_none());
+                      assert!((0..36).all(|i| menu.player_item(i).is_none()));
+                      let reward=ItemStack::new("probe:reward",2);
+                      menu.set_prepared_craft(Some(reward.clone()));
+                      menu.click(&env,0,0,action).unwrap();
+                      assert!(menu.crafting_inputs().iter().all(Option::is_none));
+                      let received=menu.carried.iter().chain((0..36).filter_map(|i| menu.player_item(i))).collect::<Vec<_>>();
+                      assert_eq!(received,[&reward]);
+                      println!("{kind:?} {action:?}: placed=4 planks, blocked=0 taken (1 log left), replaced=2 rewards (0 logs left)");
+                  }
+              }
+          }
+          RS
+          lib="$(cargo metadata --no-deps --format-version=1 | jq -r .target_directory)/debug"
+          rustc --edition=2024 -L "dependency=$lib/deps" --extern "horizon_client=$lib/libhorizon_client_lib.rlib" --extern "horizon_world=$lib/libhorizon_world.rlib" "$scratch/craft_probe.rs" -o "$scratch/craft_probe"
+          (cd "$scratch" && ./craft_probe)
+          exit "${failed:-0}"
