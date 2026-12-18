@@ -12,7 +12,7 @@ jobs:
     env:
       CARGO_PROFILE_DEV_DEBUG: '0'
       CARGO_INCREMENTAL: '0'
-      CARGO_BUILD_JOBS: '4'
+      CARGO_BUILD_JOBS: '2'
       WGPU_BACKEND: dx12
       CARGO_NET_RETRY: '5'
     steps:
@@ -53,9 +53,21 @@ jobs:
           export HORIZON_HOME="$scratch/home" HORIZON_LAUNCHER_HOME="$scratch/launcher" XDG_DATA_HOME="$scratch/data" XDG_CONFIG_HOME="$scratch/config"
           export HORIZON_LAUNCHER_TRASH="$scratch/trash" HORIZON_LAUNCHER_CLIPBOARD="$scratch/clipboard" HORIZON_LAUNCHER_DESKTOP="$scratch/desktop"
           export RUST_MIN_STACK=16777216
-          python3 tools/check_mod_api_unchanged.py --base $(git merge-base HEAD upstream/main) --allow-added 2>&1 | tee "$scratch/compat.log" || failed=1
-          cargo build --locked --lib -p horizon-client-lib -p horizon-world
-          cat > "$scratch/craft_probe.rs" <<'RS'
+          if ! python3 tools/check_mod_api_unchanged.py --base $(git merge-base HEAD upstream/main) --allow-added > "$scratch/compat.log" 2>&1; then
+            sed -n '1,26p' "$scratch/compat.log" | cut -c1-180
+            failed=1
+          else
+            head -n 5 "$scratch/compat.log" | cut -c1-180
+          fi
+          mkdir -p crates/horizon-client-lib/examples
+          cat >> crates/horizon-client-lib/Cargo.toml <<'TOML'
+
+          [[example]]
+          name = "craft_probe"
+          path = "examples/craft_probe.rs"
+          TOML
+          cat > crates/horizon-client-lib/examples/craft_probe.rs <<'RS'
+          extern crate horizon_client_lib as horizon_client;
           use horizon_client::{brewing::Brewing, crafting::{Ingredient,Recipe,Recipes,Template}, items::{ItemStack,Items}, menu::{Env,Input,Kind,Menu}};
           use horizon_world::{loot::PackOverlay,native_load_context::{DataLoadOrigin,LoadContext,LoadInputs,LoopSide}};
           use std::{sync::Arc,collections::BTreeMap};
@@ -98,7 +110,7 @@ jobs:
               }
           }
           RS
+          cargo build --locked -p horizon-client-lib --example craft_probe
           lib="$(cargo metadata --no-deps --format-version=1 | jq -r .target_directory)/debug"
-          rustc --edition=2024 -L "dependency=$lib/deps" --extern "horizon_client=$lib/libhorizon_client_lib.rlib" --extern "horizon_world=$lib/libhorizon_world.rlib" "$scratch/craft_probe.rs" -o "$scratch/craft_probe"
-          (cd "$scratch" && ./craft_probe)
+          (cd "$scratch" && "$lib/examples/craft_probe")
           exit "${failed:-0}"
