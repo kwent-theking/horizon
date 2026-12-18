@@ -13,7 +13,7 @@ jobs:
       CARGO_PROFILE_DEV_DEBUG: '0'
       CARGO_INCREMENTAL: '0'
       CARGO_BUILD_JOBS: '4'
-      RUSTFLAGS: '-Zthreads=2'
+      WGPU_BACKEND: dx12
       CARGO_NET_RETRY: '5'
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
@@ -27,9 +27,12 @@ jobs:
           git fetch --no-tags --depth=100 --filter=blob:none upstream main:refs/remotes/upstream/main
           git merge-base HEAD upstream/main
           test "$(git rev-parse HEAD)" = "305a4f5c1712d82fe49a52f84771a71b388346cf"
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+        with:
+          python-version: '3.12'
       - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec
         with:
-          toolchain: '1.99.1'
+          toolchain: stable
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
         with:
@@ -39,6 +42,9 @@ jobs:
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y -qq libasound2-dev libudev-dev
+      - name: Check the previously affected tool tests
+        run: python3 -m unittest tests.test_nightly tests.test_pr_ready tests.test_check_layers
+        continue-on-error: true
       - name: Check the PR head against upstream
         shell: bash
         run: |
