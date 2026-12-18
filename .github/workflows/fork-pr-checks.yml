@@ -18,7 +18,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
-          ref: ebb780fee32c353e4ca6c2b7b61d8d25b328474a
+          ref: 5dd4b12703ab54914c08cb76b70a1fe711dc8016
           fetch-depth: 4
           persist-credentials: false
       - name: Resolve the upstream base
@@ -26,7 +26,7 @@ jobs:
           git remote add upstream https://github.com/horizon-rust/horizon.git
           git fetch --no-tags --depth=100 --filter=blob:none upstream main:refs/remotes/upstream/main
           git merge-base HEAD upstream/main
-          test "$(git rev-parse HEAD)" = "ebb780fee32c353e4ca6c2b7b61d8d25b328474a"
+          test "$(git rev-parse HEAD)" = "5dd4b12703ab54914c08cb76b70a1fe711dc8016"
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
         with:
           python-version: '3.12'
@@ -42,6 +42,22 @@ jobs:
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y -qq libasound2-dev libudev-dev
+      - name: Compare formatting with the merge base
+        shell: bash
+        run: |
+          set -euo pipefail
+          rustfmt --version
+          rustfmt --edition 2024 --config skip_children=true --check crates/horizon-client/src/multiplayer.rs
+          echo "PASS changed Rust file"
+          git worktree add --detach "$RUNNER_TEMP/format-base" "$(git merge-base HEAD upstream/main)"
+          cd "$RUNNER_TEMP/format-base"
+          git rev-parse HEAD
+          if python3 tools/ci/format_scan.py > "$RUNNER_TEMP/base-fmt.log" 2>&1; then
+            echo "Base format passed"
+          else
+            echo "Base formatting findings"
+            grep -a '^Diff in ' "$RUNNER_TEMP/base-fmt.log" | sort -u | sed -n '1,35p'
+          fi
       - name: Check the PR head against upstream
         shell: bash
         run: |
