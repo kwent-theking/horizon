@@ -19,7 +19,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         timeout-minutes: 5
         with:
-          ref: 54b9489e19400e6acca54e1c8c52e16bef1abd75
+          ref: a6aa1a4dc93fe71f3437af1e1b02db403f7aff6b
           fetch-depth: 4
           persist-credentials: false
       - name: Resolve the upstream base
@@ -27,7 +27,7 @@ jobs:
           git remote add upstream https://github.com/horizon-rust/horizon.git
           git fetch --no-tags --depth=100 --filter=blob:none upstream main:refs/remotes/upstream/main
           git merge-base HEAD upstream/main
-          test "$(git rev-parse HEAD)" = "54b9489e19400e6acca54e1c8c52e16bef1abd75"
+          test "$(git rev-parse HEAD)" = "a6aa1a4dc93fe71f3437af1e1b02db403f7aff6b"
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
         with:
           python-version: '3.12'
