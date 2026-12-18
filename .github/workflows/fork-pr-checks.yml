@@ -17,6 +17,7 @@ jobs:
       CARGO_NET_RETRY: '5'
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        timeout-minutes: 5
         with:
           ref: 54b9489e19400e6acca54e1c8c52e16bef1abd75
           fetch-depth: 4
