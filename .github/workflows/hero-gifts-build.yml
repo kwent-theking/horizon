@@ -1,9 +1,13 @@
-name: 'Windows build for #25247'
+name: 'Fast Windows checks for #25247'
 on:
   push:
     branches: [ci/25247-build]
 permissions:
   contents: read
+env:
+  SOURCE_SHA: 305a4f5c1712d82fe49a52f84771a71b388346cf
+  # Use build, test, or both. The initial build is already running separately.
+  MODE: test
 jobs:
   windows:
     if: github.repository == 'kwent-theking/horizon'
@@ -14,21 +18,38 @@ jobs:
       CARGO_INCREMENTAL: '0'
       CARGO_BUILD_JOBS: '4'
       RUSTFLAGS: '-Zthreads=2'
+      CARGO_NET_RETRY: '5'
     steps:
-      - name: Download the source at the fix commit
+      - name: Download the pinned source
         shell: pwsh
         run: |
+          if ($env:MODE -notin 'test','build','both') { throw 'Unknown mode' }
           $archive = Join-Path $env:RUNNER_TEMP 'source.tar.gz'
-          curl.exe -fsSL --retry 4 --retry-all-errors -o $archive https://codeload.github.com/kwent-theking/horizon/tar.gz/305a4f5c1712d82fe49a52f84771a71b388346cf
+          curl.exe -fsSL --retry 4 --retry-all-errors -o $archive "https://codeload.github.com/kwent-theking/horizon/tar.gz/$env:SOURCE_SHA"
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           tar.exe -xzf $archive --strip-components=1
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
+      - name: Check the LAN harness
+        if: env.MODE != 'build'
+        run: python -m unittest discover -s tests -p "test_lan_e2e*.py" -v
       - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec
         with:
           toolchain: '1.99.1'
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: horizon-windows-dev-v1
+      - name: Compile and run the LAN mob tests
+        if: env.MODE != 'build'
+        shell: pwsh
+        run: |
+          cargo test --locked --profile dev --config profile.dev.package.cranelift-codegen.opt-level=0 --config profile.dev.package.wasmtime.opt-level=0 -p horizon-client --features client-lib-default --lib -- game::lan_mobs::tests:: | Tee-Object -Variable results
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          if (!($results -match 'test result: ok\. [1-9][0-9]* passed')) { throw 'No LAN mob tests passed' }
       - name: Build client and control tool
-        run: cargo build --locked -p horizon-game -p horizon-ctl --bin horizon-client --bin horizon-ctl
+        if: env.MODE != 'test'
+        run: cargo build --locked --config profile.dev.package.cranelift-codegen.opt-level=0 --config profile.dev.package.wasmtime.opt-level=0 -p horizon-game -p horizon-ctl --bin horizon-client --bin horizon-ctl
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: env.MODE != 'test'
         with:
           name: horizon-25247-windows
           retention-days: 1
