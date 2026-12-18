@@ -1,0 +1,136 @@
+name: 'Server icon proof for #18759'
+on:
+  push:
+    branches: [ci/18759-icons]
+permissions:
+  contents: read
+jobs:
+  ready:
+    if: github.repository == 'kwent-theking/horizon'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 100
+    env:
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_INCREMENTAL: '0'
+      CARGO_BUILD_JOBS: '4'
+      WGPU_BACKEND: dx12
+      CARGO_NET_RETRY: '5'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: 5dd4b12703ab54914c08cb76b70a1fe711dc8016
+          fetch-depth: 3
+          persist-credentials: false
+      - name: Resolve the upstream base
+        run: |
+          git remote add upstream https://github.com/horizon-rust/horizon.git
+          git fetch --no-tags --depth=100 --filter=blob:none upstream main:refs/remotes/upstream/main
+          git merge-base HEAD upstream/main
+          test "$(git rev-parse HEAD)" = "5dd4b12703ab54914c08cb76b70a1fe711dc8016"
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+        with:
+          python-version: '3.12'
+      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec
+        with:
+          toolchain: stable
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+        with:
+          shared-key: horizon-linux-verify
+          cache-on-failure: true
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq libasound2-dev libudev-dev
+      - name: Verify server icons over loopback
+        if: always() && !cancelled()
+        shell: bash
+        run: |
+          set -euo pipefail
+          export HORIZON_NO_AUDIO=1 HORIZON_LAUNCHER_NO_SELF_UPDATE=1
+          root="$(mktemp -d)"
+          export HORIZON_HOME="$root/game" HORIZON_LAUNCHER_HOME="$root/launcher"
+          export HORIZON_LAUNCHER_TRASH="$root/trash" HORIZON_LAUNCHER_CLIPBOARD="$root/clip" HORIZON_LAUNCHER_DESKTOP="$root/desktop"
+          export XDG_DATA_HOME="$root/data" XDG_CONFIG_HOME="$root/config"
+          cargo test --locked -p horizon-client-lib --lib multiplayer::tests::an_icon_up_to_1024_square_is_kept -- --exact --ignored
+          cargo test --locked -p horizon-client-lib --lib multiplayer::tests::favicons_are_64_pixel_pngs_behind_the_data_url -- --exact
+          cargo test --locked -p horizon-client-lib --lib multiplayer::tests::a_joined_servers_icon_replaces_only_its_entrys_icon -- --exact
+          cat > crates/horizon-client-lib/fork_icon_probe.rs <<'PROBE'
+          extern crate horizon_client_lib as horizon_client;
+          use horizon_client::multiplayer::{Ping, Screen};
+          use horizon_protocol::{PROTOCOL_VERSION, frame, packets::status, servers::{self,ServerEntry}};
+          use std::{fs,io::{Read,Write},net::{TcpStream,TcpListener},sync::Arc,time::{Duration,Instant}};
+          fn image(w:u32,h:u32) -> Vec<u8>{
+              let mut out=Vec::new();
+              let mut encoder=png::Encoder::new(&mut out,w,h);
+              encoder.set_color(png::ColorType::Rgba);
+              let mut writer=encoder.write_header().unwrap();
+              writer.write_image_data(&vec![200;(w*h*4) as usize]).unwrap();
+              writer.finish().unwrap();
+              out
+          }
+          fn receive(stream:&mut TcpStream){
+              let mut len=0usize;
+              for shift in [0,7,14]{
+                  let mut b=[0];
+                  stream.read_exact(&mut b).unwrap();
+                  len|=usize::from(b[0]&127)<<shift;
+                  if b[0]<128 {break;}
+              }
+              assert!((1..=2048).contains(&len));
+              stream.read_exact(&mut vec![0u8;len]).unwrap();
+          }
+          fn main(){
+              let saves=std::path::PathBuf::from(std::env::var_os("HORIZON_HOME").unwrap()).join("saves");
+              fs::create_dir_all(&saves).unwrap();
+              let file=saves.parent().unwrap().join("servers.dat");
+              for (name,png,keep,draw) in [
+                  ("64x64",image(64,64),true,true),
+                  ("128x128",image(128,128),true,false),
+                  ("1024x1",image(1024,1),true,false),
+                  ("1025x1",image(1025,1),false,false),
+                  ("1x1025",image(1,1025),false,false),
+                  ("truncated",image(64,64)[..24].to_vec(),false,false),
+              ]{
+                  let listener=TcpListener::bind("127.0.0.1:0").unwrap();
+                  let addr=listener.local_addr().unwrap().to_string();
+                  let mut entry=ServerEntry::new("fixture",&addr);
+                  if !draw { entry.icon=Some(horizon_client::lan::base64(&image(64,64))); }
+                  servers::save(&file,&[entry]).unwrap();
+                  let Screen::List{pings,icons,..}=Screen::list(&saves) else {panic!("expected server list")};
+                  let (mut stream,_)=listener.accept().unwrap();
+                  stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+                  receive(&mut stream);
+                  receive(&mut stream);
+                  let value=horizon_client::lan::base64(&png);
+                  let json=format!(r#"{{"description":"loopback","version":{{"name":"fixture","protocol":{PROTOCOL_VERSION}}},"favicon":"data:image/png;base64,{value}"}}"#);
+                  let reply=status::Clientbound::StatusResponse(status::StatusResponse{json}).encode();
+                  stream.write_all(&frame::encode(&reply,None).unwrap()).unwrap();
+                  receive(&mut stream);
+                  let pong=status::Clientbound::PongResponse(status::Ping{time:1}).encode();
+                  stream.write_all(&frame::encode(&pong,None).unwrap()).unwrap();
+                  let limit=Instant::now()+Duration::from_secs(5);
+                  while Arc::strong_count(&pings)>1 {
+                      assert!(Instant::now()<limit,"ping worker did not finish");
+                      std::thread::yield_now();
+                  }
+                  let results=pings.lock().unwrap();
+                  assert!(matches!(results.get(&addr),Some(Ping::Ok{..})),"{results:?}");
+                  let entries=servers::load(&file);
+                  assert_eq!(entries[0].icon.as_ref(),keep.then_some(&value));
+                  let pixels=icons.lock().unwrap();
+                  let got=pixels.get(&addr);
+                  assert_eq!(got.is_some(),draw);
+                  if let Some(bytes)=got {assert_eq!(bytes.as_slice(),vec![200u8;64*64*4]);}
+                  println!("PASS {name} saved={} drawn={}",entries[0].icon.is_some(),got.is_some());
+              }
+          }
+          PROBE
+          cat >> crates/horizon-client-lib/Cargo.toml <<'MANIFEST'
+
+          [[example]]
+          name = "fork_icon_probe"
+          path = "fork_icon_probe.rs"
+          MANIFEST
+          cargo run --locked -p horizon-client-lib --example fork_icon_probe
+          git diff --exit-code HEAD -- crates/horizon-client/src/multiplayer.rs tools/port_map/client-003.tsv
