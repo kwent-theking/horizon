@@ -80,6 +80,14 @@ jobs:
         run: |
           free -h; df -h / /mnt
           sudo dmesg 2>/dev/null | grep -iE 'oom|killed process' | tail -10 || true
+      # pr_ready keeps clippy's own text out of the log; print the warnings when its row failed.
+      - name: Clippy warnings at a failure
+        if: failure()
+        shell: bash
+        run: |
+          grep -q '^| clippy | ❌' "$RUNNER_TEMP/pr-ready.md" || exit 0
+          cargo clippy --keep-going --workspace --all-targets --locked --message-format short 2>&1 \
+            | grep -E '^(warning|error)|^crates/' | grep -v 'generated [0-9]* warning' | head -80 || true
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         if: always()
         with:
