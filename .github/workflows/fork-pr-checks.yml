@@ -1,0 +1,106 @@
+# Fork-only. Lives on the long-lived branch ci/runner; never goes into an upstream PR.
+# Dispatch: gh workflow run fork-pr-checks.yml -R kwent-theking/horizon --ref ci/runner \
+#   -f sha=<40-hex head> -f issue=<N> [-f extra_tests='-p horizon-client-input --lib gamepad::'] \
+#   [-f list_ignored=<exact ignored test name>] [-f mod_api=true]
+name: 'Fork PR checks'
+on:
+  workflow_dispatch:
+    inputs:
+      sha: {description: 'PR head commit (full 40-hex)', required: true}
+      issue: {description: 'Issue number, for the artifact name', required: true}
+      extra_tests: {description: 'cargo test args for tests pr_ready does not run', required: false, default: ''}
+      list_ignored: {description: 'exact name of an ignored game test that must exist', required: false, default: ''}
+      mod_api: {description: 'run the mod API compatibility check', type: boolean, default: false}
+permissions:
+  contents: read
+concurrency:
+  group: fork-pr-checks-${{ inputs.issue }}
+  cancel-in-progress: true
+jobs:
+  ready:
+    if: github.repository == 'kwent-theking/horizon'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 100
+    env:
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_INCREMENTAL: '0'
+      CARGO_BUILD_JOBS: '4'
+      WGPU_BACKEND: dx12
+      CARGO_NET_RETRY: '5'
+      HEAD_SHA: ${{ inputs.sha }}
+    steps:
+      - name: Validate the input commit
+        run: echo "$HEAD_SHA" | grep -qxE '[0-9a-f]{40}'
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        timeout-minutes: 5
+        with:
+          ref: ${{ inputs.sha }}
+          fetch-depth: 32
+          persist-credentials: false
+      - name: Resolve the upstream base
+        run: |
+          test "$(git rev-parse HEAD)" = "$HEAD_SHA"
+          git remote add upstream https://github.com/horizon-rust/horizon.git
+          git fetch --no-tags --depth=500 --filter=blob:none upstream main:refs/remotes/upstream/main
+          git merge-base HEAD upstream/main
+          test -z "$(git status --porcelain)"
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+        with:
+          python-version: '3.12'
+      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec
+        with:
+          toolchain: stable
+          components: rustfmt, clippy
+      # The launcher is its own workspace with its own target dir (about 8 min of clippy + tests).
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+        with:
+          shared-key: horizon-linux-verify
+          workspaces: |
+            . -> target
+            launcher -> target
+          cache-on-failure: true
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq libxkbcommon-x11-dev libwayland-dev libx11-xcb-dev libfontconfig-dev libvulkan-dev libasound2-dev libudev-dev
+      - name: Check the PR head against upstream
+        shell: bash
+        run: |
+          set -o pipefail
+          env -u GITHUB_REPOSITORY python3 tools/pr_ready.py --base upstream/main | tee "$RUNNER_TEMP/pr-ready.md"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: always()
+        with:
+          name: self-check-${{ inputs.issue }}
+          retention-days: 1
+          if-no-files-found: warn
+          path: ${{ runner.temp }}/pr-ready.md
+      # pr_ready exits non-zero on the pre-existing rustfmt failure, so this runs unless cancelled.
+      # It reuses pr_ready's package selection: a narrower -p set resolves other features and rebuilds naga/wgpu.
+      - name: Run focused behavior checks
+        if: ${{ !cancelled() }}
+        shell: bash
+        env:
+          EXTRA_TESTS: ${{ inputs.extra_tests }}
+          LIST_IGNORED: ${{ inputs.list_ignored }}
+          MOD_API: ${{ inputs.mod_api }}
+        run: |
+          set -euo pipefail
+          scratch=$(mktemp -d)
+          export HORIZON_NO_AUDIO=1 HORIZON_LAUNCHER_NO_SELF_UPDATE=1
+          export HORIZON_HOME="$scratch/home" HORIZON_LAUNCHER_HOME="$scratch/launcher" XDG_DATA_HOME="$scratch/data" XDG_CONFIG_HOME="$scratch/config"
+          export HORIZON_LAUNCHER_TRASH="$scratch/trash" HORIZON_LAUNCHER_CLIPBOARD="$scratch/clipboard" HORIZON_LAUNCHER_DESKTOP="$scratch/desktop"
+          export RUST_MIN_STACK=16777216
+          sel="-p horizon-client -p horizon-client-render -p horizon-mod-vocab"
+          if [ -n "$LIST_IGNORED" ]; then
+            cargo test --locked $sel --tests -- --ignored --list --exact "$LIST_IGNORED" | tee "$scratch/list.txt"
+            grep -q -- "$LIST_IGNORED: test" "$scratch/list.txt"
+          fi
+          if [ -n "$EXTRA_TESTS" ]; then
+            # shellcheck disable=SC2086
+            cargo test --locked $EXTRA_TESTS 2>&1 | tee "$scratch/extra.txt"
+            grep -qE "test result: ok\. [1-9][0-9]* passed" "$scratch/extra.txt"
+          fi
+          if [ "$MOD_API" = true ]; then
+            python3 tools/check_mod_api_unchanged.py --base "$(git merge-base HEAD upstream/main)" --allow-added
+          fi
