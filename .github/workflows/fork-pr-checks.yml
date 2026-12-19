@@ -1,5 +1,6 @@
 name: 'PR checks for #19473'
 on:
+  workflow_dispatch:
   push:
     branches: [ci/19473-checks]
 permissions:
