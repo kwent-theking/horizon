@@ -84,10 +84,16 @@ jobs:
       - name: Clippy warnings at a failure
         if: failure()
         shell: bash
+        env:
+          CARGO_TERM_COLOR: never
         run: |
           grep -q '^| clippy | ❌' "$RUNNER_TEMP/pr-ready.md" || exit 0
+          echo "=== workspace --all-targets ==="
           cargo clippy --keep-going --workspace --all-targets --locked --message-format short 2>&1 \
-            | grep -E '^(warning|error)|^crates/' | grep -v 'generated [0-9]* warning' | head -80 || true
+            | grep -E 'warning|error' | grep -v 'generated [0-9]* warning' | head -80 || true
+          echo "=== --no-default-features ==="
+          cargo clippy --keep-going -p horizon-client -p horizon-game -p horizon-mod-host --all-targets --locked --no-default-features --message-format short 2>&1 \
+            | grep -E 'warning|error' | grep -v 'generated [0-9]* warning' | head -80 || true
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         if: always()
         with:
