@@ -36,6 +36,7 @@ mod geometry;
 mod image_parameters;
 mod integer_bounds;
 mod interface_blocks;
+mod member_offsets;
 mod ordering;
 mod reachability;
 mod rewrite;
@@ -1154,6 +1155,7 @@ fn work_group_size(code: &str) -> Result<String, String> {
     let sig: Vec<usize> = (0..tokens.len())
         .filter(|&i| scan::significant(&tokens[i]))
         .collect();
+    let constants = global_constants(&tokens, &sig);
     for (k, &at) in sig.iter().enumerate() {
         let Some(axis) = axes.iter().position(|a| tokens[at] == *a) else {
             continue;
@@ -1180,7 +1182,7 @@ fn work_group_size(code: &str) -> Result<String, String> {
             })
             .collect();
         let words: Vec<&str> = expr.iter().map(|&i| tokens[i].as_str()).collect();
-        let size = ConstantSize::eval(&words)
+        let size = ConstantSize::eval(&words, &constants)
             .ok_or_else(|| format!("`{}` is not a size Horizon can work out", axes[axis]))?;
         sizes[axis] = size;
         // naga takes a number there: the expression becomes its value.
@@ -1200,21 +1202,62 @@ fn work_group_size(code: &str) -> Result<String, String> {
     Ok(tokens.concat())
 }
 
+/// The integer `const`s declared outside any function (`const uint TILE = 8u;`), each worked
+/// out from numbers and the constants before it: a work group size may name one (GLSL 4.60,
+/// 4.4.1.1, any constant integral expression).
+fn global_constants(tokens: &[String], sig: &[usize]) -> BTreeMap<String, i64> {
+    let words: Vec<&str> = sig.iter().map(|&i| tokens[i].as_str()).collect();
+    let mut constants = BTreeMap::new();
+    let mut depth = 0usize;
+    let mut k = 0;
+    while k < words.len() {
+        match words[k] {
+            "{" => depth += 1,
+            "}" => depth = depth.saturating_sub(1),
+            "const" if depth == 0 => {
+                let precision = matches!(words.get(k + 1), Some(&("highp" | "mediump" | "lowp")));
+                let ty = k + 1 + usize::from(precision);
+                if let (Some(&("int" | "uint")), Some(&name), Some(&"=")) =
+                    (words.get(ty), words.get(ty + 1), words.get(ty + 2))
+                    && scan::is_ident(name)
+                    && let Some(end) = (ty + 3..words.len()).find(|&e| words[e] == ";")
+                {
+                    if let Some(value) = ConstantSize::value(&words[ty + 3..end], &constants) {
+                        constants.insert(name.to_owned(), value);
+                    }
+                    k = end;
+                }
+            }
+            _ => {}
+        }
+        k += 1;
+    }
+    constants
+}
+
 /// A work group size given as an integer constant expression (GLSL 4.60, 4.4 and 4.4.1):
-/// numbers, `+ - * / %`, brackets, `min`, `max` and `gl_MaxComputeWorkGroupSize`, the minimum
-/// GLSL requires (`ivec3(1024, 1024, 64)`, 7.3); the translation knows no device.
+/// numbers, `+ - * / %`, brackets, `min`, `max`, `gl_MaxComputeWorkGroupSize`, the minimum
+/// GLSL requires (`ivec3(1024, 1024, 64)`, 7.3), and the integer `const`s of `constants`; the
+/// translation knows no device.
 struct ConstantSize<'w> {
     words: &'w [&'w str],
+    constants: &'w BTreeMap<String, i64>,
     at: usize,
 }
 
 impl<'w> ConstantSize<'w> {
-    fn eval(words: &'w [&'w str]) -> Option<u32> {
-        let mut p = Self { words, at: 0 };
+    fn eval(words: &'w [&'w str], constants: &'w BTreeMap<String, i64>) -> Option<u32> {
+        Self::value(words, constants).and_then(|v| u32::try_from(v).ok())
+    }
+
+    fn value(words: &'w [&'w str], constants: &'w BTreeMap<String, i64>) -> Option<i64> {
+        let mut p = Self {
+            words,
+            constants,
+            at: 0,
+        };
         let v = p.sum()?;
-        (p.at == words.len())
-            .then_some(v)
-            .and_then(|v| u32::try_from(v).ok())
+        (p.at == words.len()).then_some(v)
     }
 
     fn peek(&self) -> Option<&'w str> {
@@ -1296,7 +1339,11 @@ impl<'w> ConstantSize<'w> {
                     _ => None,
                 }
             }
-            number => number.trim_end_matches(['u', 'U']).parse().ok(),
+            word => word
+                .trim_end_matches(['u', 'U'])
+                .parse::<i64>()
+                .ok()
+                .or_else(|| self.constants.get(word).copied()),
         }
     }
 }
@@ -1365,7 +1412,13 @@ fn compile_here(
         }]
     })?;
     let bounded = integer_bounds::rewrite(&array_constructors::rewrite(&specialized));
-    let text = bounded.as_str();
+    // A block member's `layout(offset = N)` leaves the source here and is applied to the
+    // parsed module below (`member_offsets`).
+    let stripped = member_offsets::strip(&bounded);
+    let (text, offsets) = match &stripped {
+        Some((text, offsets)) => (text.as_str(), offsets.as_slice()),
+        None => (bounded.as_str(), &[][..]),
+    };
     let at = |text: &str, span: naga::Span, message: String| {
         let start = span.to_range().map_or(0, |r| r.start);
         let line = text[..start.min(text.len())].matches('\n').count();
@@ -1418,6 +1471,13 @@ fn compile_here(
             },
         }
     };
+    member_offsets::apply(&mut module, offsets).map_err(|message| {
+        vec![Error {
+            file: stage.pp.files.first().cloned().unwrap_or_default(),
+            line: 1,
+            message,
+        }]
+    })?;
     end_returns_give_zero(&mut module);
     lengths_of_loaded_arrays(&mut module);
     Validator::new(ValidationFlags::all(), Capabilities::all())
@@ -3820,6 +3880,22 @@ in VertexData {{ {member} }} vIn;
         );
         assert_eq!(
             work_group_size("layout(local_size_x = SIZE) in;\nvoid main() {}"),
+            Err("`local_size_x` is not a size Horizon can work out".into())
+        );
+        // #25346: a constant declared outside any function, as Ray's `const uint TILE = 8u;`,
+        // worked out from the constants before it.
+        assert_eq!(
+            work_group_size(
+                "const uint TILE = 8u;\nconst highp int TWICE = TILE * 2;\n\
+                 layout(local_size_x = TILE, local_size_y = TWICE) in;\nuvec3 s = gl_WorkGroupSize;"
+            )
+            .as_deref(),
+            Ok("const uint TILE = 8u;\nconst highp int TWICE = TILE * 2;\n\
+                layout(local_size_x = 8, local_size_y = 16) in;\nuvec3 s = uvec3(8u, 16u, 1u);")
+        );
+        // A function's own constant is out of reach there.
+        assert_eq!(
+            work_group_size("void f() { const uint N = 4u; }\nlayout(local_size_x = N) in;"),
             Err("`local_size_x` is not a size Horizon can work out".into())
         );
         assert!(
