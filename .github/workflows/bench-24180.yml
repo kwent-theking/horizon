@@ -1,0 +1,393 @@
+name: Bench #24180 frustum entity cull
+# Fork-only workflow. Push ONLY to the orphan fork branch `ci/bench-24180`
+# (NEVER commit this file to any PR branch).
+# Note: pushing to `ci/bench-24180` triggers this workflow immediately because
+# GitHub Actions only supports `workflow_dispatch` for workflows present on the
+# fork's default branch.
+on:
+  push:
+    branches: [ci/bench-24180]
+  workflow_dispatch:
+    inputs:
+      base_sha:
+        description: "Upstream base ref or 40-hex commit SHA to compare against"
+        required: false
+        default: "aa3b2806e9b0b857774d1360fae760c90649a315"
+      head_sha:
+        description: "Branch head 40-hex commit SHA on kwent-theking/horizon"
+        required: false
+        default: "37c6c23aa9ab2c745a8a630e03138cf187003b5b"
+      pairs:
+        description: "Number of interleaved base/branch timing pairs (alternating order)"
+        required: false
+        default: "9"
+      repeats:
+        description: "Value passed to entity_cull_bench --repeats"
+        required: false
+        default: "31"
+
+permissions:
+  contents: read
+
+env:
+  HORIZON_TELEMETRY_URL: "off"
+  CARGO_TERM_COLOR: never
+  CARGO_INCREMENTAL: "0"
+  CARGO_NET_RETRY: "5"
+  BASE_REF: ${{ inputs.base_sha || 'aa3b2806e9b0b857774d1360fae760c90649a315' }}
+  HEAD_REF: ${{ inputs.head_sha || '37c6c23aa9ab2c745a8a630e03138cf187003b5b' }}
+  PAIRS: ${{ inputs.pairs || '9' }}
+  REPEATS: ${{ inputs.repeats || '31' }}
+
+jobs:
+  bench:
+    if: github.repository == 'kwent-theking/horizon'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - name: Validate inputs
+        shell: bash
+        run: |
+          set -euo pipefail
+          if ! [[ "$BASE_REF" =~ ^[A-Za-z0-9][A-Za-z0-9._/-]*$ ]]; then
+            echo "::error::Invalid base_sha: $BASE_REF"
+            exit 1
+          fi
+          if ! [[ "$HEAD_REF" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::head_sha must be a 40-hex commit SHA: $HEAD_REF"
+            exit 1
+          fi
+          if ! [[ "$PAIRS" =~ ^[1-9][0-9]*$ ]] || [ "$PAIRS" -gt 50 ]; then
+            echo "::error::pairs must be an integer between 1 and 50: $PAIRS"
+            exit 1
+          fi
+          if ! [[ "$REPEATS" =~ ^[1-9][0-9]*$ ]] || [ "$REPEATS" -gt 500 ]; then
+            echo "::error::repeats must be an integer between 1 and 500: $REPEATS"
+            exit 1
+          fi
+
+      - name: Checkout branch commit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ env.HEAD_REF }}
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable, 2026-11
+        with:
+          toolchain: stable
+
+      - name: Restore Rust cache if available
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: horizon-linux-release-v1
+          save-if: false
+
+      - name: Install Linux build dependencies
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libxkbcommon-x11-dev libwayland-dev libx11-xcb-dev \
+            libfontconfig-dev libvulkan-dev libasound2-dev libudev-dev
+
+      - name: Install valgrind (best-effort)
+        id: valgrind
+        shell: bash
+        run: |
+          set -uo pipefail
+          if sudo apt-get install -y --no-install-recommends valgrind; then
+            if command -v valgrind >/dev/null 2>&1; then
+              echo "available=true" >> "$GITHUB_OUTPUT"
+              valgrind --version
+              exit 0
+            fi
+          fi
+          echo "::warning::valgrind could not be installed; callgrind Ir step will be skipped."
+          echo "available=false" >> "$GITHUB_OUTPUT"
+
+      - name: Record runner environment and fetch base
+        id: refs
+        shell: bash
+        run: |
+          set -euo pipefail
+          OUT_DIR="$RUNNER_TEMP/bench-24180"
+          BIN_DIR="$RUNNER_TEMP/bench-24180-bins"
+          mkdir -p "$OUT_DIR" "$BIN_DIR"
+          head_commit="$(git rev-parse HEAD)"
+          git fetch --no-tags --depth=1 -- https://github.com/horizon-rust/horizon.git "$BASE_REF"
+          [ "$(wc -l < "$(git rev-parse --git-path FETCH_HEAD)")" -eq 1 ]
+          base_commit="$(git rev-parse --verify 'FETCH_HEAD^{commit}')"
+          echo "head_commit=$head_commit" >> "$GITHUB_OUTPUT"
+          echo "base_commit=$base_commit" >> "$GITHUB_OUTPUT"
+          {
+            echo "head_commit=$head_commit"
+            echo "base_commit=$base_commit"
+            echo "base_ref=$BASE_REF"
+            echo "pairs=$PAIRS"
+            echo "repeats=$REPEATS"
+            echo "rustc=$(rustc --version)"
+            echo "cargo=$(cargo --version)"
+            echo "uname=$(uname -a)"
+            if command -v lscpu >/dev/null 2>&1; then
+              lscpu
+            else
+              grep -m1 'model name' /proc/cpuinfo || true
+            fi
+          } > "$OUT_DIR/env.txt"
+          cat "$OUT_DIR/env.txt"
+          if ! git diff --quiet "$head_commit" "$base_commit" -- Cargo.lock; then
+            echo "::warning::Cargo.lock differs between branch and base; Cargo will resolve base's lockfile."
+          fi
+
+      - name: Build branch entity_cull_bench (--release)
+        shell: bash
+        run: |
+          set -euo pipefail
+          BIN_DIR="$RUNNER_TEMP/bench-24180-bins"
+          cp crates/horizon-client-render/examples/entity_cull_bench.rs "$RUNNER_TEMP/entity_cull_bench.rs"
+          cargo build --release --locked -p horizon-client-render --example entity_cull_bench
+          cp target/release/examples/entity_cull_bench "$BIN_DIR/entity_cull_bench-branch"
+          chmod +x "$BIN_DIR/entity_cull_bench-branch"
+
+      - name: Build base entity_cull_bench (--release) with identical bench source
+        shell: bash
+        env:
+          BASE_COMMIT: ${{ steps.refs.outputs.base_commit }}
+          HEAD_COMMIT: ${{ steps.refs.outputs.head_commit }}
+        run: |
+          set -euo pipefail
+          BIN_DIR="$RUNNER_TEMP/bench-24180-bins"
+          git checkout --detach "$BASE_COMMIT"
+          cp "$RUNNER_TEMP/entity_cull_bench.rs" crates/horizon-client-render/examples/entity_cull_bench.rs
+          # Base keeps Frustum::from_view_projection as `#[cfg(test)] pub(crate)`.
+          # Temporarily expose it identically to the branch so the exact same example
+          # compiles against base without altering any query method.
+          python3 - <<'PY'
+          import pathlib
+          path = pathlib.Path("crates/horizon-client-render/src/gfx/view_frustum.rs")
+          raw = path.read_text(encoding="utf-8")
+          nl = "\r\n" if "\r\n" in raw else "\n"
+          old = f"    #[cfg(test)]{nl}    pub(crate) fn from_view_projection("
+          new = f"    #[doc(hidden)]{nl}    pub fn from_view_projection("
+          count = raw.count(old)
+          if count != 1:
+              raise SystemExit(f"Expected exactly 1 match for base from_view_projection visibility, found {count}")
+          path.write_text(raw.replace(old, new, 1), encoding="utf-8")
+          PY
+          touch crates/horizon-client-render/src/gfx/view_frustum.rs crates/horizon-client-render/examples/entity_cull_bench.rs
+          cargo build --release --locked -p horizon-client-render --example entity_cull_bench
+          cp target/release/examples/entity_cull_bench "$BIN_DIR/entity_cull_bench-base"
+          chmod +x "$BIN_DIR/entity_cull_bench-base"
+          # Restore base cleanly and switch back to the branch commit.
+          rm -f crates/horizon-client-render/examples/entity_cull_bench.rs
+          git checkout -- crates/horizon-client-render/src/gfx/view_frustum.rs
+          git checkout --detach "$HEAD_COMMIT"
+          test -z "$(git status --short)"
+
+      - name: Verify binaries differ and run interleaved timing pairs
+        shell: bash
+        run: |
+          set -euo pipefail
+          OUT_DIR="$RUNNER_TEMP/bench-24180"
+          BIN_DIR="$RUNNER_TEMP/bench-24180-bins"
+          base_sha="$(sha256sum "$BIN_DIR/entity_cull_bench-base" | awk '{print $1}')"
+          branch_sha="$(sha256sum "$BIN_DIR/entity_cull_bench-branch" | awk '{print $1}')"
+          echo "base_bin_sha256=$base_sha" | tee -a "$OUT_DIR/env.txt"
+          echo "branch_bin_sha256=$branch_sha" | tee -a "$OUT_DIR/env.txt"
+          if [ "$base_sha" = "$branch_sha" ]; then
+            echo "::error::Base and branch binaries have identical SHA-256!"
+            exit 1
+          fi
+          : > "$OUT_DIR/timings.jsonl"
+          for ((i = 0; i < PAIRS; i++)); do
+            if [ $((i % 2)) -eq 0 ]; then
+              order="base,branch"
+              first="base"
+              second="branch"
+            else
+              order="branch,base"
+              first="branch"
+              second="base"
+            fi
+            for side in "$first" "$second"; do
+              raw="$("$BIN_DIR/entity_cull_bench-$side" --json --repeats "$REPEATS")"
+              echo "pair=$i order=$order side=$side $raw"
+              python3 - "$i" "$order" "$side" "$raw" >> "$OUT_DIR/timings.jsonl" <<'PY'
+          import json, sys
+          pair, order, side, raw = int(sys.argv[1]), sys.argv[2], sys.argv[3], sys.argv[4]
+          row = json.loads(raw)
+          row.update({"pair": pair, "order": order, "side": side})
+          print(json.dumps(row))
+          PY
+            done
+          done
+
+      - name: Run callgrind Ir on --small
+        if: steps.valgrind.outputs.available == 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          OUT_DIR="$RUNNER_TEMP/bench-24180"
+          BIN_DIR="$RUNNER_TEMP/bench-24180-bins"
+          for side in base branch; do
+            out_file="$OUT_DIR/callgrind-$side.out"
+            json_file="$OUT_DIR/callgrind-$side.json"
+            valgrind --tool=callgrind --callgrind-out-file="$out_file" \
+              "$BIN_DIR/entity_cull_bench-$side" --small --json > "$json_file"
+            echo "=== callgrind $side ==="
+            cat "$json_file"
+            grep -E '^summary:' "$out_file" || true
+            if command -v callgrind_annotate >/dev/null 2>&1; then
+              callgrind_annotate --inclusive=yes --threshold=1 "$out_file" \
+                > "$OUT_DIR/callgrind-annotate-$side.txt" 2>&1 || true
+              head -n 45 "$OUT_DIR/callgrind-annotate-$side.txt" || true
+            fi
+          done
+
+      - name: Verify hash parity and summarize results
+        shell: bash
+        env:
+          BASE_COMMIT: ${{ steps.refs.outputs.base_commit }}
+          HEAD_COMMIT: ${{ steps.refs.outputs.head_commit }}
+        run: |
+          set -euo pipefail
+          python3 - "$RUNNER_TEMP/bench-24180" "$BASE_COMMIT" "$HEAD_COMMIT" <<'PY'
+          import json, os, pathlib, re, statistics, sys
+
+          out_dir = pathlib.Path(sys.argv[1])
+          base_commit = sys.argv[2]
+          head_commit = sys.argv[3]
+
+          rows = [json.loads(line) for line in (out_dir / "timings.jsonl").read_text().splitlines() if line.strip()]
+          if not rows:
+              raise SystemExit("No timing rows found")
+
+          verdicts = {(r["queries"], r["visible"], r["hash"]) for r in rows}
+          if len(verdicts) != 1:
+              raise SystemExit(f"Timing hash/verdict mismatch across runs: {sorted(verdicts)}")
+          queries, visible, verdict_hash = next(iter(verdicts))
+
+          by_pair = {}
+          for r in rows:
+              by_pair.setdefault(r["pair"], {})[r["side"]] = r
+
+          base_medians = []
+          branch_medians = []
+          pair_deltas = []
+          pair_lines = []
+          branch_faster = 0
+          for pair in sorted(by_pair):
+              b = by_pair[pair]["base"]
+              h = by_pair[pair]["branch"]
+              bm = b["median_ns"]
+              hm = h["median_ns"]
+              delta_pct = (hm - bm) / bm * 100.0
+              base_medians.append(bm)
+              branch_medians.append(hm)
+              pair_deltas.append(delta_pct)
+              if hm < bm:
+                  branch_faster += 1
+              pair_lines.append(
+                  f"| {pair} | {b['order']} | {bm} | {hm} | {b['min_ns']} | {h['min_ns']} | "
+                  f"{b['ns_per_query']:.3f} | {h['ns_per_query']:.3f} | {delta_pct:+.2f}% |"
+              )
+
+          agg_base = statistics.median(base_medians)
+          agg_branch = statistics.median(branch_medians)
+          agg_delta_pct = (agg_branch - agg_base) / agg_base * 100.0
+          med_pair_delta = statistics.median(pair_deltas)
+          mean_pair_delta = statistics.mean(pair_deltas)
+
+          callgrind = None
+          cg_base_json = out_dir / "callgrind-base.json"
+          cg_branch_json = out_dir / "callgrind-branch.json"
+          if cg_base_json.exists() and cg_branch_json.exists():
+              cb = json.loads(cg_base_json.read_text())
+              ch = json.loads(cg_branch_json.read_text())
+              if (cb["queries"], cb["visible"], cb["hash"]) != (ch["queries"], ch["visible"], ch["hash"]):
+                  raise SystemExit(f"Callgrind --small hash/verdict mismatch: base={cb} branch={ch}")
+              def read_ir(path):
+                  for line in path.read_text().splitlines():
+                      if line.startswith("summary:"):
+                          nums = re.findall(r"\d+", line)
+                          if nums:
+                              return int(nums[0])
+                  return None
+              ir_base = read_ir(out_dir / "callgrind-base.out")
+              ir_branch = read_ir(out_dir / "callgrind-branch.out")
+              callgrind = {
+                  "queries": cb["queries"],
+                  "visible": cb["visible"],
+                  "hash": cb["hash"],
+                  "ir_base": ir_base,
+                  "ir_branch": ir_branch,
+                  "ir_delta": (ir_branch - ir_base) if (ir_base is not None and ir_branch is not None) else None,
+                  "ir_delta_pct": ((ir_branch - ir_base) / ir_base * 100.0) if (ir_base and ir_branch is not None) else None,
+              }
+
+          summary = {
+              "base_commit": base_commit,
+              "head_commit": head_commit,
+              "queries": queries,
+              "visible": visible,
+              "hash": verdict_hash,
+              "pairs": len(by_pair),
+              "base_median_ns_values": base_medians,
+              "branch_median_ns_values": branch_medians,
+              "aggregate_base_median_ns": agg_base,
+              "aggregate_branch_median_ns": agg_branch,
+              "aggregate_delta_pct": agg_delta_pct,
+              "median_pair_delta_pct": med_pair_delta,
+              "mean_pair_delta_pct": mean_pair_delta,
+              "branch_faster_pairs": branch_faster,
+              "callgrind": callgrind,
+          }
+          (out_dir / "summary.json").write_text(json.dumps(summary, indent=2) + "\n")
+
+          lines = [
+              "## #24180 entity_cull_bench (base vs branch)",
+              "",
+              f"- Base: `{base_commit}`",
+              f"- Branch: `{head_commit}`",
+              f"- Verdict parity (timing): `queries={queries} visible={visible} hash={verdict_hash}` (identical across all {len(rows)} runs)",
+              "",
+              "| Pair | Order | Base median (ns) | Branch median (ns) | Base min (ns) | Branch min (ns) | Base ns/q | Branch ns/q | Delta |",
+              "|---:|:---|---:|---:|---:|---:|---:|---:|---:|",
+              *pair_lines,
+              "",
+              f"- Aggregate median of run medians: base `{agg_base:.1f}` ns vs branch `{agg_branch:.1f}` ns (`{agg_delta_pct:+.2f}%`)",
+              f"- Paired delta: median `{med_pair_delta:+.2f}%`, mean `{mean_pair_delta:+.2f}%`, branch faster in `{branch_faster}/{len(by_pair)}` pairs",
+          ]
+          if callgrind is not None:
+              lines.extend([
+                  "",
+                  f"- Callgrind `--small` verdict parity: `queries={callgrind['queries']} visible={callgrind['visible']} hash={callgrind['hash']}`",
+              ])
+              if callgrind["ir_base"] is not None and callgrind["ir_branch"] is not None:
+                  lines.append(
+                      f"- Callgrind `Ir`: base `{callgrind['ir_base']:,}` vs branch `{callgrind['ir_branch']:,}` "
+                      f"(`{callgrind['ir_delta']:+,}`, `{callgrind['ir_delta_pct']:+.2f}%`)"
+                  )
+          else:
+              lines.extend(["", "- Callgrind: skipped (valgrind unavailable)."])
+
+          report = "\n".join(lines) + "\n"
+          (out_dir / "summary.txt").write_text(report)
+          print(report)
+          summary_path = os.environ.get("GITHUB_STEP_SUMMARY")
+          if summary_path:
+              with open(summary_path, "a", encoding="utf-8") as fh:
+                  fh.write(report)
+          PY
+
+      - name: Upload raw benchmark artifacts
+        if: "!cancelled()"
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: entity-cull-bench-24180
+          retention-days: 7
+          if-no-files-found: warn
+          path: ${{ runner.temp }}/bench-24180/
