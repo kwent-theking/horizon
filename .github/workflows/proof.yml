@@ -1,0 +1,32 @@
+name: 'Mod API generator for local snapshot comparison'
+on:
+  push:
+    branches: [ci/dec20-mod-snapshot]
+permissions:
+  contents: read
+jobs:
+  generator:
+    if: github.repository == 'kwent-theking/horizon'
+    runs-on: windows-latest
+    timeout-minutes: 25
+    env:
+      CARGO_INCREMENTAL: '0'
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_BUILD_JOBS: '4'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: horizon-rust/horizon
+          ref: aa3b2806e9b0b857774d1360fae760c90649a315
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec
+        with:
+          toolchain: '1.100.1'
+      - name: Build snapshot generator
+        run: cargo build --locked -p horizon-mod-api-gen --example hook_snapshot
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: hook-snapshot
+          retention-days: 2
+          if-no-files-found: error
+          path: target/debug/examples/hook_snapshot.exe
