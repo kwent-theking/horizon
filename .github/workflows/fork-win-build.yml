@@ -73,7 +73,7 @@ jobs:
       - name: Build the game's lib test binary
         shell: pwsh
         run: |
-          cargo test --locked --no-run -p horizon-client --lib --message-format json > messages.json
+          cargo test --locked --no-run -p horizon-client-render --lib --message-format json > messages.json
           if ($LASTEXITCODE) { Get-Content messages.json | Select-String '"level":"error"' | Select-Object -First 5; exit $LASTEXITCODE }
           $exe = Get-Content messages.json | ForEach-Object { try { $_ | ConvertFrom-Json } catch {} } | Where-Object { $_.executable } | Select-Object -Last 1 -ExpandProperty executable
           New-Item -ItemType Directory out | Out-Null
