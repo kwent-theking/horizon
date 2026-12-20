@@ -5,7 +5,7 @@ on:
 permissions:
   contents: read
 env:
-  HORIZON_GAME_BUILD_ID: 1e1f164e5617efb7112e121d58ce63ecb16f4366
+  HORIZON_GAME_BUILD_ID: 389f6c254756994aa0c0cbfcc18618ec0e66dfe9
 jobs:
   windows:
     if: github.repository == 'kwent-theking/horizon'
