@@ -16,7 +16,7 @@ on:
       head_sha:
         description: "Branch head 40-hex commit SHA on kwent-theking/horizon"
         required: false
-        default: "6fa58e110da5ab609bff0f1206c3e880c9a6bd09"
+        default: "baa57f23a9d832c3468d523e861f39bfe3cffe48"
       pairs:
         description: "Number of interleaved base/branch timing pairs (alternating order)"
         required: false
@@ -35,7 +35,7 @@ env:
   CARGO_INCREMENTAL: "0"
   CARGO_NET_RETRY: "5"
   BASE_REF: ${{ inputs.base_sha || 'aa3b2806e9b0b857774d1360fae760c90649a315' }}
-  HEAD_REF: ${{ inputs.head_sha || '6fa58e110da5ab609bff0f1206c3e880c9a6bd09' }}
+  HEAD_REF: ${{ inputs.head_sha || 'baa57f23a9d832c3468d523e861f39bfe3cffe48' }}
   PAIRS: ${{ inputs.pairs || '9' }}
   REPEATS: ${{ inputs.repeats || '31' }}
 
