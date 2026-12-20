@@ -1,0 +1,87 @@
+name: 'Windows game build for #16909'
+on:
+  push:
+    branches: [ci/win-16909]
+permissions:
+  contents: read
+env:
+  HORIZON_GAME_BUILD_ID: 5748c4c750dcdc042ead9abb18b47715d0a260d5
+jobs:
+  windows:
+    if: github.repository == 'kwent-theking/horizon'
+    runs-on: windows-latest
+    timeout-minutes: 120
+    env:
+      CARGO_INCREMENTAL: '0'
+      CARGO_BUILD_JOBS: '4'
+      CARGO_NET_RETRY: '5'
+    steps:
+      - name: Download the pinned source
+        shell: pwsh
+        run: |
+          $archive = Join-Path $env:RUNNER_TEMP 'source.tar.gz'
+          curl.exe -fsSL --retry 4 --retry-all-errors -o $archive "https://codeload.github.com/kwent-theking/horizon/tar.gz/$env:HORIZON_GAME_BUILD_ID"
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          tar.exe -xzf $archive --strip-components=1
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec
+        with:
+          toolchain: '1.100.1'
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: horizon-windows-fast-16909
+          cache-on-failure: true
+      - name: Build the game the parity harnesses run
+        shell: pwsh
+        run: |
+          $cmd = python -c "import sys; sys.path.insert(0, 'tools'); import fast_bins; print(' '.join(fast_bins.command('horizon-client')))"
+          Write-Host $cmd
+          Invoke-Expression $cmd
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          Get-FileHash -Algorithm SHA256 target/fast/horizon-client.exe | Format-List
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: horizon-client-16909
+          retention-days: 3
+          if-no-files-found: error
+          path: target/fast/horizon-client.exe
+  tests:
+    if: github.repository == 'kwent-theking/horizon'
+    runs-on: windows-latest
+    timeout-minutes: 120
+    env:
+      CARGO_INCREMENTAL: '0'
+      CARGO_BUILD_JOBS: '4'
+      CARGO_NET_RETRY: '5'
+      CARGO_PROFILE_DEV_DEBUG: '0'
+    steps:
+      - name: Download the pinned source
+        shell: pwsh
+        run: |
+          $archive = Join-Path $env:RUNNER_TEMP 'source.tar.gz'
+          curl.exe -fsSL --retry 4 --retry-all-errors -o $archive "https://codeload.github.com/kwent-theking/horizon/tar.gz/$env:HORIZON_GAME_BUILD_ID"
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          tar.exe -xzf $archive --strip-components=1
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec
+        with:
+          toolchain: '1.100.1'
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: horizon-windows-libtest-16909
+          cache-on-failure: true
+      - name: Build the game's lib test binary
+        shell: pwsh
+        run: |
+          cargo test --locked --no-run -p horizon-client --lib --message-format json > messages.json
+          if ($LASTEXITCODE) { Get-Content messages.json | Select-String '"level":"error"' | Select-Object -First 5; exit $LASTEXITCODE }
+          $exe = Get-Content messages.json | ForEach-Object { try { $_ | ConvertFrom-Json } catch {} } | Where-Object { $_.executable } | Select-Object -Last 1 -ExpandProperty executable
+          New-Item -ItemType Directory out | Out-Null
+          Copy-Item $exe out/horizon-client-tests.exe
+          Get-FileHash -Algorithm SHA256 out/horizon-client-tests.exe | Format-List
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: horizon-client-tests-16909
+          retention-days: 3
+          if-no-files-found: error
+          path: out/horizon-client-tests.exe
