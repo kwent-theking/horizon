@@ -1,0 +1,48 @@
+name: AB Benchmark - Baseline
+on:
+  workflow_dispatch:
+    inputs:
+      sha:
+        description: Target commit SHA on kwent-theking/horizon
+        required: true
+        type: string
+permissions:
+  contents: read
+jobs:
+  baseline:
+    if: github.repository == 'kwent-theking/horizon'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - name: Checkout target commit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ inputs.sha }}
+          fetch-depth: 0
+      - name: Setup Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+        with:
+          python-version: '3.12'
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec
+        with:
+          toolchain: stable
+          components: rustfmt, clippy
+      - name: Restore Rust cache (baseline)
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+        with:
+          shared-key: horizon-ab-baseline-v1
+          cache-on-failure: true
+      - name: Install build deps
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq libxkbcommon-x11-dev libwayland-dev libx11-xcb-dev libfontconfig-dev libvulkan-dev libasound2-dev libudev-dev
+      - name: Repo-wide rustfmt (baseline, non-blocking)
+        continue-on-error: true
+        run: cargo fmt --all -- --check
+      - name: Serial Python tests
+        run: python3 -m unittest discover -s tests
+      - name: Rust tests pass 1 (core + world + mod-vocab)
+        run: cargo test --locked -p horizon-core -p horizon-world -p horizon-mod-vocab --lib
+      - name: Rust tests pass 2 (duplicate cargo test pass)
+        run: cargo test --locked -p horizon-core -p horizon-mod-vocab --lib
