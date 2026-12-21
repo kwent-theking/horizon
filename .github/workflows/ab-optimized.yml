@@ -1,0 +1,57 @@
+name: AB Benchmark - Optimized
+on:
+  workflow_dispatch:
+    inputs:
+      sha:
+        description: Target commit SHA on kwent-theking/horizon
+        required: true
+        type: string
+permissions:
+  contents: read
+env:
+  CARGO_INCREMENTAL: '0'
+  CARGO_PROFILE_DEV_DEBUG: '0'
+  CARGO_TERM_COLOR: never
+jobs:
+  optimized:
+    if: github.repository == 'kwent-theking/horizon'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - name: Checkout target commit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ inputs.sha }}
+          fetch-depth: 0
+      - name: Setup Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+        with:
+          python-version: '3.12'
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec
+        with:
+          toolchain: stable
+          components: rustfmt, clippy
+      - name: Restore Rust cache (optimized)
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+        with:
+          shared-key: horizon-ab-optimized-v1
+          cache-on-failure: true
+      - name: Install build deps
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq libxkbcommon-x11-dev libwayland-dev libx11-xcb-dev libfontconfig-dev libvulkan-dev libasound2-dev libudev-dev
+      - name: Cap Cargo jobs via config (no sccache key split)
+        run: python3 tools/ci/cargo_jobs.py --cap || true
+      - name: Diff-only rustfmt (edition 2024, non-blocking)
+        continue-on-error: true
+        run: |
+          git diff --name-only HEAD~1..HEAD -- '*.rs' | xargs -r rustfmt --edition 2024 --check
+      - name: Parallel Python tests (unittest_parallel.py)
+        run: python3 tools/ci/unittest_parallel.py
+      - name: Compile test binaries once (--no-run)
+        run: |
+          cargo test --locked --no-run -p horizon-core -p horizon-world -p horizon-mod-vocab --lib --message-format=json-render-diagnostics > "$RUNNER_TEMP/msgs.json"
+      - name: Run compiled test binaries in parallel (zero rebuild)
+        run: |
+          python3 tools/ci/run_test_binaries.py --jobs 0 --from-messages "$RUNNER_TEMP/msgs.json" --
