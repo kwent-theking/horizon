@@ -30,7 +30,8 @@ jobs:
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
       - name: Use the game's allocator in the benchmark
         shell: pwsh
-        run: Add-Content crates/horizon-world/examples/chunkgen_bench.rs "`n#[global_allocator]`nstatic GAME_HEAP: horizon_threads::GameAllocator = horizon_threads::GAME_ALLOCATOR;"
+        run: |
+          Add-Content crates/horizon-world/examples/chunkgen_bench.rs "`n#[global_allocator]`nstatic GAME_HEAP: horizon_threads::GameAllocator = horizon_threads::GAME_ALLOCATOR;"
       - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec
         with:
           toolchain: '1.100.1'
