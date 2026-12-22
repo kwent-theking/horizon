@@ -147,9 +147,6 @@ def run_steel(arm, side, threads, work, log, timeout):
 
 def probe_console(arm, work, log):
     """Start a server only to read what its console says it can do."""
-    subprocess.run([arm["binary"], "--init-settings"], cwd=work, timeout=120, check=True)
-    replace_once(work / "pumpkin.toml", r'^seed = .*$', f'seed = "{SEED}"')
-    replace_once(work / "pumpkin.toml", r'^online_mode = .*$', "online_mode = false")
     server = Server([arm["binary"]], work)
     deadline = time.monotonic() + 180
     while time.monotonic() < deadline and not any("Server is now running" in line for line in server.lines):
