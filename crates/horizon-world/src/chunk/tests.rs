@@ -524,6 +524,56 @@ fn fill_run_and_set_match_reference_across_palette_widths() {
     }
 }
 
+/// One run over a column of mixed blocks frees the slots in the order their
+/// last blocks go, as one write per block does, also when a state comes back
+/// further down the column.
+#[test]
+fn fill_run_frees_slots_in_the_order_their_last_blocks_go() {
+    let registry = benchmark_registry(8);
+    let (air, other, fill) = (BlockStateId(0), BlockStateId(6), BlockStateId(7));
+    for column in [
+        [1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2],
+        [2, 2, 1, 1, 3, 3, 2, 1, 1, 7, 7, 0, 0, 4, 0, 5],
+        [5, 4, 3, 2, 1, 0, 7, 0, 1, 2, 3, 4, 5, 5, 5, 5],
+        [7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 1],
+        [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+    ] {
+        for (y_start, len) in [(0, 16), (0, 15), (1, 15), (3, 9), (15, 1)] {
+            let mut section = BlockSection::uniform(other, &registry).unwrap();
+            for (y, state) in (0..16).zip(column) {
+                section.set((y << 8) | 0x5a, BlockStateId(state)).unwrap();
+            }
+            let mut reference = section_copy(&section);
+            let mut added = 0;
+            for y in (y_start..y_start + len).rev() {
+                let index = ((y as usize) << 8) | 0x5a;
+                let old = baseline_set(&mut reference, index, fill).unwrap();
+                added += u16::from(old == air);
+            }
+            let what = format!("{column:?} from {y_start} for {len}");
+            assert_eq!(
+                section.fill_run(10, y_start, 5, len, fill, air).unwrap(),
+                added,
+                "{what}"
+            );
+            assert_fields(&section, &reference, &what);
+            assert_blocks(&section, &reference, &what);
+        }
+    }
+}
+
+fn section_copy<'r>(section: &BlockSection<'r>) -> BlockSection<'r> {
+    BlockSection {
+        palette: section.palette.clone(),
+        last: section.last,
+        counts: section.counts.clone(),
+        free: section.free.clone(),
+        storage: section.storage.clone(),
+        registry: section.registry,
+        extra: section.extra.clone(),
+    }
+}
+
 fn benchmark_registry(states: usize) -> BlockRegistry {
     let list: Vec<Tag> = (0..states)
         .map(|i| Tag::compound([("id", Tag::String(format!("minecraft:b{i}").as_str().into()))]))
