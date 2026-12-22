@@ -759,7 +759,6 @@ fn id_in(
     *last = id;
     Some(id)
 }
-#[cold]
 /// `CompoundTag.getIntOr(name, 0)`: the tag as Java's `Tag.asInt` reads it,
 /// which is any integer tag, or 0.
 fn int_or_zero(tag: &Tag, name: &str) -> i32 {
@@ -771,8 +770,13 @@ fn int_or_zero(tag: &Tag, name: &str) -> i32 {
         _ => 0,
     }
 }
+#[cold]
 fn out_of_bounds() -> io::Error {
     invalid("section index out of bounds")
+}
+#[cold]
+fn outside_registry() -> io::Error {
+    invalid("state ID outside registry")
 }
 #[allow(clippy::box_collection)] // `free`: boxing keeps an empty list one pointer inline
 pub struct BlockSection<'r> {
@@ -1052,34 +1056,85 @@ impl<'r> BlockSection<'r> {
         PackedStorage::pack_from(bits, &ids).map_err(|e| invalid(e.to_string()))
     }
 
+    /// [`set`](Self::set) in a uniform section, which has one palette slot, all
+    /// 4,096 blocks and no free slots: a write either matches it or grows it to
+    /// two states.
+    #[inline(never)]
+    fn set_in_uniform(&mut self, index: usize, state: BlockStateId) -> io::Result<BlockStateId> {
+        debug_assert!(
+            self.palette.len() == 1
+                && self.counts == [4096]
+                && self.free.as_ref().is_none_or(|f| f.is_empty())
+        );
+        let old = self.palette[0];
+        if old == state {
+            return Ok(old);
+        }
+        let bits = bits_for_palette(2, 4);
+        let mut storage = PackedStorage::new(bits, 4096).map_err(|e| invalid(e.to_string()))?;
+        storage.write(index, 1);
+        self.storage = Some(Box::new(storage));
+        self.palette.push(state);
+        self.counts[0] = 4095;
+        self.counts.push(1);
+        self.last = 1;
+        Ok(old)
+    }
+    /// A palette slot for a state that has none, with no blocks counted yet: a
+    /// freed slot, or a new one, which may re-pack the storage wider.
+    #[inline(never)]
+    fn add_state(&mut self, state: BlockStateId) -> io::Result<u32> {
+        let id = if let Some(id) = self.free.as_mut().and_then(|f| f.pop()) {
+            self.palette[id as usize] = state;
+            id
+        } else {
+            let id = self.palette.len() as u32;
+            let next_bits = bits_for_palette(self.palette.len() + 1, 4);
+            if next_bits != self.bits()
+                && let Some(storage) = &self.storage
+            {
+                self.storage = Some(Box::new(Self::widen(storage, next_bits)?));
+            }
+            self.palette.push(state);
+            self.counts.push(0);
+            id
+        };
+        self.last = id;
+        Ok(id)
+    }
+    /// Lists `id`, which no block holds any more, as free.
+    #[inline(never)]
+    fn free_slot(&mut self, id: u32) {
+        self.free
+            .get_or_insert_with(|| Box::new(Vec::new()))
+            .push(id);
+        if self.last == id {
+            self.last = u32::MAX;
+        }
+    }
+    /// Drops the word array once every block is `state`.
+    #[inline(never)]
+    fn collapse(&mut self, state: BlockStateId) {
+        self.palette = vec![state];
+        self.last = 0;
+        self.counts = vec![4096];
+        if let Some(free) = &mut self.free {
+            free.clear();
+        }
+        self.storage = None;
+    }
+
+    // Everything that allocates or frees is a call out of line: worldgen writes
+    // thousands of blocks per chunk whose state is already in the palette.
     pub fn set(&mut self, index: usize, state: BlockStateId) -> io::Result<BlockStateId> {
         if index >= 4096 {
-            return Err(invalid("section index out of bounds"));
+            return Err(out_of_bounds());
         }
         if state.0 as usize >= self.registry.len() {
-            return Err(invalid("state ID outside registry"));
+            return Err(outside_registry());
         }
-        // A uniform section has one palette slot, all 4,096 blocks and no free
-        // slots, so a write either matches it or grows it to two states.
         let Some(storage) = self.storage.as_ref() else {
-            debug_assert!(
-                self.palette.len() == 1
-                    && self.counts == [4096]
-                    && self.free.as_ref().is_none_or(|f| f.is_empty())
-            );
-            let old = self.palette[0];
-            if old == state {
-                return Ok(old);
-            }
-            let bits = bits_for_palette(2, 4);
-            let mut storage = PackedStorage::new(bits, 4096).map_err(|e| invalid(e.to_string()))?;
-            storage.write(index, 1);
-            self.storage = Some(Box::new(storage));
-            self.palette.push(state);
-            self.counts[0] = 4095;
-            self.counts.push(1);
-            self.last = 1;
-            return Ok(old);
+            return self.set_in_uniform(index, state);
         };
         // The slot at `index` is the old state's id, so no palette lookup is
         // needed for it; only the new state has to be resolved. Reading and
@@ -1100,23 +1155,9 @@ impl<'r> BlockSection<'r> {
                 return Ok(old);
             }
             None => {
-                if let Some(id) = self.free.as_mut().and_then(|f| f.pop()) {
-                    self.palette[id as usize] = state;
-                    self.last = id;
-                    id
-                } else {
-                    let id = self.palette.len() as u32;
-                    let next_bits = bits_for_palette(self.palette.len() + 1, 4);
-                    if next_bits != self.bits() {
-                        let storage = Self::widen(storage, next_bits)?;
-                        slot = storage.slot_of(index);
-                        self.storage = Some(Box::new(storage));
-                    }
-                    self.palette.push(state);
-                    self.counts.push(0);
-                    self.last = id;
-                    id
-                }
+                let id = self.add_state(state)?;
+                slot = self.storage.as_ref().unwrap().slot_of(index);
+                id
             }
         };
         self.storage.as_mut().unwrap().write_at(slot, id);
@@ -1127,21 +1168,10 @@ impl<'r> BlockSection<'r> {
         let new_count = self.counts[id as usize] + 1;
         self.counts[id as usize] = new_count;
         if old_count == 0 {
-            self.free
-                .get_or_insert_with(|| Box::new(Vec::new()))
-                .push(old_id);
-            if self.last == old_id {
-                self.last = u32::MAX;
-            }
+            self.free_slot(old_id);
         }
         if new_count == 4096 {
-            self.palette = vec![state];
-            self.last = 0;
-            self.counts = vec![4096];
-            if let Some(free) = &mut self.free {
-                free.clear();
-            }
-            self.storage = None;
+            self.collapse(state);
         }
         Ok(old)
     }
