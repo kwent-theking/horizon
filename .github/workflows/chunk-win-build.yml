@@ -1,7 +1,7 @@
 name: 'Windows chunk benchmark builds'
 on:
   push:
-    branches: [ci/win-chunk3]
+    branches: [ci/win-mi]
 permissions:
   contents: read
 jobs:
@@ -12,7 +12,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        sha: ['d5b4d8c8d5ca21426deec86d1349f1fc322ddc53', 'e82e9e123fc73d0f11d720fb41302372fbc606a5']
+        sha: ['c6ba07553df2f9bc3dc3966e44db59e814121ec5', 'f933e180dbf7180b3e4d43295b792d7135e8ab59', 'fb2ec2292fda5bfc047fe9b8bc0065b522daf33f', 'feccf1889cee047794aefe9f266ef5c17dd04acc', 'd5b4d8c8d5ca21426deec86d1349f1fc322ddc53', '27d1ca060cf24ec84865c9b3b8e36040c016bd76', '27ec0f8b9723da59576a6e62193474fc55846146']
     env:
       HORIZON_GAME_BUILD_ID: ${{ matrix.sha }}
       CARGO_INCREMENTAL: '0'
@@ -28,6 +28,9 @@ jobs:
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           tar.exe -xzf $archive --strip-components=1
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
+      - name: Use the game's allocator in the benchmark
+        shell: pwsh
+        run: Add-Content crates/horizon-world/examples/chunkgen_bench.rs "`n#[global_allocator]`nstatic GAME_HEAP: horizon_threads::GameAllocator = horizon_threads::GAME_ALLOCATOR;"
       - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec
         with:
           toolchain: '1.100.1'
