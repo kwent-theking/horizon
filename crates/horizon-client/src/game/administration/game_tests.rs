@@ -637,7 +637,8 @@ impl Game<'_> {
     }
     // ---- GameTestRunner / GameTestTicker ----
 
-    /// `GameTestTicker.clear`: a pass in progress halts at its end.
+    /// `GameTestTicker.clear`: a pass in progress halts at its end. Neither it nor
+    /// `GameTestRunner.stop` releases forced chunks: only a finished batch or a halt does.
     pub(super) fn clear_game_tests(&mut self) {
         if self.game_tests.ticking {
             self.game_tests.halting = true;
