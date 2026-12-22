@@ -1280,49 +1280,36 @@ impl<'a, S: Simd> ColCtx<'a, S> {
         let s = self.s;
         let n = S::F32_LANES;
         let pg = self.perm_grad;
-        let mut z00 = [0_u8; 16];
-        let mut z10 = [0_u8; 16];
-        let mut z01 = [0_u8; 16];
-        let mut z11 = [0_u8; 16];
+        // Gradient indices per corner and lane, all written before the first lookup reads them
+        // back as vectors. Corners 0..4 are the front Z plane (`cell_z`), 4..8 the back one; in
+        // each, two X corners below the sample, then the two above it.
+        let mut idx = [[0_u8; 16]; 8];
         for lane in 0..n {
             let [r00, r10, r01, r11] = xy_rows[lane];
-            z00[lane] = (i32::from(r00).wrapping_add(self.cell_z) & 255) as u8;
-            z10[lane] = (i32::from(r10).wrapping_add(self.cell_z) & 255) as u8;
-            z01[lane] = (i32::from(r01).wrapping_add(self.cell_z) & 255) as u8;
-            z11[lane] = (i32::from(r11).wrapping_add(self.cell_z) & 255) as u8;
+            let z00 = (i32::from(r00).wrapping_add(self.cell_z) & 255) as usize;
+            let z10 = (i32::from(r10).wrapping_add(self.cell_z) & 255) as usize;
+            let z01 = (i32::from(r01).wrapping_add(self.cell_z) & 255) as usize;
+            let z11 = (i32::from(r11).wrapping_add(self.cell_z) & 255) as usize;
+            idx[0][lane] = pg[z00];
+            idx[1][lane] = pg[z10];
+            idx[2][lane] = pg[z01];
+            idx[3][lane] = pg[z11];
+            idx[4][lane] = pg[z00 + 1];
+            idx[5][lane] = pg[z10 + 1];
+            idx[6][lane] = pg[z01 + 1];
+            idx[7][lane] = pg[z11 + 1];
         }
 
         let dy = F32::load(s, &self.offsets[y..y + n]);
         let dy1 = dy - self.v_one;
         let fy = F32::load(s, &self.fades[y..y + n]);
 
-        let mut b_idx = [0_u8; 16];
-        let mut t_idx = [0_u8; 16];
-
-        // Front Z plane (`cell_z`): corners 0 and 1.
-        for lane in 0..n {
-            b_idx[lane] = pg[usize::from(z00[lane])];
-            t_idx[lane] = pg[usize::from(z01[lane])];
-        }
-        let (v0, v2) = self.mixed_corner_pair(&terms.dots[0], &b_idx, &t_idx, dy, dy1);
-        for lane in 0..n {
-            b_idx[lane] = pg[usize::from(z10[lane])];
-            t_idx[lane] = pg[usize::from(z11[lane])];
-        }
-        let (v1, v3) = self.mixed_corner_pair(&terms.dots[1], &b_idx, &t_idx, dy, dy1);
+        let (v0, v2) = self.mixed_corner_pair(&terms.dots[0], &idx[0], &idx[2], dy, dy1);
+        let (v1, v3) = self.mixed_corner_pair(&terms.dots[1], &idx[1], &idx[3], dy, dy1);
         let y0 = fy.lerp(self.v_fade_x.lerp(v0, v1), self.v_fade_x.lerp(v2, v3));
 
-        // Back Z plane (`cell_z + 1`): corners 2 and 3.
-        for lane in 0..n {
-            b_idx[lane] = pg[usize::from(z00[lane]) + 1];
-            t_idx[lane] = pg[usize::from(z01[lane]) + 1];
-        }
-        let (v4, v6) = self.mixed_corner_pair(&terms.dots[2], &b_idx, &t_idx, dy, dy1);
-        for lane in 0..n {
-            b_idx[lane] = pg[usize::from(z10[lane]) + 1];
-            t_idx[lane] = pg[usize::from(z11[lane]) + 1];
-        }
-        let (v5, v7) = self.mixed_corner_pair(&terms.dots[3], &b_idx, &t_idx, dy, dy1);
+        let (v4, v6) = self.mixed_corner_pair(&terms.dots[2], &idx[4], &idx[6], dy, dy1);
+        let (v5, v7) = self.mixed_corner_pair(&terms.dots[3], &idx[5], &idx[7], dy, dy1);
         let y1 = fy.lerp(self.v_fade_x.lerp(v4, v5), self.v_fade_x.lerp(v6, v7));
 
         let res = self.v_fade_z.lerp(y0, y1);
