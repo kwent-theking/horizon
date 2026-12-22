@@ -1399,6 +1399,7 @@ is not read either. Each worldgen file left unread is listed in the content root
 so when one of a mod's can't be decoded, all of that mod's are left out, with the error in the same place. That check can't see a world's packs: a pack's `filter` that hides a density function
 another one still names stops the world from opening. A world saved
 with a mod's terrain does not open without the mod, or when the mod's dimension type has no valid `min_y` and `height`.
+A level of the mod's own is instead left out of the world, and a world that starts in it opens in the Overworld.
 
 A pool element may be one of Lithostitched's: `lithostitched:limited` (`delegate`, `limit`, `min_depth`) places its
 `delegate` at most `limit` times in one structure start, and `lithostitched:guaranteed` (`delegate`, `count`,

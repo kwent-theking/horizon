@@ -3118,9 +3118,19 @@ fn decodable_densities(
                     return (with, None);
                 };
                 let mut grew = false;
-                if let Some((_, missing)) = error.rsplit_once(" reference: ") {
+                let missing = [
+                    (NOISES, "unknown noise reference: "),
+                    (DENSITIES, "unknown density reference: "),
+                ]
+                .into_iter()
+                .find_map(|(bundle, what)| Some((bundle, error.rsplit_once(what)?.1)));
+                if let Some(missing) = missing {
                     for (with, (_, entries)) in with.iter_mut().zip(&mods) {
-                        if !*with && entries.iter().any(|(_, id, _)| id == missing) {
+                        if !*with
+                            && entries
+                                .iter()
+                                .any(|(b, id, _)| (*b, id.as_str()) == missing)
+                        {
                             (*with, grew) = (true, true);
                         }
                     }

@@ -522,6 +522,49 @@ fn mods_that_need_each_other_survive_a_broken_one() {
     );
 }
 
+/// A broken mod's noise is not the density function of the same id that two others need.
+#[test]
+fn a_noise_does_not_stand_for_a_density_function_of_its_id() {
+    let entry =
+        |bundle: &'static str, id: &str, text: &str| (bundle, id.to_owned(), text.to_owned());
+    let scratch = tempfile::tempdir().unwrap();
+    fs::create_dir_all(scratch.path().join("worldgen")).unwrap();
+    for name in [NOISES, DENSITIES] {
+        fs::write(scratch.path().join(name), "{}").unwrap();
+    }
+    let mods = vec![
+        (
+            "alpha".to_owned(),
+            vec![
+                entry(DENSITIES, "alpha:a", r#""library:b""#),
+                entry(DENSITIES, "library:d", "0.0"),
+            ],
+        ),
+        (
+            "beta".to_owned(),
+            vec![
+                entry(DENSITIES, "beta:c", r#""library:d""#),
+                entry(DENSITIES, "library:b", "1.0"),
+            ],
+        ),
+        (
+            "broken".to_owned(),
+            vec![
+                entry(NOISES, "library:b", "{}"),
+                entry(NOISES, "library:d", "{}"),
+            ],
+        ),
+    ];
+    let mut warnings = Vec::new();
+    let taken = decodable_densities(scratch.path(), mods, &mut warnings).unwrap();
+    assert_eq!(
+        taken.iter().map(|(_, id, _)| id).collect::<Vec<_>>(),
+        ["alpha:a", "library:d", "beta:c", "library:b"]
+    );
+    assert_eq!(warnings.len(), 1, "{warnings:?}");
+    assert!(warnings[0].starts_with("mod broken:"), "{warnings:?}");
+}
+
 /// A density function that is not JSON takes the rest of its mod's with it.
 #[test]
 fn a_malformed_density_function_leaves_out_all_of_its_mods() {
