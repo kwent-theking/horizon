@@ -306,14 +306,19 @@ fn take_fitting(pool: &mut Vec<Vec<f32>>, size: usize) -> Vec<f32> {
     best.map_or_else(Vec::new, |index| pool.swap_remove(index))
 }
 impl SamplerContext {
+    /// Lends `sample` a pooled buffer of `size` values. They are whatever the last use left, so
+    /// `sample` writes every value it reads. The buffer keeps its longest length: cutting it to
+    /// each request would zero the rest again for the next longer one.
     fn with_buffer<T>(
         &mut self,
         size: usize,
         sample: impl FnOnce(&mut Self, &mut [f32]) -> Result<T, SampleError>,
     ) -> Result<T, SampleError> {
         let mut buffer = take_fitting(&mut self.scratch, size);
-        buffer.resize(size, 0.0);
-        let result = sample(self, &mut buffer);
+        if buffer.len() < size {
+            buffer.resize(size, 0.0);
+        }
+        let result = sample(self, &mut buffer[..size]);
         self.scratch.push(buffer);
         result
     }
@@ -522,6 +527,13 @@ pub trait DensitySampler: std::fmt::Debug + Send + Sync {
             buffer[index] = self.sample_value(context, position)?;
             Ok(())
         })
+    }
+
+    /// The one value (bit for bit) that `sample_volume` writes everywhere in `volume`, when
+    /// that is known without sampling and sampling it has no other effect. A caller can then
+    /// use the value itself instead of a buffer filled with it.
+    fn uniform_value(&self, _context: &SamplerContext, _volume: DensityVolume) -> Option<f32> {
+        None
     }
 
     /// [`Self::sample_volume`] for a caller that reads only the Ys set in `needed`: bit `y` of
@@ -739,6 +751,9 @@ impl DensitySampler for ConstantSampler {
     }
     fn sample_value(&self, _: &mut SamplerContext, _: [i32; 3]) -> Result<f32, SampleError> {
         Ok(self.0)
+    }
+    fn uniform_value(&self, _: &SamplerContext, _: DensityVolume) -> Option<f32> {
+        Some(self.0)
     }
     fn sample_volume(
         &self,
