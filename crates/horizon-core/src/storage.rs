@@ -286,7 +286,12 @@ impl PackedStorage {
     /// 256 entries. Other widths move the shift along the run.
     #[inline]
     pub fn fixed_shift(&self, stride: usize) -> bool {
-        stride.is_multiple_of(self.per_word)
+        if self.word_shift != u32::MAX {
+            // `per_word` is a power of two: no division for a run's setup.
+            stride & self.slot_mask as usize == 0
+        } else {
+            stride.is_multiple_of(self.per_word)
+        }
     }
     /// The run of entries `stride` apart starting **one stride before**
     /// `index`, which must keep one bit shift ([`fixed_shift`](Self::fixed_shift))
@@ -296,10 +301,15 @@ impl PackedStorage {
         debug_assert!(self.fixed_shift(stride) && u64::from(value) <= self.mask);
         let (word, shift) = self.slot(index);
         let mask = self.mask;
+        let step = if self.word_shift != u32::MAX {
+            stride >> self.word_shift
+        } else {
+            stride / self.per_word
+        };
         WordRun {
             words: &mut self.words,
             word,
-            step: stride / self.per_word,
+            step,
             shift,
             keep: !(mask << shift),
             value: u64::from(value) << shift,
@@ -573,6 +583,18 @@ mod tests {
                 assert_eq!(slotted.write_at(slot, value), indexed.write(index, value));
             }
             assert_eq!(indexed, slotted);
+            let per_word = 64 / usize::from(bits);
+            for stride in 0..=4096 {
+                assert_eq!(
+                    slotted.fixed_shift(stride),
+                    stride / per_word * per_word == stride,
+                    "bits {bits} stride {stride}"
+                );
+            }
+            for stride in [per_word, per_word * 3, per_word * 7] {
+                let run = slotted.word_run(4095, stride, 0);
+                assert_eq!(run.step, stride / per_word, "bits {bits} stride {stride}");
+            }
             if !slotted.fixed_shift(256) {
                 continue;
             }
