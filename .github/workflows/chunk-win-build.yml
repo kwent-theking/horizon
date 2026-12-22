@@ -17,6 +17,8 @@ jobs:
       HORIZON_GAME_BUILD_ID: ${{ matrix.sha }}
       CARGO_INCREMENTAL: '0'
       CARGO_BUILD_JOBS: '4'
+      CARGO_PROFILE_RELEASE_DEBUG: 'line-tables-only'
+      CARGO_PROFILE_RELEASE_STRIP: 'none'
       CARGO_NET_RETRY: '5'
       RUSTFLAGS: -C target-feature=+crt-static
     steps:
@@ -41,7 +43,7 @@ jobs:
           cargo build --release --locked -p horizon-game --no-default-features --bin horizon-client
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           New-Item -ItemType Directory out | Out-Null
-          Copy-Item target/release/horizon-client.exe out/
+          Copy-Item target/release/horizon-client.exe,target/release/horizon_client.pdb out/
           Get-FileHash -Algorithm SHA256 out/* | Format-List
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
