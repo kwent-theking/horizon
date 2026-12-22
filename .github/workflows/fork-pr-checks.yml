@@ -11,6 +11,7 @@ on:
       extra_tests: {description: 'cargo test args for tests pr_ready does not run', required: false, default: ''}
       list_ignored: {description: 'exact name of an ignored game test that must exist', required: false, default: ''}
       mod_api: {description: 'run the mod API compatibility check', type: boolean, default: false}
+      jobs: {description: 'cargo jobs; fewer need less memory', required: false, default: '4'}
 permissions:
   contents: read
 concurrency:
@@ -24,7 +25,9 @@ jobs:
     env:
       CARGO_PROFILE_DEV_DEBUG: '0'
       CARGO_INCREMENTAL: '0'
-      CARGO_BUILD_JOBS: '4'
+      CARGO_BUILD_JOBS: ${{ inputs.jobs }}
+      # The launcher's tests read cargo's own output.
+      CARGO_TERM_COLOR: never
       WGPU_BACKEND: dx12
       CARGO_NET_RETRY: '5'
       HEAD_SHA: ${{ inputs.sha }}
