@@ -506,11 +506,30 @@ impl PerlinNoise {
         }
         // Every X/Z column walks the same Y coordinates, so their cells, offsets
         // and fades are computed once per volume instead of once per column.
-        let mut stack = ([0_i32; STACK_Y], [0.0_f32; STACK_Y], [0.0_f32; STACK_Y]);
+        let mut short = ([0_i32; SHORT_Y], [0.0_f32; SHORT_Y], [0.0_f32; SHORT_Y]);
+        let mut tall = (None, None, None);
         let mut heap = (Vec::new(), Vec::new(), Vec::new());
-        let cells = scratch_slice(&mut stack.0, &mut heap.0, size_y, 0);
-        let fades = scratch_slice(&mut stack.1, &mut heap.1, size_y, 0.0);
-        let offsets = scratch_slice(&mut stack.2, &mut heap.2, size_y, 0.0);
+        let cells = tiered_scratch_slice::<_, SHORT_Y, STACK_Y>(
+            &mut short.0,
+            &mut tall.0,
+            &mut heap.0,
+            size_y,
+            0,
+        );
+        let fades = tiered_scratch_slice::<_, SHORT_Y, STACK_Y>(
+            &mut short.1,
+            &mut tall.1,
+            &mut heap.1,
+            size_y,
+            0.0,
+        );
+        let offsets = tiered_scratch_slice::<_, SHORT_Y, STACK_Y>(
+            &mut short.2,
+            &mut tall.2,
+            &mut heap.2,
+            size_y,
+            0.0,
+        );
         let mut changes = 0usize;
         let mut all_same_y = true;
         for y in 0..size_y {
@@ -619,9 +638,16 @@ impl PerlinNoise {
                 }
                 // The kernel runs along contiguous X rows (Z outermost); the volume's flat
                 // layout is X outermost (vanilla 26.4), so it works on a transposed copy.
-                let mut plane_stack = [0.0_f32; 1024];
+                let mut plane_small = [0.0_f32; SMALL_PLANE];
+                let mut plane_stack = None;
                 let mut plane_heap = Vec::new();
-                let plane = scratch_slice(&mut plane_stack, &mut plane_heap, size_x * size_z, 0.0);
+                let plane = tiered_scratch_slice::<_, SMALL_PLANE, STACK_PLANE>(
+                    &mut plane_small,
+                    &mut plane_stack,
+                    &mut plane_heap,
+                    size_x * size_z,
+                    0.0,
+                );
                 for x in 0..size_x {
                     for z in 0..size_z {
                         plane[z * size_x + x] = buffer[z + x * size_z];
@@ -710,9 +736,16 @@ impl PerlinNoise {
         if BATCH {
             // Precompute consecutive equal-cell run lengths once per volume so the inner SIMD
             // loop checks `same_run[y] >= N` and cell-boundary snapping in O(1).
-            let mut run_stack = [0_u16; STACK_Y];
+            let mut run_short = [0_u16; SHORT_Y];
+            let mut run_tall = None;
             let mut run_heap = Vec::new();
-            let same_run = scratch_slice(&mut run_stack, &mut run_heap, size_y, 0);
+            let same_run = tiered_scratch_slice::<_, SHORT_Y, STACK_Y>(
+                &mut run_short,
+                &mut run_tall,
+                &mut run_heap,
+                size_y,
+                0,
+            );
             if size_y > 0 {
                 same_run[size_y - 1] = 1;
                 for y in (0..size_y - 1).rev() {
@@ -739,12 +772,19 @@ impl PerlinNoise {
                 z_dz[z] = dz;
                 z_fade[z] = smoothstep(dz);
             }
-            let mut xy_stack = [[0_u8; 4]; STACK_XY_PERM];
+            let mut xy_small = [[0_u8; 4]; SMALL_XY_PERM];
+            let mut xy_stack = None;
             let mut xy_heap = Vec::new();
             let xy_all_len = size_x.saturating_mul(size_y);
             let hoist_all_x = needed.is_none() && xy_all_len <= STACK_XY_PERM;
             let xy_len = if hoist_all_x { xy_all_len } else { size_y };
-            let xy_perm = scratch_slice(&mut xy_stack, &mut xy_heap, xy_len, [0; 4]);
+            let xy_perm = tiered_scratch_slice::<_, SMALL_XY_PERM, STACK_XY_PERM>(
+                &mut xy_small,
+                &mut xy_stack,
+                &mut xy_heap,
+                xy_len,
+                [0; 4],
+            );
             let ctx = VolumeCtx {
                 noise: self,
                 buffer,
@@ -877,6 +917,26 @@ fn scratch_slice<'a, T: Copy, const N: usize>(
 ) -> &'a mut [T] {
     if len <= N {
         &mut stack[..len]
+    } else {
+        heap.resize(len, init);
+        &mut heap[..]
+    }
+}
+
+/// [`scratch_slice`] with a smaller first tier. Every noise layer of every volume needs
+/// this scratch, so the `N` array is only zeroed for a `len` that does not fit in `SMALL`.
+#[inline(always)]
+fn tiered_scratch_slice<'a, T: Copy, const SMALL: usize, const N: usize>(
+    small: &'a mut [T; SMALL],
+    stack: &'a mut Option<[T; N]>,
+    heap: &'a mut Vec<T>,
+    len: usize,
+    init: T,
+) -> &'a mut [T] {
+    if len <= SMALL {
+        &mut small[..len]
+    } else if len <= N {
+        &mut stack.insert([init; N])[..len]
     } else {
         heap.resize(len, init);
         &mut heap[..]
@@ -2129,10 +2189,19 @@ horizon_simd::kernel! {
 /// Y columns up to this height keep their per-Y samples on the stack (covers
 /// full 384-block Overworld columns as well as 96-quart climate and ore volumes).
 const STACK_Y: usize = 385;
+/// Y columns up to this height, such as the Overworld's 49 cell corners, use only the small
+/// first tier of that storage.
+const SHORT_Y: usize = 64;
 /// Stack capacity for precomputed `(x, y)` permutation rows (`1024 × 4 B = 4 KiB`), hoisting all
 /// X columns simultaneously for standard chunks (`5 × 49 = 245`, `5 × 97 = 485`) while keeping
 /// streaming Z-outer memory order.
 const STACK_XY_PERM: usize = 1024;
+/// First tier of that storage (1 KiB): holds a `5 × 49` volume, or one column of a masked one.
+const SMALL_XY_PERM: usize = 256;
+/// Stack capacity for the transposed copy of a single-Y plane.
+const STACK_PLANE: usize = 1024;
+/// First tier of that storage: a chunk's `16 × 16` columns.
+const SMALL_PLANE: usize = 256;
 /// X and Z axes up to this width keep their per-coordinate samples on the stack.
 const STACK_X: usize = 32;
 /// Y cell changes per column from which [`CornerTerms`] are tabulated: building the
