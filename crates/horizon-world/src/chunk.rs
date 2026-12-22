@@ -1179,10 +1179,6 @@ impl<'r> BlockSection<'r> {
         let Some(id) = id_in(&self.palette, &self.counts, &mut self.last, state) else {
             return Ok(added);
         };
-        // Ids are unique among live palette slots, so a cell already holds
-        // `state` exactly when it holds `id`, and held `air` exactly when it
-        // held `air_id` (written as a sentinel: no slot is that large).
-        let air_id = id_in(&self.palette, &self.counts, &mut self.last, air).unwrap_or(u32::MAX);
         let head = index(top);
         // A run in one column moves 256 entries per Y. While a word holds a
         // whole number of those steps (every width generation produces: 1, 2, 4,
@@ -1207,30 +1203,24 @@ impl<'r> BlockSection<'r> {
             }
             return Ok(added);
         }
+        let palette = &self.palette;
         let counts = &mut self.counts;
         let free = &mut self.free;
         let last = &mut self.last;
         // `counts[id]` is read nowhere in the loop, so its shares are added up.
         let mut gained = 0u16;
-        let mut run = self
-            .storage
-            .as_mut()
-            .expect("the section is not uniform")
-            .word_run(head, STRIDE, id);
-        // Counted down rather than iterated over the Y range: the range's own
-        // bookkeeping was a sixth of the loop's instructions.
-        let mut left = top - y_start;
-        while left > 0 {
-            left -= 1;
-            let old_id = run.write_back();
+        // Takes `len` consecutive blocks off the slot they held. Ids are unique
+        // among live palette slots, so a block already holds `state` exactly
+        // when it holds `id`.
+        let mut release = |old_id: u32, len: u16| {
             if old_id == id {
-                continue;
+                return;
             }
-            gained += 1;
-            let old_count = counts[old_id as usize] - 1;
+            gained += len;
+            let old_count = counts[old_id as usize] - len;
             counts[old_id as usize] = old_count;
-            if old_id == air_id {
-                added += 1;
+            if palette[old_id as usize] == air {
+                added += len;
             }
             if old_count == 0 {
                 free.get_or_insert_with(|| Box::new(Vec::new()))
@@ -1239,8 +1229,31 @@ impl<'r> BlockSection<'r> {
                     *last = u32::MAX;
                 }
             }
+        };
+        let mut run = self
+            .storage
+            .as_mut()
+            .expect("the section is not uniform")
+            .word_run(head, STRIDE, id);
+        // Counted down rather than iterated over the Y range: the range's own
+        // bookkeeping was a sixth of the loop's instructions.
+        let mut left = top - y_start;
+        // Neighbouring blocks mostly held one state: its count is written once
+        // for all of them, not loaded and stored again for each.
+        let mut held = id;
+        let mut held_len = 0u16;
+        while left > 0 {
+            left -= 1;
+            let old_id = run.write_back();
+            if old_id != held {
+                release(held, held_len);
+                held = old_id;
+                held_len = 0;
+            }
+            held_len += 1;
         }
-        counts[id as usize] += gained;
+        release(held, held_len);
+        self.counts[id as usize] += gained;
         if self.counts[id as usize] == 4096 {
             self.palette = vec![state];
             self.last = 0;
