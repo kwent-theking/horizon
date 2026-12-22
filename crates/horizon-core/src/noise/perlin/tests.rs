@@ -925,3 +925,81 @@ fn batched_points_and_y0_match_scalar_get3_across_all_isas() {
         }
     }
 }
+
+/// Volumes just below, at and just above every size where the scratch storage changes, compared
+/// with the reference implementation: `SHORT_Y` and `STACK_Y` heights, `SMALL_XY_PERM` and
+/// `STACK_XY_PERM` permutation rows, and `SMALL_PLANE` and `STACK_PLANE` single-Y planes.
+#[test]
+fn scratch_tier_boundaries_match_reference() {
+    let sizes = [
+        [2, 63, 2],
+        [2, 64, 2],
+        [2, 65, 2],
+        [1, 384, 2],
+        [1, 385, 2],
+        [1, 386, 2],
+        [5, 51, 2],
+        [4, 64, 2],
+        [16, 16, 2],
+        [1, 257, 2],
+        [16, 17, 2],
+        [16, 64, 2],
+        [25, 41, 2],
+        [15, 1, 17],
+        [16, 1, 16],
+        [17, 1, 16],
+        [32, 1, 32],
+        [25, 1, 41],
+    ];
+    for seed in [0_i64, 1234] {
+        let mut random = LegacyRandom::new(seed);
+        let noise = PerlinNoise::new(&mut random);
+        for size in sizes {
+            let volume = DensityVolume::new(size, [-37, -64, 211], [4, 3, 5]).unwrap();
+            let needed: Vec<u64> = (0..size[0] * size[2])
+                .map(|_| random.next_long() as u64)
+                .collect();
+            for (scale, fudge) in [(0.015_625, None), (0.25, None), (0.25, Some(0.125))] {
+                let initial: Vec<f32> = (0..volume.size())
+                    .map(|i| [0.0, -0.0, 1.25, -3.5][i % 4])
+                    .collect();
+                let mut expected = initial.clone();
+                crate::noise::reference::ref_add_to_volume(
+                    noise.table(),
+                    &mut expected,
+                    volume,
+                    scale,
+                    scale,
+                    0.5,
+                    fudge,
+                )
+                .unwrap();
+                let label = format!("seed={seed} size={size:?} scale={scale} fudge={fudge:?}");
+                for isa in Isa::supported_list() {
+                    let add = |mask: Option<&[u64]>| {
+                        let mut out = initial.clone();
+                        noise
+                            .add_volume_with_isa::<true>(
+                                &mut out, volume, scale, scale, 0.5, fudge, mask, isa,
+                            )
+                            .unwrap();
+                        out
+                    };
+                    for (i, (got, expected)) in add(None).iter().zip(&expected).enumerate() {
+                        assert_eq!(got.to_bits(), expected.to_bits(), "{label} {isa:?} {i}");
+                    }
+                    if size[1] <= 64 {
+                        assert_masked_matches(
+                            &format!("{label} {isa:?} masked"),
+                            size[1] as usize,
+                            &needed,
+                            &initial,
+                            &expected,
+                            &add(Some(&needed)),
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
