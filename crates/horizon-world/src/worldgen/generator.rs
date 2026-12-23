@@ -2577,6 +2577,7 @@ trait SeededPipeline: Send + Sync {
         pieces: &[serde_json::Value],
     ) -> Result<(), String>;
     fn forget_structure_starts(&self);
+    fn forget_structure_starts_of(&self, which: &dyn Fn(i32, i32) -> bool);
     fn ring_positions(
         &self,
         worker: &mut WorkerState,
@@ -2890,6 +2891,11 @@ where
     fn forget_structure_starts(&self) {
         if let Some(structures) = &self.structures {
             structures.forget_starts();
+        }
+    }
+    fn forget_structure_starts_of(&self, which: &dyn Fn(i32, i32) -> bool) {
+        if let Some(structures) = &self.structures {
+            structures.forget_starts_of(which);
         }
     }
     #[cfg(test)]
@@ -3706,6 +3712,10 @@ impl OverworldGenerator {
     /// a start is read again from the chunk that saved it, or built again from the seed.
     pub fn forget_structure_starts(&self) {
         self.pipeline.forget_structure_starts();
+    }
+    /// [`Self::forget_structure_starts`] for the chunks `which` names.
+    pub fn forget_structure_starts_of(&self, which: &dyn Fn(i32, i32) -> bool) {
+        self.pipeline.forget_structure_starts_of(which);
     }
     /// The chunks an older version generated, which new chunks blend with
     /// (`Blender.of`); set once, before chunks are generated.

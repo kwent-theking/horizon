@@ -200,6 +200,13 @@ impl Game<'_> {
                     .is_some_and(|c| c.postprocess.is_empty())
         }) {
             task.moved = Instant::now();
+            // An aliased level's starts also reach the chunks across its edges.
+            if !chunks.alias().is_some()
+                && let Some(swept) = task.pregen.take_swept()
+            {
+                // A loaded chunk's starts stay: players may be near it, and it may not be saved.
+                streaming.forget_starts_of(&|x, z| swept(x, z) && !chunks.contains_key(&(x, z)));
+            }
         }
         streaming.set_band(task.pregen.band());
         if task.moved.elapsed() >= STALL {
