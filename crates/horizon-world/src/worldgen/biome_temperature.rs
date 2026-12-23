@@ -8,7 +8,10 @@ use horizon_core::{
 };
 use std::{
     collections::{VecDeque, hash_map::Entry},
-    sync::{Arc, OnceLock},
+    sync::{
+        Arc, OnceLock,
+        atomic::{AtomicU64, Ordering::Relaxed},
+    },
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -134,38 +137,85 @@ pub struct BiomeTemperature {
     settings: BiomeTemperatureSettings,
     values: FxHashMap<i64, f32>,
     order: VecDeque<i64>,
-    /// Entries kept before the oldest goes: vanilla's 1,024 ([`Self::new`]).
-    limit: usize,
+    /// A generation worker's table, and this biome's number in it
+    /// ([`Self::for_generation`]): then `values` and `order` stay empty.
+    shared: Option<(Arc<GenerationTemperatures>, u32)>,
 }
 /// Vanilla's `Biome.temperatureCache` size.
 const VANILLA_TEMPERATURE_CACHE: usize = 1024;
-/// A generation worker's cache size ([`BiomeTemperature::for_generation`]).
-pub const GENERATION_TEMPERATURE_CACHE: usize = 256;
+const GENERATION_SLOT_BITS: u32 = 10;
+
+/// The temperatures a generation worker's biomes share: one block of 16 KB, where a position and
+/// biome have one slot and the last one asked for keeps it. A map and a queue for each biome were
+/// hundreds of small blocks that stayed among the short-lived ones and held their pages.
+///
+/// One worker uses a table; the atomics only let the worker move between threads.
+#[derive(Debug)]
+struct GenerationTemperatures(Box<[TemperatureSlot]>);
+
+/// A packed position, and the biome's number above the temperature's bits.
+#[derive(Debug)]
+struct TemperatureSlot {
+    position: AtomicU64,
+    biome_and_value: AtomicU64,
+}
+impl GenerationTemperatures {
+    fn new() -> Self {
+        let empty = || TemperatureSlot {
+            position: AtomicU64::new(0),
+            biome_and_value: AtomicU64::new(u64::from(u32::MAX) << 32),
+        };
+        Self((0..1 << GENERATION_SLOT_BITS).map(|_| empty()).collect())
+    }
+    fn get(&self, biome: u32, position: i64, sample: impl FnOnce() -> f32) -> f32 {
+        let position = position as u64;
+        let hash = (position ^ u64::from(biome)).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        let slot = &self.0[(hash >> (64 - GENERATION_SLOT_BITS)) as usize];
+        let kept = slot.biome_and_value.load(Relaxed);
+        if slot.position.load(Relaxed) == position && (kept >> 32) as u32 == biome {
+            return f32::from_bits(kept as u32);
+        }
+        let value = sample();
+        slot.position.store(position, Relaxed);
+        let kept = u64::from(biome) << 32 | u64::from(value.to_bits());
+        slot.biome_and_value.store(kept, Relaxed);
+        value
+    }
+}
 impl BiomeTemperature {
     pub fn new(settings: BiomeTemperatureSettings) -> Self {
         // Empty until used: a decoration region makes one per biome, and
         // most biomes never ask for a temperature.
-        Self::with_limit(settings, VANILLA_TEMPERATURE_CACHE)
-    }
-    /// A generation worker's cache: [`GENERATION_TEMPERATURE_CACHE`] entries. Within one generator the
-    /// sea level never changes, so a value is a pure function of the position and the cache only saves
-    /// work; a worker keeps one per biome for good, which at vanilla's size held tens of MB.
-    pub fn for_generation(settings: BiomeTemperatureSettings) -> Self {
-        Self::with_limit(settings, GENERATION_TEMPERATURE_CACHE)
-    }
-    fn with_limit(settings: BiomeTemperatureSettings, limit: usize) -> Self {
         Self {
             settings,
             values: FxHashMap::default(),
             order: VecDeque::new(),
-            limit,
+            shared: None,
         }
+    }
+    /// A generation worker's biomes, which share one small table. Within one generator the sea level
+    /// never changes, so a value is a pure function of the biome and position and the cache only
+    /// saves work.
+    pub fn for_generation(biomes: &[BiomeTemperatureSettings]) -> Vec<Self> {
+        let table = Arc::new(GenerationTemperatures::new());
+        (0..)
+            .zip(biomes)
+            .map(|(biome, settings)| Self {
+                shared: Some((Arc::clone(&table), biome)),
+                ..Self::new(*settings)
+            })
+            .collect()
     }
     pub fn settings(&self) -> BiomeTemperatureSettings {
         self.settings
     }
     pub fn temperature(&mut self, position: BlockPos, sea_level: i32) -> f32 {
         let key = position.pack();
+        if let Some((table, biome)) = &self.shared {
+            return table.get(*biome, key, || {
+                self.settings.height_adjusted(position, sea_level)
+            });
+        }
         if let Some(value) = self
             .values
             .get(&key)
@@ -177,7 +227,7 @@ impl BiomeTemperature {
         let value = self.settings.height_adjusted(position, sea_level);
         // NaN is both the missing-value sentinel and a possible stored value.
         // Recomputing an existing NaN at capacity still evicts the oldest key.
-        if self.values.len() >= self.limit {
+        if self.values.len() >= VANILLA_TEMPERATURE_CACHE {
             let first = self.order.pop_front().expect("full cache has entries");
             self.values.remove(&first);
         }
@@ -228,18 +278,23 @@ pub fn biome_info_noise(x: f64, z: f64) -> f32 {
 mod tests {
     use super::*;
 
-    /// A generation worker's smaller cache answers what vanilla's does, position by position, whatever it
-    /// still holds: within one generator the value depends only on the position.
+    /// A generation worker's biomes answer what vanilla's caches do, position by position, whatever
+    /// their shared table still holds, and never with another biome's value.
     #[test]
     fn a_generation_cache_answers_as_vanillas() {
-        let settings = BiomeTemperatureSettings {
-            base_temperature: 0.2,
-            modifier: TemperatureModifier::Frozen,
+        let biome = |base_temperature, modifier| BiomeTemperatureSettings {
+            base_temperature,
+            modifier,
             has_precipitation: true,
             downfall: 0.5,
         };
-        let mut vanilla = BiomeTemperature::new(settings);
-        let mut small = BiomeTemperature::for_generation(settings);
+        let settings = [
+            biome(0.2, TemperatureModifier::Frozen),
+            biome(0.2, TemperatureModifier::None),
+            biome(-0.5, TemperatureModifier::None),
+        ];
+        let mut vanilla = settings.map(BiomeTemperature::new);
+        let mut shared = BiomeTemperature::for_generation(&settings);
         let mut seed = 0x9e37_79b9_u32;
         for _ in 0..20_000 {
             seed ^= seed << 13;
@@ -251,20 +306,46 @@ mod tests {
                 60 + (seed >> 8) as i32 % 60,
                 (seed >> 16) as i32 % 40 - 20,
             );
+            // Twice: computed, then from the table.
+            for _ in 0..2 {
+                for (shared, vanilla) in shared.iter_mut().zip(&mut vanilla) {
+                    assert_eq!(
+                        shared.temperature(at, 63).to_bits(),
+                        vanilla.temperature(at, 63).to_bits(),
+                        "{at:?}"
+                    );
+                }
+            }
+        }
+        for vanilla in &vanilla {
             assert_eq!(
-                small.temperature(at, 63).to_bits(),
-                vanilla.temperature(at, 63).to_bits(),
-                "{at:?}"
+                vanilla.cached_temperatures().len(),
+                VANILLA_TEMPERATURE_CACHE
             );
         }
-        assert_eq!(
-            small.cached_temperatures().len(),
-            GENERATION_TEMPERATURE_CACHE
-        );
-        assert_eq!(
-            vanilla.cached_temperatures().len(),
-            VANILLA_TEMPERATURE_CACHE
-        );
+    }
+
+    /// However many positions a generation worker asks for, its biomes keep no blocks of their own.
+    #[test]
+    fn a_generation_cache_keeps_one_table() {
+        let settings = BiomeTemperatureSettings {
+            base_temperature: 0.2,
+            modifier: TemperatureModifier::None,
+            has_precipitation: true,
+            downfall: 0.5,
+        };
+        let mut biomes = BiomeTemperature::for_generation(&[settings; 60]);
+        for (x, biome) in biomes.iter_mut().enumerate() {
+            for z in 0..2_000 {
+                biome.temperature(BlockPos::new(x as i32, 100, z), 63);
+            }
+        }
+        let first = &biomes[0].shared.as_ref().unwrap().0;
+        for biome in &biomes {
+            assert_eq!((biome.values.capacity(), biome.order.capacity()), (0, 0));
+            assert!(Arc::ptr_eq(&biome.shared.as_ref().unwrap().0, first));
+        }
+        assert_eq!(std::mem::size_of_val(&*first.0), 16 << 10);
     }
 
     #[test]

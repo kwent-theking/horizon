@@ -4081,11 +4081,7 @@ impl OverworldGenerator {
         GeneratorWorker {
             pipeline: self.pipeline.clone(),
             state: WorkerState {
-                temperatures: data
-                    .temperatures
-                    .iter()
-                    .map(|s| BiomeTemperature::for_generation(*s))
-                    .collect(),
+                temperatures: BiomeTemperature::for_generation(&data.temperatures),
                 terrain_context: SamplerContext::cached(),
                 biome_context: SamplerContext::cached(),
                 carver_context: SamplerContext::default(),
