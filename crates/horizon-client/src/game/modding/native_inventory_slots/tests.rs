@@ -267,10 +267,10 @@ impl PlaceProvider for LeakProvider {
 
 struct LeakSlot;
 impl InventorySlot for LeakSlot {
-    fn place(&self, _: &mut dyn ServerHost, player: PlayerRef) -> Option<(&'static str, u64)> {
+    fn place(&self, _: &mut dyn ServerHost, player: PlayerRef) -> Option<ModPlace> {
         LEAK_OPEN
             .get()
-            .then_some((LEAK_PROVIDER, player.uuid() as u64))
+            .then(|| ModPlace::new(LEAK_PROVIDER, player.uuid() as u64))
     }
     fn may_place(&self, _: &dyn Host, _: PlayerRef, _: &mod_api::ItemStack) -> bool {
         true
@@ -279,9 +279,9 @@ impl InventorySlot for LeakSlot {
 
 struct BackSlot;
 impl InventorySlot for BackSlot {
-    fn place(&self, _: &mut dyn ServerHost, player: PlayerRef) -> Option<(&'static str, u64)> {
+    fn place(&self, _: &mut dyn ServerHost, player: PlayerRef) -> Option<ModPlace> {
         // Unavailable for player UUID 456; resolved per-player for others.
-        (player.uuid() != 456).then_some((BACK_PROVIDER, player.uuid() as u64))
+        (player.uuid() != 456).then(|| ModPlace::new(BACK_PROVIDER, player.uuid() as u64))
     }
     fn provenance_place(&self, _: &mut dyn ServerHost, player: PlayerRef) -> Option<ItemPlace> {
         if WRONG_BACKING.get() {
@@ -297,8 +297,8 @@ impl InventorySlot for BackSlot {
 
 struct RedirectSlot;
 impl InventorySlot for RedirectSlot {
-    fn place(&self, _: &mut dyn ServerHost, player: PlayerRef) -> Option<(&'static str, u64)> {
-        Some((REDIRECT_PROVIDER, player.uuid() as u64))
+    fn place(&self, _: &mut dyn ServerHost, player: PlayerRef) -> Option<ModPlace> {
+        Some(ModPlace::new(REDIRECT_PROVIDER, player.uuid() as u64))
     }
     fn provenance_place(&self, _: &mut dyn ServerHost, player: PlayerRef) -> Option<ItemPlace> {
         Some(RedirectProvider::slot(player.uuid() as u64))
@@ -310,15 +310,17 @@ impl InventorySlot for RedirectSlot {
 
 struct DynamicSlot;
 impl InventorySlot for DynamicSlot {
-    fn place(&self, _: &mut dyn ServerHost, player: PlayerRef) -> Option<(&'static str, u64)> {
-        DYNAMIC_OPEN.get().then_some((
-            if DYNAMIC_KEY_OFFSET.get() == 0 {
-                BACK_PROVIDER
-            } else {
-                REDIRECT_PROVIDER
-            },
-            player.uuid() as u64,
-        ))
+    fn place(&self, _: &mut dyn ServerHost, player: PlayerRef) -> Option<ModPlace> {
+        DYNAMIC_OPEN.get().then(|| {
+            ModPlace::new(
+                if DYNAMIC_KEY_OFFSET.get() == 0 {
+                    BACK_PROVIDER
+                } else {
+                    REDIRECT_PROVIDER
+                },
+                player.uuid() as u64,
+            )
+        })
     }
     fn may_place(&self, _: &dyn Host, _: PlayerRef, _: &mod_api::ItemStack) -> bool {
         assert_ne!(PANIC_IN.get(), "may_place");
@@ -331,10 +333,10 @@ impl InventorySlot for OwnSlot {
     fn provenance_place(&self, host: &mut dyn ServerHost, player: PlayerRef) -> Option<ItemPlace> {
         OwnBackProvider::place(host, player.uuid() as u64)
     }
-    fn place(&self, _: &mut dyn ServerHost, player: PlayerRef) -> Option<(&'static str, u64)> {
+    fn place(&self, _: &mut dyn ServerHost, player: PlayerRef) -> Option<ModPlace> {
         OWN_OPEN
             .get()
-            .then_some((OWN_PROVIDER, player.uuid() as u64))
+            .then(|| ModPlace::new(OWN_PROVIDER, player.uuid() as u64))
     }
     fn may_place(&self, host: &dyn Host, _: PlayerRef, stack: &mod_api::ItemStack) -> bool {
         stack.item().id(host) == "minecraft:shulker_box"

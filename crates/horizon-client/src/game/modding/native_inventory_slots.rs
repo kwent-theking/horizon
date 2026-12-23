@@ -11,7 +11,7 @@ use horizon_protocol::{
     packets::{custom_payload::CustomPayload, play::Clientbound as C},
 };
 use mod_api::{
-    HostTransaction, InventorySlot, ItemPlace, MenuRef, PlayerRef, ServerHost,
+    HostTransaction, InventorySlot, ItemPlace, MenuRef, ModPlace, PlayerRef, ServerHost,
 };
 
 /// Internal slot index base for mod inventory slots (`2000..2064`, above `Creative::DISPLAY` and
@@ -144,7 +144,7 @@ impl Game<'_> {
         let mut resolved = Vec::with_capacity(defs.len());
         let mut bindings = Vec::with_capacity(defs.len());
         for (id, def) in defs {
-            let Some((provider, key)) = def.behavior.place(self, player) else {
+            let Some(ModPlace { provider, key, .. }) = def.behavior.place(self, player) else {
                 continue;
             };
             bindings.push((
@@ -326,7 +326,7 @@ impl Game<'_> {
             self.sync_guest_inventory_extra_slots(conn, true);
             return;
         };
-        let Some((provider, key)) = def.behavior.place(self, player) else {
+        let Some(ModPlace { provider, key, .. }) = def.behavior.place(self, player) else {
             self.sync_guest_inventory_extra_slots(conn, true);
             return;
         };
@@ -584,7 +584,7 @@ impl Game<'_> {
             return false;
         };
         for (id, def) in mod_api::__private::parts_installation::inventory_slots() {
-            let Some((provider, key)) = def.behavior.place(self, player) else {
+            let Some(ModPlace { provider, key, .. }) = def.behavior.place(self, player) else {
                 continue;
             };
             let backing = def.behavior.provenance_place(self, player);
