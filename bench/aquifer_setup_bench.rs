@@ -63,6 +63,7 @@ fn main() -> Result<(), Error> {
     let (mut repeated, mut scalar_unstable, mut bits_checked, mut bits_differ, mut scalar_bits_differ) = (0usize, 0usize, 0usize, 0usize, 0usize);
     for round in 0..=repeats {
         let mut t = [0f64; 5];
+//NEW         let levels = Arc::new(horizon_world::worldgen::aquifer::SurfaceLevels::default());
         for cx in 0..size {
             for cz in 0..size {
                 let (bx, bz) = (cx * 16 - 100, cz * 16 + 2000);
@@ -72,6 +73,7 @@ fn main() -> Result<(), Error> {
                 let clock = Instant::now();
                 let mut aquifer = NoiseBasedAquifer::new(AquiferSamplers::new(samplers.clone()), picker, random.clone(), Blocks, volume, &mut context)?;
                 t[0] += clock.elapsed().as_secs_f64();
+//NEW                 if std::env::var_os("ALONE").is_none() { aquifer = aquifer.with_shared_levels(levels.clone()); }
                 let clock = Instant::now();
                 let mut buffer = vec![0f32; volume.size()];
                 let limit = aquifer.air_above_y().unwrap_or(i32::MAX);

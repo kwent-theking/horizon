@@ -21,7 +21,7 @@ jobs:
             curl -fsSL --retry 4 "https://codeload.github.com/kwent-theking/horizon/tar.gz/$sha" | tar xz -C $side --strip-components=1
             cp ci/bench/*.rs $side/crates/horizon-world/examples/
           done
-          sed -i 's|^//NEW ||' new/crates/horizon-world/examples/biome_bake_bench.rs
+          sed -i 's|^//NEW ||' new/crates/horizon-world/examples/{biome_bake,aquifer_setup}_bench.rs
       - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec
         with: {toolchain: '1.100.1'}
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
@@ -35,7 +35,7 @@ jobs:
         run: |
           lscpu | grep -E 'Model name|^CPU\(s\)'
           python3 ci/bench/make_resources.py res
-          for round in 1 2; do
+          for round in 1 2 3 4; do
             order="old new"; [ $((round % 2)) = 0 ] && order="new old"
             for side in $order; do
               echo "== round $round $side"
@@ -57,7 +57,7 @@ jobs:
           curl -fsSL --retry 4 -o source.tar.gz "https://codeload.github.com/kwent-theking/horizon/tar.gz/$new"
           tar xzf source.tar.gz -C new --strip-components=1
           cp ci/bench/*.rs new/crates/horizon-world/examples/
-          sed -i 's|^//NEW ||' new/crates/horizon-world/examples/biome_bake_bench.rs
+          sed -i 's|^//NEW ||' new/crates/horizon-world/examples/{biome_bake,aquifer_setup}_bench.rs
           printf '\n#[global_allocator]\nstatic GAME_HEAP: horizon_threads::GameAllocator = horizon_threads::GAME_ALLOCATOR;\n' >> new/crates/horizon-world/examples/aquifer_setup_bench.rs
       - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec
         with: {toolchain: '1.100.1'}
