@@ -107,8 +107,13 @@ impl Game<'_> {
         // this window playing it too would double it.
         // The host's own copy is on the Players source too, as the packet is.
         if address != horizon_client::lan::conn::MEMORY_ADDRESS {
-            self.audio
-                .play_unshared_on(SoundSource::Players as usize, sound, Some(at), volume, pitch);
+            self.audio.play_unshared_on(
+                SoundSource::Players as usize,
+                sound,
+                Some(at),
+                volume,
+                pitch,
+            );
         }
         self.send_level_sound(
             LevelSound::new(sound, at, volume, pitch).in_source(SoundSource::Players),
@@ -196,6 +201,7 @@ impl Game<'_> {
                 // The food tick above runs after this tick's shoulder poll:
                 // its starvation hurt recorded the removal for this drain.
                 game.remove_pending_shoulder_entities();
+                game.wake_hurt_sleeper();
                 game.record_combat(&events);
             });
             if loaded && let Some(host) = self.lan.as_mut() {
@@ -546,6 +552,7 @@ impl Game<'_> {
             // shoulder poll: a starvation or wall hurt recorded the removal
             // on the body for this drain, the same tick it landed in.
             game.remove_pending_shoulder_entities();
+            game.wake_hurt_sleeper();
             // LivingEntity.aiStep's pushEntities, after travel: the cramming damage (#20869).
             game.player_cramming();
             // Player.aiStep's entity contacts run with the player's body,

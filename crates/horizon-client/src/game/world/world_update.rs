@@ -302,6 +302,7 @@ impl Game<'_> {
             self.prepare_lod();
         }
         self.apply_handoff_lod_edits();
+        self.swap_repacked_sections();
         let (uploads, unloaded) = self.advance_chunk_streaming();
         self.finish_loaded_chunks();
         self.mesh_viewed_levels();
@@ -373,6 +374,21 @@ impl Game<'_> {
             }
         }
     }
+    /// The integrated handoff: the sections the single-player server packed or unpacked,
+    /// taken where this window holds the ones they replaced (`terrain_tiers`).
+    fn swap_repacked_sections(&mut self) {
+        // As above: only the owner has the integrated server.
+        if self.integrated.is_none() || self.remote.is_none() {
+            return;
+        }
+        // Not waited for: the server's sweep holds it while it packs.
+        if let Ok(mut swaps) = horizon_client::lan::handoff::SWAPS.try_lock() {
+            let dirty = self.streaming.mesh.then_some(&self.world.dirty_sections);
+            horizon_client::spans::time("swap_sections", || {
+                swaps.apply(&mut [(&mut self.world.chunks, dirty)])
+            });
+        }
+    }
     /// The chunk lifecycle: one streaming plan and commit. Generation,
     /// decoration, lighting and proto saves are the server's (a remote
     /// client's streamer generates nothing and unloads only what the server
@@ -414,6 +430,10 @@ impl Game<'_> {
         self.streaming
             .extra
             .extend(waiting.into_iter().map(|chunk| (chunk, 0)));
+        // A region's: kept, not taken, as the server's game asks for them between this region's ticks.
+        self.streaming
+            .extra
+            .extend(self.regions.join_load.iter().map(|&chunk| (chunk, 0)));
         self.streaming.hold_unknown_tickets();
         self.streaming.upload_backlog = self.pending_uploads.len();
         let result = self.commit_chunk_streaming();

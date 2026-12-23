@@ -1393,6 +1393,8 @@ impl Game<'_> {
                 p.shoulder_removal_pending = false;
             }
         }
+        // Up before the push: getting up stops the player where they stand.
+        self.wake_hurt_sleeper();
         if !spectator {
             let mut push = [dir[0] * power, dir[1] * power, dir[2] * power];
             self.native_explosion_knockback(self.dim.id(), center, blocks, None, &mut push);
@@ -2535,7 +2537,7 @@ impl Game<'_> {
                 self.spawn_orbs(pos.map(|v| f64::from(v) + 0.5), xp);
             }
         }
-        let before = (drops && super::storage::is_shulker_box(&name))
+        let before = (drops && self.res.behaviours().is_shulker_box(state))
             .then(|| self.provenance_block_departure(pos))
             .flatten();
         if drops {
@@ -2599,6 +2601,10 @@ impl Game<'_> {
                     .blocks
                     .push(ExplosionBlockDrops { pos, state, pieces });
             }
+        }
+        // A mod's box that dropped nothing to carry them spills its contents.
+        for stack in self.pending.take_leftover(pos, &name) {
+            self.pop_resource(pos, stack);
         }
         self.pending.clear(pos);
         self.notify_block_exploded(pos, state, explosion);
@@ -3983,7 +3989,9 @@ mod shulker_lock_drop_tests {
             (7, 3, "chest", true, "command"),
             (7, 11, "crafter", true, "command"),
         ] {
-            let shulker = kind.ends_with("shulker_box");
+            // The fixture's own list of shulker boxes: the expectation is the test's,
+            // not the code's under test.
+            let shulker = matches!(kind, "shulker_box" | "red_shulker_box");
             let mut fields = Vec::new();
             if shulker {
                 fields.push("CustomName:\"Box\"");
