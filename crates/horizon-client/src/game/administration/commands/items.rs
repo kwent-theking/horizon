@@ -520,12 +520,7 @@ impl Game<'_> {
                 .find(|e| e.id == *id)
                 .map(|e| e.stack.clone())
                 .filter(|s| &*s.item != "minecraft:air" && s.count > 0),
-            Slot::Dragon(id, i) => self
-                .dragon
-                .get(*id)?
-                .equipment
-                .get(*i)
-                .cloned(),
+            Slot::Dragon(id, i) => self.dragon.get(*id)?.equipment.get(*i).cloned(),
             Slot::Frame(id) => self.item_frames.iter().find(|f| f.id == *id)?.item.clone(),
             Slot::Cart(id, i) => self
                 .edit_cart_slots(*id, |slots| slots.get(*i).cloned().flatten())

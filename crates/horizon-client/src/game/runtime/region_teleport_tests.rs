@@ -979,7 +979,9 @@ fn bots_exploring_in_separate_regions_load_their_terrain_without_landing() {
         until(&mut game, "the terrain around the bots", 120, |g| {
             still += 1;
             still > 100
-                && bots.iter().all(|b| b.has_terrain_at(find(g, b.name).unwrap().position))
+                && bots
+                    .iter()
+                    .all(|b| b.has_terrain_at(find(g, b.name).unwrap().position))
         });
         // A third player joins at the world spawn, where no region is any more: a region is made there, and its
         // streamer loads the spawn's chunks.
@@ -3274,9 +3276,7 @@ fn the_dragon_fight_runs_in_the_region_that_holds_the_island_with_no_landing() {
         });
         assert_eq!(killed, Some(true));
         until(&mut game, "the fight won in Bravo's region", 120, |g| {
-            in_region(g, "Bravo", |w| {
-                w.fight.killed && w.dragon.is_none()
-            }) == Some(true)
+            in_region(g, "Bravo", |w| w.fight.killed && w.dragon.is_none()) == Some(true)
         });
         until(&mut game, "the dragon's bar gone from Bravo", 60, |_| {
             bots[1].seen.lock().unwrap().bars.iter().any(|b| {

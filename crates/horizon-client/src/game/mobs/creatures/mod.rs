@@ -5864,8 +5864,7 @@ impl Game<'_> {
                 let chunk = Self::chunk_of(projectiles[i].position);
                 let chunk_before = pearl_chunk_before.unwrap_or(chunk);
                 let timer = projectiles.update(i, |pearl| {
-                    pearl.ender_pearl_ticket_timer =
-                        pearl.ender_pearl_ticket_timer.wrapping_sub(1);
+                    pearl.ender_pearl_ticket_timer = pearl.ender_pearl_ticket_timer.wrapping_sub(1);
                     pearl.ender_pearl_ticket_timer
                 });
                 (timer <= 0 || chunk_before != chunk).then_some(chunk)

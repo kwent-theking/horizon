@@ -789,10 +789,7 @@ impl Game<'_> {
                 .eyes_tracked()
                 .find(|e| e.0 == id)
                 .map(|(_, [x, y, z], _, _)| Vec3::new(x, y, z)),
-            "minecraft:ender_dragon" => self
-                .dragon
-                .get(id)
-                .map(|d| d.position),
+            "minecraft:ender_dragon" => self.dragon.get(id).map(|d| d.position),
             _ => self
                 .potions
                 .thrown
