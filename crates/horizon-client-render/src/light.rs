@@ -465,11 +465,11 @@ impl SectionScratch {
 /// thread kept that much on every generation worker for good.
 static SCRATCH_POOL: std::sync::Mutex<Vec<LightScratch>> = std::sync::Mutex::new(Vec::new());
 
-/// How many scratches the pool keeps: one per worker thread (at least 4), so a chunk-load burst
-/// that lights on every streaming worker at once reuses them instead of building and freeing a
-/// scratch per job. `worker_count` is read once and cached.
+/// How many scratches the pool keeps: one per two worker threads (at least 4), so chunk-load
+/// bursts reuse them instead of building and freeing a scratch per job. The streaming workers
+/// spend most of their time on other jobs. `worker_count` is read once and cached.
 fn kept_scratch() -> usize {
-    horizon_threads::worker_count().max(4)
+    horizon_threads::worker_count().div_ceil(2).max(4)
 }
 
 /// A scratch from the pool, or a new one.
@@ -492,7 +492,7 @@ fn give_scratch(scratch: LightScratch) {
 }
 
 /// Frees the pooled scratch, once the streaming workers have had nothing to
-/// do for a while (`jobs::Source::all_idle`): a full pool is about 36 MiB on
+/// do for a while (`jobs::Source::all_idle`): a full pool is about 18 MiB on
 /// twelve threads, and a loaded view lights nothing new until the player
 /// moves on. The next job builds one again.
 pub fn release_scratch() {
