@@ -567,6 +567,60 @@ fn fused_terrain_matches_a_per_block_walk_around_cave_biomes() {
     }
 }
 
+/// Floor, ceiling and water conditions right below a run filled without them,
+/// in a cave biome the rule names only under a `Not`; every other chunk has no
+/// such biome near and must not share its rule with those that do.
+#[test]
+fn fused_terrain_carries_the_run_into_cave_biomes() {
+    let not = |inner| MaterialCondition::Not(Box::new(inner));
+    let cave = MaterialCondition::Biome(vec!["minecraft:cave".into()]);
+    let ceiling = MaterialCondition::StoneDepth {
+        offset: 1,
+        add_surface_depth: false,
+        secondary_depth_range: 0,
+        ceiling: true,
+    };
+    let shallow = MaterialCondition::Water {
+        offset: -6,
+        surface_depth_multiplier: 0,
+        add_stone_depth: false,
+    };
+    let outside = MaterialRule::Sequence(vec![
+        condition(
+            gradient("minecraft:deep", -24, -16),
+            MaterialRule::Block(DIRT),
+        ),
+        MaterialRule::Block(STONE),
+    ]);
+    // Only a cave biome gets past the second child.
+    let rule = MaterialRule::Sequence(vec![
+        condition(
+            MaterialCondition::AbovePreliminarySurface,
+            condition(stone_depth(0, true, 0), MaterialRule::Block(DIRT)),
+        ),
+        condition(not(cave), outside),
+        condition(stone_depth(3, false, 0), MaterialRule::Block(GRASS)),
+        condition(ceiling, MaterialRule::Block(MYCELIUM)),
+        condition(not(shallow), MaterialRule::Block(ORE)),
+        MaterialRule::Block(STONE),
+    ]);
+    let registry = registry();
+    let mut shared = None;
+    for seed in 0..6 {
+        let spans = Arc::new(AtomicUsize::new(0));
+        let mut case = Case::new(seed * 64, "minecraft:plains", &registry);
+        let has_caves = seed % 2 == 1;
+        case.caves = has_caves.then(|| Arc::clone(&spans));
+        let fused = case.fused(&rule, &mut shared);
+        assert_eq!(spans.load(Ordering::Relaxed) > 0, has_caves, "{seed}");
+        let expected = case.per_block(rule.clone());
+        for state in [GRASS, MYCELIUM, ORE] {
+            assert_eq!(count(&expected, state) > 0, has_caves, "{seed} {state:?}");
+        }
+        assert_same(&fused, &expected);
+    }
+}
+
 /// Rules whose floor depths read the surface depth and the secondary noise,
 /// start above the run or lie outside the surface condition, mixed with
 /// ceilings and steep columns; and one whose last block is dirt, which is asked
