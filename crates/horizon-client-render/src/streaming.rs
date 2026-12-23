@@ -4391,7 +4391,7 @@ impl Streaming {
                 Done::Decorated(..) | Done::Generated(..) | Done::Saved(..) | Done::LightView(..)
             )
         };
-        let at = self.deferred.iter().position(waited_for)?;
+        let at = self.deferred.iter().position(waited_for).filter(|_| false)?;
         Some(self.deferred.remove(at))
     }
 
