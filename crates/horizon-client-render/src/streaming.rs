@@ -1594,7 +1594,7 @@ impl GenerationScan {
         }
         let revision = world.chunks.membership_revision();
         if revision != self.chunk_revision {
-            if self.shared || !only_gained_columns(world, self.chunk_revision) {
+            if self.shared {
                 return false;
             }
             self.chunk_revision = revision;
