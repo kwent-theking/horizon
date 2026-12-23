@@ -2374,6 +2374,10 @@ const GIVE_BACK_AFTER: [Duration; 2] = [Duration::from_secs(5), Duration::from_s
 /// without this a server that was never empty kept their pages until a restart. Horizon's own.
 const RELEASE_WHILE_BUSY: Duration = Duration::from_secs(300);
 
+/// [`RELEASE_WHILE_BUSY`] while a `/pregen` task is left, which moves far more chunks between the
+/// workers and the server thread than players do.
+const RELEASE_WHILE_PREGENERATING: Duration = Duration::from_secs(10);
+
 /// The passes of [`GIVE_BACK_AFTER`] due at `now` and not yet run: nobody on since `empty_since`
 /// (None while someone is), `given_back` passes run since.
 fn give_back_due(empty_since: Option<Instant>, given_back: usize, now: Instant) -> bool {
@@ -2382,6 +2386,23 @@ fn give_back_due(empty_since: Option<Instant>, given_back: usize, now: Instant) 
             .get(given_back)
             .is_some_and(|after| now.duration_since(since) >= *after)
     })
+}
+
+/// Whether a pass of [`GIVE_BACK_AFTER`] is due at `now`. While the server is `busy` (a player on,
+/// or a `/pregen` task, whose chunks still ask for the structure starts the last pass drops) none
+/// is, and the wait starts over.
+fn empty_pass_due(
+    empty_since: &mut Option<Instant>,
+    given_back: &mut usize,
+    busy: bool,
+    now: Instant,
+) -> bool {
+    if busy {
+        *empty_since = None;
+        *given_back = 0;
+        return false;
+    }
+    give_back_due(Some(*empty_since.get_or_insert(now)), *given_back, now)
 }
 
 /// `MinecraftServer.tickServer`'s pause-when-empty count. `pause_after` is its
@@ -3498,20 +3519,21 @@ impl Game<'_> {
     /// server sits near what it took at the start rather than at its busiest.
     /// The last pass also drops the structure starts the generators keep: nobody is near them,
     /// and the starts of every chunk players had visited since the start stayed otherwise.
-    /// While players are on, the threads give back what their heaps hold free every
-    /// [`RELEASE_WHILE_BUSY`].
+    /// While players are on or a `/pregen` task is left, the threads give back what their heaps
+    /// hold free every [`RELEASE_WHILE_BUSY`] or [`RELEASE_WHILE_PREGENERATING`].
     fn give_memory_back_when_empty(&self, state: &mut ServerState, players: usize, now: Instant) {
-        if players > 0 {
-            state.empty_since = None;
-            state.given_back = 0;
-            if now.duration_since(state.released_at) >= RELEASE_WHILE_BUSY {
+        let pregenerating = self.pregen_level().is_some();
+        let busy = players > 0 || pregenerating;
+        if !empty_pass_due(&mut state.empty_since, &mut state.given_back, busy, now) {
+            let every = if pregenerating {
+                RELEASE_WHILE_PREGENERATING
+            } else {
+                RELEASE_WHILE_BUSY
+            };
+            if busy && now.duration_since(state.released_at) >= every {
                 state.released_at = now;
                 horizon_threads::release_everywhere();
             }
-            return;
-        }
-        let since = *state.empty_since.get_or_insert(now);
-        if !give_back_due(Some(since), state.given_back, now) {
             return;
         }
         state.given_back += 1;
@@ -5499,6 +5521,30 @@ mod tests {
         assert!(due(1, 30));
         assert!(!due(2, 3600));
         assert!(!super::give_back_due(None, 0, at(3600)));
+    }
+
+    /// A `/pregen` task on an empty server: no pass runs under it, however long it takes, and both
+    /// run once it is over.
+    #[test]
+    fn a_pregeneration_puts_off_giving_memory_back() {
+        use std::time::{Duration, Instant};
+        let start = Instant::now();
+        let (mut since, mut given_back) = (None, 0);
+        let mut due = |busy, s| {
+            let now = start + Duration::from_secs(s);
+            let due = super::empty_pass_due(&mut since, &mut given_back, busy, now);
+            given_back += usize::from(due);
+            due
+        };
+        assert!(!due(false, 0));
+        assert!(due(false, 5));
+        for s in 6..600 {
+            assert!(!due(true, s), "second {s}");
+        }
+        assert!(!due(false, 600));
+        assert!(due(false, 605));
+        assert!(due(false, 630));
+        assert!(!due(false, 4000));
     }
 
     /// A `panic!("literal")` carries a `&str`, a formatted one a `String`; anything else is
