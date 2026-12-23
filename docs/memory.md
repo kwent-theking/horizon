@@ -106,7 +106,7 @@ The census is for measuring: it is off in players' builds, and `heap_by_tag_mb` 
 
 ### Who keeps part-filled pages: `horizon-ctl memory pages`
 
-mimalloc gives a page back only once no block in it is live, so the memory it has committed can be far more than the live bytes. In an `alloc-census` build a dedicated server answers `horizon-ctl memory pages` with `classes`, one `[block bytes, pages, reserved MB, touched MB, used MB, live MB]` row for each block size (used is more than live by the blocks another thread freed that the page's own thread has not taken back yet), and `tags`, one `[tag, live blocks, used MB, free MB]` row for each census tag. The last number is the free memory in the pages the tag's blocks keep, shared alike among the live blocks of a page. `by_class` has the same for each block size apart, the 80 rows that keep most. Sizes include the census' headers.
+mimalloc gives a page back only once no block in it is live, so the memory it has committed can be far more than the live bytes. In an `alloc-census` build a dedicated server answers `horizon-ctl memory pages` with `classes`, one `[block bytes, pages, reserved MB, touched MB, used MB, live MB]` row for each block size (used is more than live by the blocks another thread freed that the page's own thread has not taken back yet), and `tags`, one `[tag, live blocks, used MB, free MB]` row for each census tag. The last number is the free memory in the pages the tag's blocks keep, shared alike among the live blocks of a page. `by_class` has the same for each block size apart, the 80 rows that take most, used and free together. Sizes include the census' headers.
 
 Ask only while the server is idle: the walk reads every page, and a page given back meanwhile would crash the server.
 

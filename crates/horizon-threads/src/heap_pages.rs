@@ -49,7 +49,7 @@ pub struct Report {
     pub classes: Vec<SizeClass>,
     /// The tags that keep most free memory first.
     pub tags: Vec<TagPages>,
-    /// The same for each block size apart: what keeps the pages of that size.
+    /// The same for each block size apart, those that take most with what they keep first.
     pub by_class: Vec<(usize, TagPages)>,
 }
 
@@ -137,7 +137,8 @@ fn add_up(pages: &[Page], tag_at: impl Fn(usize) -> Option<u32>) -> Report {
             (block, TagPages { name, ..row })
         })
         .collect();
-    by_class.sort_by(|a, b| b.1.kept_free.total_cmp(&a.1.kept_free));
+    let holds = |row: &TagPages| row.used as f64 + row.kept_free;
+    by_class.sort_by(|a, b| holds(&b.1).total_cmp(&holds(&a.1)));
     tags.retain(|tag| tag.blocks > 0);
     tags.sort_by(|a, b| b.kept_free.total_cmp(&a.kept_free));
     Report {

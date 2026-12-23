@@ -414,7 +414,7 @@ fn unattributed(resident: Option<u64>, named: usize) -> Option<f64> {
 /// How full the allocator's pages are, in a build with the `alloc-census` feature, otherwise null:
 /// `classes` as `[block bytes, pages, reserved MB, touched MB, used MB, live MB]`, `tags` as
 /// `[name, blocks, used MB, free MB in the pages they keep]`, `by_class` as the block's bytes
-/// followed by the same, for the 80 rows that keep most. For an idle server only (`horizon_threads::heap_pages`).
+/// followed by the same, for the 80 rows that take most. For an idle server only (`horizon_threads::heap_pages`).
 pub(super) fn heap_pages() -> Value {
     if !horizon_threads::HEAP_CENSUS {
         return Value::Null;
