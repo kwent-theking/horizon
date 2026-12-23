@@ -92,6 +92,12 @@ pub trait MaterialSurfaceQueries {
     fn biome_index(&self, _name: &str) -> Option<Option<u32>> {
         None
     }
+    /// Looks down `position`'s column, to `low` at most: whether none of the
+    /// biomes in the bitset `ids` (`biome_index`) is that of any block from
+    /// `position` down to the returned y. `false` when one of them may be.
+    fn biomes_absent(&mut self, _position: BlockPos, _low: i32, _ids: &[u64]) -> (bool, i32) {
+        (false, i32::MIN)
+    }
     fn melts_frozen_ocean(
         &mut self,
         _biome: &str,
@@ -159,6 +165,9 @@ impl<T: MaterialSurfaceQueries + ?Sized> MaterialSurfaceQueries for &mut T {
     }
     fn biome_index(&self, name: &str) -> Option<Option<u32>> {
         (**self).biome_index(name)
+    }
+    fn biomes_absent(&mut self, position: BlockPos, low: i32, ids: &[u64]) -> (bool, i32) {
+        (**self).biomes_absent(position, low, ids)
     }
     fn cold_enough_to_snow(
         &mut self,
@@ -414,14 +423,16 @@ enum Kind<R: RandomSource> {
 }
 /// What a specialised rule may assume about every position it is applied to
 /// (`CompiledRule::specialize`): its y lies in `low..=high`, whether it is at or
-/// above the column's preliminary surface level, when known, and whether it is
-/// known to be deeper into its solid run than every floor `StoneDepth` reaches.
+/// above the column's preliminary surface level, when known, whether it is
+/// known to be deeper into its solid run than every floor `StoneDepth` reaches,
+/// and whether its biome is known to be none a numbered biome condition names.
 #[derive(Clone, Copy, Debug)]
 pub struct Facts {
     pub low: i32,
     pub high: i32,
     pub above_surface: Option<bool>,
     pub below_floors: bool,
+    pub biomes_absent: bool,
 }
 impl<R: RandomSource> Clone for Kind<R>
 where
@@ -525,6 +536,7 @@ impl<R: RandomSource> Compiled<R> {
         match &self.kind {
             Kind::Constant(value) => Some(*value),
             Kind::Simple(MaterialCondition::AbovePreliminarySurface) => facts.above_surface,
+            Kind::BiomeIds(_) if facts.biomes_absent => Some(false),
             Kind::Simple(MaterialCondition::StoneDepth { ceiling: false, .. })
                 if facts.below_floors =>
             {
@@ -568,6 +580,21 @@ impl<R: RandomSource> Compiled<R> {
                 }
             }
             Kind::Not(child) => child.inputs(starts, surface, floors),
+            _ => {}
+        }
+    }
+    /// Adds the numbered biomes this condition names to the bitset `ids`.
+    fn named_biomes(&self, ids: &mut Vec<u64>) {
+        match &self.kind {
+            Kind::BiomeIds(bits) => {
+                if ids.len() < bits.len() {
+                    ids.resize(bits.len(), 0);
+                }
+                for (id, bit) in ids.iter_mut().zip(bits.iter()) {
+                    *id |= bit;
+                }
+            }
+            Kind::Not(child) => child.named_biomes(ids),
             _ => {}
         }
     }

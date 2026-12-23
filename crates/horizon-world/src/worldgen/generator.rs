@@ -2310,6 +2310,41 @@ impl UniformSurfaceBiomes {
             SurfaceCell::Unknown | SurfaceCell::Lookup => None,
         }
     }
+    /// `MaterialSurfaceQueries::biomes_absent`, a cell at a time: a block has
+    /// the biome of one of its cell's corners.
+    fn absent(
+        &mut self,
+        region: &impl BiomeGrid,
+        p: BlockPos,
+        low: i32,
+        ids: &[u64],
+    ) -> (bool, i32) {
+        let named = |id: BiomeId| {
+            ids.get(id.0 as usize / 64)
+                .is_some_and(|word| word >> (id.0 % 64) & 1 == 1)
+        };
+        let mut base = [p.x, p.y, p.z].map(|v| v.wrapping_sub(2) >> 2);
+        let mut absent_to = None;
+        loop {
+            let absent = match self.cell(region, base) {
+                SurfaceCell::Uniform(id) => !named(id),
+                SurfaceCell::Mixed(index) => {
+                    let corners = &self.mixed[index as usize].biomes;
+                    !corners.iter().any(|&id| named(id))
+                }
+                SurfaceCell::Unknown | SurfaceCell::Lookup => false,
+            };
+            let cell_low = base[1].saturating_mul(4).saturating_add(2);
+            if !absent {
+                return (absent_to.is_some(), absent_to.unwrap_or(cell_low));
+            }
+            if cell_low <= low {
+                return (true, cell_low);
+            }
+            absent_to = Some(cell_low);
+            base[1] -= 1;
+        }
+    }
     fn cell(&mut self, region: &impl BiomeGrid, base: [i32; 3]) -> SurfaceCell {
         let d: [i32; 3] = std::array::from_fn(|i| base[i].wrapping_sub(self.origin[i]));
         if !(0..5).contains(&d[0]) || !(0..self.height).contains(&d[1]) || !(0..5).contains(&d[2]) {
@@ -2422,6 +2457,12 @@ impl<R: RandomSource> MaterialSurfaceQueries for SurfaceQueries<'_, '_, R> {
     }
     fn biome_index(&self, name: &str) -> Option<Option<u32>> {
         Some(self.pipeline.data.biome_id(name).map(|id| id.0))
+    }
+    fn biomes_absent(&mut self, p: BlockPos, low: i32, ids: &[u64]) -> (bool, i32) {
+        match (&self.biome, self.uniform_biomes.as_deref_mut()) {
+            (Biomes::Region(region), Some(cache)) => cache.absent(*region, p, low, ids),
+            _ => (false, i32::MIN),
+        }
     }
     fn biome_id(&mut self, p: BlockPos) -> Result<Option<u32>, MaterialRuleError> {
         let data = &self.pipeline.data;
@@ -4971,6 +5012,69 @@ mod tests {
             }
         }
         assert!(successes > 0 && failures > 0);
+    }
+
+    /// Whatever `absent` says of a span holds for each of its blocks, and it
+    /// spans several cells, also where a cell's corners differ.
+    #[test]
+    fn absent_biomes_are_the_biome_of_no_block_of_the_span() {
+        use super::super::biome_chunk::BiomeChunk;
+        use std::convert::Infallible;
+
+        let pos = ChunkPos::new(-17, 23);
+        let mut chunks = Vec::new();
+        for dz in -1..=1 {
+            for dx in -1..=1 {
+                let at = ChunkPos::new(pos.x + dx, pos.z + dz);
+                let mut chunk = BiomeChunk::new(at, -64, 128, BiomeId(0)).unwrap();
+                chunk
+                    .fill(-64, 63, |[x, y, z]| {
+                        let cave = y < 6 && (x + z + y.div_euclid(5)).rem_euclid(4) == 0;
+                        let surface = (x + z).rem_euclid(3) as u32;
+                        Ok::<_, Infallible>(BiomeId(if cave { 70 } else { surface }))
+                    })
+                    .unwrap();
+                chunks.push(chunk);
+            }
+        }
+        let region = BiomeRegion::new(chunks, 42).unwrap();
+        let mut cache = UniformSurfaceBiomes::new(pos, -64, 128);
+        let (mut long, mut mixed, mut present) = (0, 0, 0);
+        for ids in [&[0, 1 << 6][..], &[0b10], &[]] {
+            let named = |id: BiomeId| {
+                let word = ids.get(id.0 as usize / 64).copied().unwrap_or(0u64);
+                word >> (id.0 % 64) & 1 == 1
+            };
+            for x in pos.x * 16..pos.x * 16 + 16 {
+                for z in pos.z * 16..pos.z * 16 + 16 {
+                    for y in -70..70 {
+                        let low = if y % 2 == 0 { i32::MIN } else { y - 9 };
+                        let p = BlockPos::new(x, y, z);
+                        let (absent, to) = cache.absent(&region, p, low, ids);
+                        assert!(to <= y);
+                        if !absent {
+                            present += 1;
+                            continue;
+                        }
+                        assert!(to >= -70, "the span leaves the cached cells");
+                        let biomes: Vec<_> = (to..=y)
+                            .map(|y| *region.biome(BlockPos::new(x, y, z)).unwrap())
+                            .collect();
+                        assert!(!biomes.iter().any(|&id| named(id)), "{p:?} to {to}");
+                        long += usize::from(y - to > 8);
+                        mixed += usize::from(biomes.iter().any(|id| *id != biomes[0]));
+                    }
+                }
+            }
+        }
+        assert!(long > 0 && mixed > 0 && present > 0);
+
+        // Corners that cannot be read prove nothing.
+        let lone =
+            BiomeRegion::new(vec![BiomeChunk::new(pos, 0, 16, BiomeId(7)).unwrap()], -1).unwrap();
+        let mut cache = UniformSurfaceBiomes::new(pos, 0, 16);
+        let edge = BlockPos::new(pos.x * 16, 7, pos.z * 16);
+        assert!(!cache.absent(&lone, edge, 0, &[1]).0);
     }
 
     /// `SurfaceBiomeRegion::new` rejects neighbor chunks whose `(min_y, height)`

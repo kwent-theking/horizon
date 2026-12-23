@@ -317,6 +317,21 @@ impl<R: RandomSource> CompiledRule<R> {
             _ => {}
         }
     }
+    /// Adds the numbered biomes this rule's conditions name to the bitset `ids`.
+    fn named_biomes(&self, ids: &mut Vec<u64>) {
+        match self {
+            Self::Condition { condition, rule } => {
+                condition.named_biomes(ids);
+                rule.named_biomes(ids);
+            }
+            Self::Sequence(children) => {
+                for child in children {
+                    child.named_biomes(ids);
+                }
+            }
+            Self::Empty | Self::Block(_) | Self::OreVein { .. } | Self::Bandlands => {}
+        }
+    }
 }
 impl<R: RandomSource> CompiledRule<R>
 where
@@ -538,10 +553,19 @@ pub struct SurfaceVariants {
     floors: Box<[DepthRange]>,
     /// The run fills the variants' `BandRule::Fill` refer to.
     fills: Vec<SurfaceFill>,
+    /// By rule index, the run fill a variant is where no biome it names is.
+    biome_fills: Vec<BiomeFill>,
     /// Retained budget units across `base` and every materialized band variant
     /// (AST nodes plus owned biome-mask / biome-name storage).
     retained_units: usize,
     pub surface: bool,
+}
+/// The run fill a band's rule comes down to away from the biomes it names: one
+/// cave biome near a chunk otherwise has every deep block ask for its biome.
+enum BiomeFill {
+    Unknown,
+    Never,
+    Without { named: Box<[u64]>, fill: BandRule },
 }
 /// One band's specialised rule, as `build_surface_shared` applies it.
 #[derive(Clone, Copy, Debug)]
@@ -595,6 +619,7 @@ impl SurfaceVariants {
             rules: vec![None; (starts.len() + 1) * sides].into_boxed_slice(),
             floors: floors.into_boxed_slice(),
             fills: Vec::new(),
+            biome_fills: Vec::new(),
             starts,
             retained_units: rule.retained_cost(),
             surface,
@@ -609,6 +634,7 @@ impl SurfaceVariants {
             .saturating_add(self.rules.len())
             .saturating_add(self.floors.len())
             .saturating_add(self.fills.len())
+            .saturating_add(self.biome_fills.len())
             .saturating_add(key_words)
     }
     /// The band holding `y`.
@@ -703,8 +729,19 @@ where
             high,
             above_surface: variants.surface.then_some(above),
             below_floors,
+            biomes_absent: false,
         };
-        let rule = match self.rules[variants.base].specialize(facts) {
+        let rule = self.rules[variants.base].specialize(facts);
+        let rule = self.push_variant(variants, rule);
+        variants.rules[slot] = Some(rule);
+        rule
+    }
+    fn push_variant(
+        &mut self,
+        variants: &mut SurfaceVariants,
+        rule: CompiledRule<R>,
+    ) -> Option<BandRule> {
+        match rule {
             CompiledRule::Empty => None,
             rule => {
                 variants.retained_units =
@@ -720,9 +757,36 @@ where
                     None => BandRule::Rule(index),
                 })
             }
-        };
-        variants.rules[slot] = Some(rule);
-        rule
+        }
+    }
+    #[cold]
+    fn make_biome_fill(&mut self, variants: &mut SurfaceVariants, index: usize) -> BiomeFill {
+        let mut named = Vec::new();
+        self.rules[index].named_biomes(&mut named);
+        if named.is_empty() {
+            return BiomeFill::Never;
+        }
+        // The variant already holds what its band decides.
+        let without = self.rules[index].specialize(Facts {
+            low: i32::MIN,
+            high: i32::MAX,
+            above_surface: None,
+            below_floors: false,
+            biomes_absent: true,
+        });
+        if without.fill().is_none() {
+            return BiomeFill::Never;
+        }
+        match self.push_variant(variants, without) {
+            Some(fill) => {
+                variants.retained_units = variants.retained_units.saturating_add(named.len());
+                BiomeFill::Without {
+                    named: named.into_boxed_slice(),
+                    fill,
+                }
+            }
+            None => BiomeFill::Never,
+        }
     }
     /// A descending column can use this rule down to the returned inclusive
     /// Y. Keep the general rule until it actually asks for the preliminary
@@ -749,6 +813,24 @@ where
         } else {
             self.surface_variant(variants, band, above)
         };
+        // Among the floors the rule has more to ask than the biome.
+        if let Some(BandRule::Rule(index)) = rule
+            && (!above || below_floors)
+        {
+            if variants.biome_fills.len() <= index {
+                variants
+                    .biome_fills
+                    .resize_with(index + 1, || BiomeFill::Unknown);
+            }
+            if matches!(variants.biome_fills[index], BiomeFill::Unknown) {
+                variants.biome_fills[index] = self.make_biome_fill(variants, index);
+            }
+            if let BiomeFill::Without { named, fill } = &variants.biome_fills[index] {
+                let position = BlockPos::new(self.context.position.x, y, self.context.position.z);
+                let (absent, to) = self.context.surface.biomes_absent(position, low, named);
+                return (low.max(to), if absent { Some(*fill) } else { rule });
+            }
+        }
         (low, rule)
     }
     /// Whether every ore vein of `fill` places nothing at `position`: each

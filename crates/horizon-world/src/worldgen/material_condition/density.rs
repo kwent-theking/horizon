@@ -375,6 +375,9 @@ impl<S: MaterialSurfaceQueries> MaterialSurfaceQueries for MaterialDensitySource
     fn biome_index(&self, name: &str) -> Option<Option<u32>> {
         self.surface.biome_index(name)
     }
+    fn biomes_absent(&mut self, position: BlockPos, low: i32, ids: &[u64]) -> (bool, i32) {
+        self.surface.biomes_absent(position, low, ids)
+    }
     fn melts_frozen_ocean(
         &mut self,
         biome: &str,

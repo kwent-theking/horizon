@@ -8,7 +8,10 @@ use horizon_core::{
     density::{InterpolatedSampler, SampleError},
     random::LegacyRandom,
 };
-use std::collections::BTreeSet;
+use std::{
+    collections::BTreeSet,
+    sync::atomic::{AtomicUsize, Ordering},
+};
 
 const AIR: BlockStateId = BlockStateId(0);
 const WATER: BlockStateId = BlockStateId(3);
@@ -149,15 +152,21 @@ struct Columns {
     salt: u32,
     biome: &'static str,
     possible: [u64; 1],
+    /// With cave biomes, counts the spans said to hold none.
+    caves: Option<Arc<AtomicUsize>>,
 }
 impl Columns {
-    fn new(salt: u32, biome: &'static str) -> Self {
+    fn new(salt: u32, biome: &'static str, caves: Option<Arc<AtomicUsize>>) -> Self {
         let id = u32::from(biome == "minecraft:eroded_badlands");
         Self {
             salt,
             biome,
-            possible: [1 << id],
+            possible: [(1 << id) | (u64::from(caves.is_some()) << 2)],
+            caves,
         }
+    }
+    fn in_cave(&self, p: BlockPos) -> bool {
+        self.caves.is_some() && hash(self.salt + 2, [p.x >> 2, p.y.div_euclid(7), p.z >> 1]) > 0.4
     }
 }
 impl MaterialSurfaceQueries for Columns {
@@ -168,11 +177,34 @@ impl MaterialSurfaceQueries for Columns {
         Some(match name {
             "minecraft:plains" => Some(0),
             "minecraft:eroded_badlands" => Some(1),
+            "minecraft:cave" => Some(2),
             _ => None,
         })
     }
-    fn biome(&mut self, _: BlockPos) -> Result<Option<Arc<str>>, MaterialRuleError> {
-        Ok(Some(Arc::from(self.biome)))
+    fn biome(&mut self, p: BlockPos) -> Result<Option<Arc<str>>, MaterialRuleError> {
+        Ok(Some(Arc::from(if self.in_cave(p) {
+            "minecraft:cave"
+        } else {
+            self.biome
+        })))
+    }
+    fn biome_id(&mut self, p: BlockPos) -> Result<Option<u32>, MaterialRuleError> {
+        let name = self.biome(p)?;
+        Ok(name.and_then(|name| self.biome_index(&name).flatten()))
+    }
+    fn biomes_absent(&mut self, p: BlockPos, low: i32, ids: &[u64]) -> (bool, i32) {
+        let absent = |y: &i32| {
+            let id = self.biome_id(BlockPos::new(p.x, *y, p.z)).unwrap().unwrap();
+            ids[0] >> id & 1 == 0
+        };
+        let spanned = (low.max(MIN_Y)..=p.y).rev().take_while(absent).count() as i32;
+        if spanned == 0 {
+            return (false, p.y);
+        }
+        if let Some(spans) = &self.caves {
+            spans.fetch_add(1, Ordering::Relaxed);
+        }
+        (true, p.y - spanned + 1)
     }
     fn surface_depth(&mut self, x: i32, z: i32) -> i32 {
         (6.0 * hash(self.salt, [x, 0, z])) as i32
@@ -245,6 +277,7 @@ struct Case<'a> {
     carved: BTreeSet<[i32; 3]>,
     registry: &'a BlockRegistry,
     blocks: CarvingBlocks,
+    caves: Option<Arc<AtomicUsize>>,
 }
 impl<'a> Case<'a> {
     fn new(salt: u32, biome: &'static str, registry: &'a BlockRegistry) -> Self {
@@ -269,6 +302,7 @@ impl<'a> Case<'a> {
             carved,
             registry,
             blocks: CarvingBlocks::from_registry(registry, &uncarvable).unwrap(),
+            caves: None,
         }
     }
     fn filter(&self, p: [i32; 3]) -> bool {
@@ -288,7 +322,7 @@ impl<'a> Case<'a> {
         }
     }
     fn columns(&self) -> Columns {
-        Columns::new(self.salt + 10, self.biome)
+        Columns::new(self.salt + 10, self.biome, self.caves.clone())
     }
     fn preliminary(&self) -> Arc<dyn DensitySampler> {
         Arc::new(Preliminary(self.salt + 12))
@@ -489,6 +523,47 @@ fn fused_terrain_matches_a_per_block_walk_over_the_whole_volume() {
             }
             assert_same(&fused, &expected);
         }
+    }
+}
+
+/// A cave biome near the chunk, whose rule gives a block only at some
+/// positions: columns are filled in runs wherever it is absent, above, within
+/// and below the vein, and the rule is still asked wherever it is present.
+#[test]
+fn fused_terrain_matches_a_per_block_walk_around_cave_biomes() {
+    let rule = |cut| {
+        let MaterialRule::Sequence(mut children) = overworld_like(32, cut) else {
+            unreachable!("overworld_like is a sequence");
+        };
+        let underground = MaterialRule::Sequence(vec![
+            condition(
+                MaterialCondition::Biome(vec!["minecraft:cave".into()]),
+                condition(
+                    gradient("minecraft:cave_band", -200, 200),
+                    MaterialRule::Block(MYCELIUM),
+                ),
+            ),
+            condition(
+                gradient("minecraft:deep", -24, -16),
+                MaterialRule::Block(DIRT),
+            ),
+        ]);
+        children.insert(children.len() - 1, underground);
+        MaterialRule::Sequence(children)
+    };
+    let registry = registry();
+    let mut shared = None;
+    for seed in 0..4 {
+        let spans = Arc::new(AtomicUsize::new(0));
+        let mut case = Case::new(seed * 64, "minecraft:plains", &registry);
+        case.caves = Some(Arc::clone(&spans));
+        let fused = case.fused(&rule(true), &mut shared);
+        assert_ne!(spans.load(Ordering::Relaxed), 0, "{seed}");
+        let expected = case.per_block(rule(false));
+        for state in [STONE, DIRT, MYCELIUM, ORE] {
+            assert_ne!(count(&expected, state), 0, "{seed} {state:?}");
+        }
+        assert_same(&fused, &expected);
     }
 }
 
