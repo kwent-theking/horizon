@@ -1025,11 +1025,20 @@ impl DecorationWait<'_> {
 struct Mailbox {
     done: Mutex<VecDeque<Done>>,
     arrived: Condvar,
+    /// How many finished jobs the waiting thread asked for (0: none waits). Read and
+    /// written with `done` locked.
+    wanted: std::sync::atomic::AtomicUsize,
 }
 impl Mailbox {
     fn send(&self, done: Done) {
-        self.done.lock().unwrap().push_back(done);
-        self.arrived.notify_one();
+        let mut queue = self.done.lock().unwrap();
+        queue.push_back(done);
+        let wanted = self.wanted.load(std::sync::atomic::Ordering::Relaxed);
+        let wake = wanted > 0 && queue.len() >= wanted;
+        drop(queue);
+        if wake {
+            self.arrived.notify_one();
+        }
     }
     fn try_lock(&self) -> Option<MutexGuard<'_, VecDeque<Done>>> {
         match self.done.try_lock() {
@@ -1054,12 +1063,31 @@ impl Mailbox {
         !self.done.lock().unwrap().is_empty()
     }
     fn recv_timeout(&self, timeout: std::time::Duration) -> Option<Done> {
+        self.recv_batch(1, timeout)
+    }
+    /// The first finished job once `wanted` of them are here, or once `timeout` has passed
+    /// (then whatever is here); the others stay for `take_into`. One thread waits at a time.
+    fn recv_batch(&self, wanted: usize, timeout: std::time::Duration) -> Option<Done> {
+        let wanted = wanted.max(1);
         let done = self.done.lock().unwrap();
+        self.wanted
+            .store(wanted, std::sync::atomic::Ordering::Relaxed);
         let (mut done, _) = self
             .arrived
-            .wait_timeout_while(done, timeout, |done| done.is_empty())
+            .wait_timeout_while(done, timeout, |done| done.len() < wanted)
             .unwrap();
+        self.wanted.store(0, std::sync::atomic::Ordering::Relaxed);
         done.pop_front()
+    }
+}
+/// How many finished jobs [`Streaming::wait`] waits for: half as many as there are workers
+/// while the queue holds a job for each of them, else the first one. A worker takes a queued
+/// job for each one it finishes, so the workers have work left while the batch fills.
+fn result_batch(queued: usize, workers: usize) -> usize {
+    if queued >= workers {
+        (workers / 2).max(1)
+    } else {
+        1
     }
 }
 /// [`Streaming::proto_census`].
@@ -4845,13 +4873,17 @@ impl Streaming {
     pub fn has_done(&self) -> bool {
         !self.deferred.is_empty() || self.shared.done.has_pending()
     }
-    /// Wait up to `timeout` for a worker to finish a job; the next `update`
-    /// takes it. A server pumps generation with this between its ticks.
+    /// Wait up to `timeout` for the workers to finish a job, or a few while they
+    /// have more queued (`result_batch`); the next `update` takes them. A server
+    /// pumps generation with this between its ticks, and each `update` looks at
+    /// every proto chunk however few jobs finished.
     pub fn wait(&mut self, timeout: std::time::Duration) {
         if !self.deferred.is_empty() {
             return;
         }
-        if let Some(done) = self.shared.done.recv_timeout(timeout) {
+        let queued = self.shared.queue.lock().unwrap().len();
+        let batch = result_batch(queued, self.workers);
+        if let Some(done) = self.shared.done.recv_batch(batch, timeout) {
             self.deferred.push(done);
         }
     }
@@ -7365,6 +7397,54 @@ mod tests {
                 .is_none()
         );
         assert!(waiting.elapsed() >= std::time::Duration::from_millis(10));
+    }
+
+    /// A wait for several finished jobs ends when they are all here, not at the first one, and
+    /// leaves them in order; it ends at its timeout with what came.
+    #[test]
+    fn a_batched_wait_ends_at_the_job_that_fills_it() {
+        let mailbox = Mailbox::default();
+        let lit = |seq| Done::Lit(0, 0, Vec::new(), seq);
+        let long = std::time::Duration::from_secs(60);
+        std::thread::scope(|scope| {
+            let waiter = scope.spawn(|| {
+                let first = mailbox.recv_batch(3, long);
+                let mut rest = VecDeque::new();
+                mailbox.take_into(&mut rest);
+                (first, rest)
+            });
+            while mailbox.wanted.load(std::sync::atomic::Ordering::Relaxed) == 0 {
+                std::thread::yield_now();
+            }
+            for seq in 1..=3 {
+                mailbox.send(lit(seq));
+            }
+            let (first, mut rest) = waiter.join().unwrap();
+            assert!(matches!(first, Some(Done::Lit(_, _, _, 1))));
+            assert!(matches!(
+                rest.make_contiguous(),
+                [Done::Lit(_, _, _, 2), Done::Lit(_, _, _, 3)]
+            ));
+        });
+        mailbox.send(lit(4));
+        let short = std::time::Duration::from_millis(10);
+        assert!(matches!(
+            mailbox.recv_batch(3, short),
+            Some(Done::Lit(_, _, _, 4))
+        ));
+        assert!(mailbox.recv_batch(3, short).is_none());
+    }
+
+    /// Only as many finished jobs are waited for as leave every worker a queued one.
+    #[test]
+    fn a_wait_is_batched_only_while_every_worker_has_a_job_queued() {
+        assert_eq!(result_batch(0, 11), 1);
+        assert_eq!(result_batch(10, 11), 1);
+        assert_eq!(result_batch(11, 11), 5);
+        assert_eq!(result_batch(400, 11), 5);
+        for workers in 1..=3 {
+            assert_eq!(result_batch(400, workers), 1, "{workers} workers");
+        }
     }
 
     #[test]
