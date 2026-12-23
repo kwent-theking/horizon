@@ -49,6 +49,8 @@ pub struct Report {
     pub classes: Vec<SizeClass>,
     /// The tags that keep most free memory first.
     pub tags: Vec<TagPages>,
+    /// The same for each block size apart: what keeps the pages of that size.
+    pub by_class: Vec<(usize, TagPages)>,
 }
 
 #[derive(Clone, Copy)]
@@ -96,6 +98,7 @@ unsafe extern "C" fn visit_page(
 fn add_up(pages: &[Page], tag_at: impl Fn(usize) -> Option<u32>) -> Report {
     let mut classes = std::collections::BTreeMap::<usize, SizeClass>::new();
     let mut tags = vec![TagPages::default(); TAGS];
+    let mut by_class = std::collections::BTreeMap::<(usize, usize), TagPages>::new();
     let mut live = Vec::new();
     for page in pages.iter().filter(|page| page.block > 0) {
         let class = classes.entry(page.block).or_default();
@@ -114,19 +117,33 @@ fn add_up(pages: &[Page], tag_at: impl Fn(usize) -> Option<u32>) -> Report {
         class.live += live.len() * page.block;
         let free = page.touched.saturating_sub(live.len() * page.block) as f64;
         for &tag in &live {
-            tags[tag].blocks += 1;
-            tags[tag].used += page.block;
-            tags[tag].kept_free += free / live.len() as f64;
+            for row in [
+                &mut tags[tag],
+                by_class.entry((page.block, tag)).or_default(),
+            ] {
+                row.blocks += 1;
+                row.used += page.block;
+                row.kept_free += free / live.len() as f64;
+            }
         }
     }
+    let name = |slot: usize| heap_census::slot_name(slot as u32).unwrap_or("untagged");
     for (slot, tag) in tags.iter_mut().enumerate() {
-        tag.name = heap_census::slot_name(slot as u32).unwrap_or("untagged");
+        tag.name = name(slot);
     }
+    let mut by_class: Vec<_> = (by_class.into_iter())
+        .map(|((block, slot), row)| {
+            let name = name(slot);
+            (block, TagPages { name, ..row })
+        })
+        .collect();
+    by_class.sort_by(|a, b| b.1.kept_free.total_cmp(&a.1.kept_free));
     tags.retain(|tag| tag.blocks > 0);
     tags.sort_by(|a, b| b.kept_free.total_cmp(&a.kept_free));
     Report {
         classes: classes.into_values().collect(),
         tags,
+        by_class,
     }
 }
 
@@ -190,6 +207,8 @@ mod tests {
             .collect();
         assert_eq!(blocks.len(), 2);
         assert!(blocks.contains(&(1, 100.0)) && blocks.contains(&(5, 100.0)));
+        assert_eq!(report.by_class.len(), 2);
+        assert!(report.by_class.iter().all(|(block, _)| *block == 100));
     }
 
     #[test]

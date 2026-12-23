@@ -413,7 +413,8 @@ fn unattributed(resident: Option<u64>, named: usize) -> Option<f64> {
 
 /// How full the allocator's pages are, in a build with the `alloc-census` feature, otherwise null:
 /// `classes` as `[block bytes, pages, reserved MB, touched MB, used MB, live MB]`, `tags` as
-/// `[name, blocks, used MB, free MB in the pages they keep]`. For an idle server only (`horizon_threads::heap_pages`).
+/// `[name, blocks, used MB, free MB in the pages they keep]`, `by_class` as the block's bytes
+/// followed by the same, for the 80 rows that keep most. For an idle server only (`horizon_threads::heap_pages`).
 pub(super) fn heap_pages() -> Value {
     if !horizon_threads::HEAP_CENSUS {
         return Value::Null;
@@ -434,7 +435,13 @@ pub(super) fn heap_pages() -> Value {
     let tags: Vec<_> = (report.tags.iter())
         .map(|t| (t.name, t.blocks, mb(t.used), mb(t.kept_free as usize)))
         .collect();
-    serde_json::json!({ "classes": classes, "tags": tags })
+    let by_class: Vec<_> = (report.by_class.iter().take(80))
+        .map(|(block, t)| {
+            let (used, kept) = (mb(t.used), mb(t.kept_free as usize));
+            (block, t.name, t.blocks, used, kept)
+        })
+        .collect();
+    serde_json::json!({ "classes": classes, "tags": tags, "by_class": by_class })
 }
 
 /// mimalloc's heaps and their big pages, for a build with the `heap-owner` feature.
