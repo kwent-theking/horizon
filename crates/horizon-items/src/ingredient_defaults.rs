@@ -123,20 +123,20 @@ pub(super) fn load_component_damage_registry(
 pub(super) fn component_defaults(
     defaults: &ItemDefaults,
 ) -> Result<Arc<HashMap<String, horizon_core::nbt::Compound>>> {
-    defaults
-        .entries()
-        .iter()
-        .map(|(id, value)| {
-            let object = value
-                .as_object()
-                .ok_or_else(|| format!("{id}: component prototype is not an object"))?;
-            Ok((
-                id.clone(),
-                horizon_core::json_nbt::json_to_compound(object)?,
-            ))
-        })
-        .collect::<Result<_>>()
-        .map(Arc::new)
+    defaults.compounds(|entries| {
+        entries
+            .iter()
+            .map(|(id, value)| {
+                let object = value
+                    .as_object()
+                    .ok_or_else(|| format!("{id}: component prototype is not an object"))?;
+                Ok((
+                    id.clone(),
+                    horizon_core::json_nbt::json_to_compound(object)?,
+                ))
+            })
+            .collect::<Result<_>>()
+    })
 }
 
 /// Catalogs also need Block.getItem for block-tag ingredients, without full block facts.
