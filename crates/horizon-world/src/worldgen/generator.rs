@@ -1197,6 +1197,7 @@ where
         );
         let context = &mut worker.biome_context;
         let climate_buffers = &mut worker.climate_buffers;
+        let _tag = horizon_threads::heap_tag("generate.biomes");
         context.capture_lattice();
         let volume = resolver.prepare_volume_with_buffers(
             context,
@@ -1541,6 +1542,7 @@ where
         worker.timings.noise += lap(&mut clock);
         let mut aquifer: Box<dyn TerrainAquifer> = match &self.aquifer {
             Some(samplers) => {
+                let _tag = horizon_threads::heap_tag("generate.aquifer");
                 let aquifer = NoiseBasedAquifer::new(
                     AquiferSamplers::new(samplers.clone()),
                     self.picker,

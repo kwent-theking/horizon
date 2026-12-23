@@ -17,6 +17,7 @@ const MAX_POOLED_BUFFERS: usize = 8;
 const MAX_POOLED_CAPACITY: usize = 1 << 18;
 
 fn take_buffer(size: usize) -> Vec<f32> {
+    let _tag = horizon_threads::heap_tag("generate.rule_densities");
     let mut buf = DENSITY_BUFFER_POOL
         .try_with(|pool| {
             let Ok(mut pool) = pool.try_borrow_mut() else {
@@ -156,6 +157,7 @@ impl<S: MaterialSurfaceQueries> MaterialDensitySources<S> {
             let mut values = std::mem::take(&mut self.buffers[buffer].values);
             values.clear();
             values.resize(volume.size(), 0.0);
+            let _tag = horizon_threads::heap_tag("generate.rule_scratch");
             let sampled = sampler.sample_volume(&mut self.context, &mut values, volume);
             self.buffers[buffer] = DensityBuffer::new(values, volume);
             sampled?;
@@ -215,6 +217,7 @@ impl<S: MaterialSurfaceQueries> MaterialDensitySources<S> {
                     return Err(DecodeError::Field("material density storage bound"));
                 }
                 let mut values = take_buffer(volume.size());
+                let _tag = horizon_threads::heap_tag("generate.rule_scratch");
                 let sampled = sampler.sample_volume(&mut self.context, &mut values, volume);
                 // Vanilla assigns the prefill buffer before sampling, so a
                 // failed prefill stays registered (partially filled) and
@@ -236,6 +239,7 @@ impl<S: MaterialSurfaceQueries> MaterialDensitySources<S> {
         let mut failure = None;
         if eager {
             let mut values = take_buffer(volume.size());
+            let _tag = horizon_threads::heap_tag("generate.rule_scratch");
             let sampled = sampler.sample_volume(&mut self.context, &mut values, volume);
             // As above: a failed prefill stays registered, partial values
             // and all, so later compiles do not sample the volume again.

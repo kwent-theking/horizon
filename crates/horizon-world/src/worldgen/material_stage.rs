@@ -915,6 +915,7 @@ where
     let result = (|| -> Result<(), SurfaceError> {
         let size = volume.size();
         if density.len() < size {
+            let _tag = horizon_threads::heap_tag("generate.density");
             density.resize(size, 0.0);
         }
         let air = chunk.air_state();
@@ -924,9 +925,12 @@ where
         } else {
             air_above.unwrap_or(i32::MAX)
         };
-        density_context
-            .sample_terrain(final_density, &mut density[..size], volume, limit)
-            .map_err(|e| SurfaceError::from(TerrainError::from(e)))?;
+        {
+            let _tag = horizon_threads::heap_tag("generate.density_scratch");
+            density_context
+                .sample_terrain(final_density, &mut density[..size], volume, limit)
+                .map_err(|e| SurfaceError::from(TerrainError::from(e)))?;
+        }
         // 26.4 `DensityVolume` is X-outermost: `y + (z + x * sizeZ) * sizeY`.
         let index = |x: usize, y: usize, z: usize| (z + x * sz) * sy + y;
         // NoiseChunk's constructor: every column's top index, Z-major,
