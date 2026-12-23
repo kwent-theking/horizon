@@ -2374,6 +2374,10 @@ const GIVE_BACK_AFTER: [Duration; 2] = [Duration::from_secs(5), Duration::from_s
 /// without this a server that was never empty kept their pages until a restart. Horizon's own.
 const RELEASE_WHILE_BUSY: Duration = Duration::from_secs(300);
 
+/// [`RELEASE_WHILE_BUSY`] while a `/pregen` task is left, which moves far more chunks between the
+/// workers and the server thread than players do.
+const RELEASE_WHILE_PREGENERATING: Duration = Duration::from_secs(10);
+
 /// The passes of [`GIVE_BACK_AFTER`] due at `now` and not yet run: nobody on since `empty_since`
 /// (None while someone is), `given_back` passes run since.
 fn give_back_due(empty_since: Option<Instant>, given_back: usize, now: Instant) -> bool {
@@ -3516,11 +3520,17 @@ impl Game<'_> {
     /// The last pass also drops the structure starts the generators keep: nobody is near them,
     /// and the starts of every chunk players had visited since the start stayed otherwise.
     /// While players are on or a `/pregen` task is left, the threads give back what their heaps
-    /// hold free every [`RELEASE_WHILE_BUSY`].
+    /// hold free every [`RELEASE_WHILE_BUSY`] or [`RELEASE_WHILE_PREGENERATING`].
     fn give_memory_back_when_empty(&self, state: &mut ServerState, players: usize, now: Instant) {
-        let busy = players > 0 || self.pregen_level().is_some();
+        let pregenerating = self.pregen_level().is_some();
+        let busy = players > 0 || pregenerating;
         if !empty_pass_due(&mut state.empty_since, &mut state.given_back, busy, now) {
-            if busy && now.duration_since(state.released_at) >= RELEASE_WHILE_BUSY {
+            let every = if pregenerating {
+                RELEASE_WHILE_PREGENERATING
+            } else {
+                RELEASE_WHILE_BUSY
+            };
+            if busy && now.duration_since(state.released_at) >= every {
                 state.released_at = now;
                 horizon_threads::release_everywhere();
             }
