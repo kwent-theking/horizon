@@ -1025,20 +1025,15 @@ impl DecorationWait<'_> {
 struct Mailbox {
     done: Mutex<VecDeque<Done>>,
     arrived: Condvar,
-    /// How many finished jobs the waiting thread waits for (0: none waits), one once a
-    /// decoration is among them. Read and written with `done` locked.
+    /// How many finished jobs the waiting thread asked for (0: none waits). Read and
+    /// written with `done` locked.
     wanted: std::sync::atomic::AtomicUsize,
 }
 impl Mailbox {
     fn send(&self, done: Done) {
         let mut queue = self.done.lock().unwrap();
-        let mut wanted = self.wanted.load(std::sync::atomic::Ordering::Relaxed);
-        if wanted > 1 && matches!(done, Done::Decorated(..)) {
-            wanted = 1;
-            self.wanted
-                .store(wanted, std::sync::atomic::Ordering::Relaxed);
-        }
         queue.push_back(done);
+        let wanted = self.wanted.load(std::sync::atomic::Ordering::Relaxed);
         let wake = wanted > 0 && queue.len() >= wanted;
         drop(queue);
         if wake {
@@ -1071,20 +1066,15 @@ impl Mailbox {
         self.recv_batch(1, timeout)
     }
     /// The first finished job once `wanted` of them are here, or once `timeout` has passed
-    /// (then whatever is here); the others stay for `take_into`. A finished decoration ends
-    /// the wait at once: the chunks after it in decoration order wait for it. One thread waits
-    /// at a time.
+    /// (then whatever is here); the others stay for `take_into`. One thread waits at a time.
     fn recv_batch(&self, wanted: usize, timeout: std::time::Duration) -> Option<Done> {
+        let wanted = wanted.max(1);
         let done = self.done.lock().unwrap();
-        let decorated = done.iter().any(|d| matches!(d, Done::Decorated(..)));
-        let wanted = if decorated { 1 } else { wanted.max(1) };
         self.wanted
             .store(wanted, std::sync::atomic::Ordering::Relaxed);
         let (mut done, _) = self
             .arrived
-            .wait_timeout_while(done, timeout, |done| {
-                done.len() < self.wanted.load(std::sync::atomic::Ordering::Relaxed)
-            })
+            .wait_timeout_while(done, timeout, |done| done.len() < wanted)
             .unwrap();
         self.wanted.store(0, std::sync::atomic::Ordering::Relaxed);
         done.pop_front()
@@ -7619,37 +7609,6 @@ mod tests {
             Some(Done::Lit(_, _, _, 4))
         ));
         assert!(mailbox.recv_batch(3, short).is_none());
-    }
-
-    /// A finished decoration ends a batched wait, whether it comes during the wait or was
-    /// there before it, and the jobs keep their order.
-    #[test]
-    fn a_batched_wait_ends_at_a_decoration() {
-        let mailbox = Mailbox::default();
-        let lit = |seq| Done::Lit(0, 0, Vec::new(), seq);
-        let decorated = || {
-            let region = Box::new(std::array::from_fn(|_| Box::new(()) as Proto));
-            Done::Decorated(3, 4, region, Vec::new(), FinalWrites::default())
-        };
-        let long = std::time::Duration::from_secs(60);
-        let started = std::time::Instant::now();
-        std::thread::scope(|scope| {
-            let waiter = scope.spawn(|| mailbox.recv_batch(100, long));
-            while mailbox.wanted.load(std::sync::atomic::Ordering::Relaxed) == 0 {
-                std::thread::yield_now();
-            }
-            mailbox.send(lit(1));
-            mailbox.send(decorated());
-            let first = waiter.join().unwrap();
-            assert!(matches!(first, Some(Done::Lit(_, _, _, 1))));
-        });
-        mailbox.send(lit(2));
-        assert!(matches!(
-            mailbox.recv_batch(100, long),
-            Some(Done::Decorated(3, 4, ..))
-        ));
-        assert!(started.elapsed() < long);
-        assert!(matches!(mailbox.try_recv(), Some(Done::Lit(_, _, _, 2))));
     }
 
     /// Only as many finished jobs are waited for as leave every worker a queued one.
