@@ -51,6 +51,16 @@ impl SamplerContext {
         volume: DensityVolume,
         negative_limit: i32,
     ) -> Result<(), SampleError> {
+        corner_census::terrain(|| self.sample_signs(sampler, output, volume, negative_limit))
+    }
+
+    fn sample_signs(
+        &mut self,
+        sampler: &dyn DensitySampler,
+        output: &mut [f32],
+        volume: DensityVolume,
+        negative_limit: i32,
+    ) -> Result<(), SampleError> {
         check_exact_buffer(output, volume)?;
         let [sx, sy, sz] = volume.sizes();
         let [bx, by, bz] = volume.minimum();

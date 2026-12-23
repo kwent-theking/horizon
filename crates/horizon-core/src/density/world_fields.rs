@@ -59,6 +59,9 @@ impl WorldFields {
         self.samplers[field as usize] = Some(sampler);
         self
     }
+    pub(super) fn is_blended(&self) -> bool {
+        (self.blender.as_ref()).is_some_and(|blender| !blender.is_empty())
+    }
     pub fn with_blender(mut self, blender: Arc<dyn DensityBlender>) -> Self {
         self.blender = Some(blender);
         self

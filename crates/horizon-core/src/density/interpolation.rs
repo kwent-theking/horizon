@@ -392,6 +392,18 @@ impl InterpolatedSampler {
         Ok(true)
     }
 
+    fn sample_input_corners(
+        &self,
+        context: &mut SamplerContext,
+        samples: &mut [f32],
+        coarse: DensityVolume,
+    ) -> Result<(), SampleError> {
+        let blended = context.fields.is_blended();
+        corner_census::corners(self.identity, coarse, blended, || {
+            self.input.sample_volume(context, samples, coarse)
+        })
+    }
+
     fn sample_block_volume(
         &self,
         context: &mut SamplerContext,
@@ -424,8 +436,7 @@ impl InterpolatedSampler {
                 if tiles.get(key).is_none() {
                     let mut values = vec![0.0; tiles.coarse.size()];
                     if !self.samples_from_lattice(context, &mut values, tiles.coarse)? {
-                        self.input
-                            .sample_volume(context, &mut values, tiles.coarse)?;
+                        self.sample_input_corners(context, &mut values, tiles.coarse)?;
                     }
                     tiles.corners.push((key, values));
                 }
@@ -439,7 +450,7 @@ impl InterpolatedSampler {
                 }
                 context.tiles = Some(tiles);
             } else if !self.samples_from_lattice(context, samples, coarse)? {
-                self.input.sample_volume(context, samples, coarse)?;
+                self.sample_input_corners(context, samples, coarse)?;
             }
             let isa = interpolation_isa(volume.sizes()[1]);
             if self.fill_whole_cells_with_isa(isa, output, volume, coarse, samples) {

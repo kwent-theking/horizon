@@ -391,6 +391,9 @@ pub(super) struct MemoryReport {
     /// A build with the `alloc-census` feature: the live heap by the
     /// startup step, span or pool job that allocated it, else its thread.
     heap_by_tag_mb: Option<Vec<(String, f64)>>,
+    /// The same build: the terrain corners neighbouring chunks both compute.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    terrain_corners: Option<Value>,
     /// A build with the `heap-owner` feature: mimalloc's heaps, the thread that made each, and
     /// the pages big enough to be one object.
     heaps: Option<Heaps>,
@@ -960,6 +963,7 @@ impl Game<'_> {
             terrain_storage: self.terrain_storage(server.as_ref().map(|s| s.sweep)),
             heap_by_tag_mb: horizon_threads::HEAP_CENSUS
                 .then(|| heap_tag_rows(horizon_threads::heap_census::census())),
+            terrain_corners: horizon_core::density::corner_census::report(),
             heaps: horizon_threads::HEAP_OWNER.then(heaps),
             job_pool: JobPool::now(),
             named_mb: mb(named),

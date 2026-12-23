@@ -34,6 +34,7 @@ The reply is built in `crates/horizon-client/src/game/runtime/memory.rs`. Sizes 
 | `renderer.gpu` | The GPU allocator's `allocated_mb` and `reserved_mb`, and the 40 largest resources as `["label", mb]` rows in `by_label_mb`, and `blocks`, each block of device memory as `[size_mb, used_mb, its largest allocations]` (reserved memory sitting empty shows as `used_mb` below `size_mb`); `null` without Vulkan or DirectX 12 |
 | `named_mb`, `unattributed_mb` | `named_mb` adds up the columns (a section both the window and its server thread hold once), `server_generation`, `entities`, `players`, `chunk_send`, the two queues, `renderer.cpu` and the far tiles' `kept_mb`. `unattributed_mb` is `process.resident_mb` less that; it can be negative where a census overlaps another, and `null` where the resident set is not read |
 | `heap_by_tag_mb` | Only in an `alloc-census` build, otherwise `null`: see [the heap census](#who-allocated-it-the-heap-census) |
+| `terrain_corners` | Only in an `alloc-census` build: the density values at the terrain's interpolation corners, by function: `computed`, those of them a neighbouring chunk had finished (`neighbour_had_finished`) or was computing (`neighbour_was_running`), and `skipped`. `finished_ages` says how many chunks ago the neighbour finished; the times are wall time |
 
 Which number answers which question:
 

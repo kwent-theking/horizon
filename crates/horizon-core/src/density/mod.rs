@@ -17,6 +17,7 @@ mod cache;
 mod cells;
 pub mod coordinate_map;
 pub use coordinate_map::CoordinateMap;
+pub mod corner_census;
 mod world_fields;
 pub use world_fields::{
     BlendDensitySampler, ContextBoundSampler, DensityBlender, EmptyBlender, WorldField, WorldFields,

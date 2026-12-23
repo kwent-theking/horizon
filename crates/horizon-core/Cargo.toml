@@ -9,6 +9,8 @@ description = "Horizon simulation foundations for the pinned vanilla Java Editio
 [features]
 # Records the call sites of LegacyRandom draws (mob AI parity debugging).
 rng-trace = []
+# Counts the terrain corners neighbouring chunks both compute (`density::corner_census`); for measuring only.
+corner-census = []
 
 [dependencies]
 horizon-simd = { path = "../horizon-simd" }

@@ -892,6 +892,7 @@ where
         preliminary_surface,
         density_context,
     } = inputs;
+    let _step = horizon_core::density::corner_census::step();
     let [sx, sy, sz] = volume.sizes();
     let [bx0, by0, bz0] = volume.minimum();
     let pos = chunk.position();
