@@ -1,0 +1,67 @@
+name: 'Next work benches'
+on:
+  push:
+    branches: ['ci/next-work-*']
+permissions:
+  contents: read
+jobs:
+  linux:
+    if: github.repository == 'kwent-theking/horizon'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    env: {CARGO_INCREMENTAL: '0', CARGO_NET_RETRY: '5', CARGO_TERM_COLOR: never}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with: {path: ci, persist-credentials: false}
+      - name: Fetch both versions
+        run: |
+          . ci/shas
+          for side in old new; do
+            sha=${!side}; mkdir $side
+            curl -fsSL --retry 4 "https://codeload.github.com/kwent-theking/horizon/tar.gz/$sha" | tar xz -C $side --strip-components=1
+            cp ci/bench/*.rs $side/crates/horizon-world/examples/
+          done
+          sed -i 's|^//NEW ||' new/crates/horizon-world/examples/biome_bake_bench.rs
+      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec
+        with: {toolchain: '1.100.1'}
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+        with: {shared-key: next-work-bench, workspaces: "old\nnew", cache-on-failure: true}
+      - name: Build
+        run: |
+          for side in old new; do
+            (cd $side && cargo build --release --locked -p horizon-world --example biome_bake_bench --example aquifer_setup_bench)
+          done
+      - name: Compare
+        run: |
+          lscpu | grep -E 'Model name|^CPU\(s\)'
+          python3 ci/bench/make_resources.py res
+          for round in 1 2 3 4; do
+            order="old new"; [ $((round % 2)) = 0 ] && order="new old"
+            for side in $order; do
+              echo "== round $round $side"
+              $side/target/release/examples/biome_bake_bench
+              $side/target/release/examples/aquifer_setup_bench res
+            done
+          done
+  windows:
+    if: github.repository == 'kwent-theking/horizon'
+    runs-on: windows-latest
+    timeout-minutes: 90
+    env: {CARGO_INCREMENTAL: '0', CARGO_NET_RETRY: '5', RUSTFLAGS: -C target-feature=+crt-static}
+    defaults: {run: {shell: bash}}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with: {path: ci, persist-credentials: false}
+      - run: |
+          . ci/shas; mkdir new
+          curl -fsSL --retry 4 -o source.tar.gz "https://codeload.github.com/kwent-theking/horizon/tar.gz/$new"
+          tar xzf source.tar.gz -C new --strip-components=1
+          cp ci/bench/*.rs new/crates/horizon-world/examples/
+          sed -i 's|^//NEW ||' new/crates/horizon-world/examples/biome_bake_bench.rs
+          printf '\n#[global_allocator]\nstatic GAME_HEAP: horizon_threads::GameAllocator = horizon_threads::GAME_ALLOCATOR;\n' >> new/crates/horizon-world/examples/aquifer_setup_bench.rs
+      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec
+        with: {toolchain: '1.100.1'}
+      - run: cd new && cargo build --release --locked -p horizon-world --example biome_bake_bench --example aquifer_setup_bench
+      - run: mkdir out && cp new/target/release/examples/{aquifer_setup_bench,biome_bake_bench}.exe out/ && sha256sum out/*
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with: {name: next-work-benches, retention-days: 5, if-no-files-found: error, path: out/}
