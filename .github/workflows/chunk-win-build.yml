@@ -1,7 +1,7 @@
 name: 'Windows chunk benchmark builds'
 on:
   push:
-    branches: [ci/win-slab]
+    branches: [ci/win-tables]
 permissions:
   contents: read
 jobs:
@@ -12,7 +12,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        sha: ['c51962b6c8f96b6d83d1b2de988292df396c6420']
+        sha: ['6e762e60b4db1eee5c70b77a6854c44bc4e24577']
     env:
       HORIZON_GAME_BUILD_ID: ${{ matrix.sha }}
       CARGO_INCREMENTAL: '0'
