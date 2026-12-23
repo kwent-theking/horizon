@@ -5,7 +5,7 @@
 //! This module covers the cached branch only; uncached states remain explicit.
 use crate::collision_context::EntityContextKind;
 use horizon_core::geometry::{Axis, VoxelShape};
-use std::{collections::HashMap, io};
+use std::{collections::HashMap, io, sync::Arc};
 use {
     crate::{
         DATA_VERSION,
@@ -70,6 +70,15 @@ pub struct CachedCollisionRegistry<'r> {
     /// Declared mod states whose block takes its shapes from its block entity
     /// (`shapes_from_block_entity`).
     pub(crate) block_entity_shapes: std::collections::HashSet<BlockStateId>,
+}
+mod shared;
+
+impl CachedCollisionRegistry<'static> {
+    /// This table, or the live one of the same registry with the same contents: the game and
+    /// the world generator read equal files unless a mod changes one of them.
+    pub fn shared(self) -> Arc<Self> {
+        shared::share(self)
+    }
 }
 impl<'r> CachedCollisionRegistry<'r> {
     pub fn registry(&self) -> &'r BlockRegistry {
