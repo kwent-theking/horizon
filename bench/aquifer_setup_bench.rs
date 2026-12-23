@@ -59,6 +59,8 @@ fn main() -> Result<(), Error> {
     let (mut setup, mut query, mut extra, mut tile, mut density) = (vec![], vec![], vec![], vec![], vec![]);
     let (mut extras, mut cells, mut on_lattice, mut differ, mut scalar_differ, mut asked) = (0usize, 0, 0, 0, 0, 0usize);
     let mut hash = 0u64;
+    let mut shared = std::collections::HashMap::new();
+    let (mut repeated, mut scalar_unstable, mut bits_checked, mut bits_differ, mut scalar_bits_differ) = (0usize, 0usize, 0usize, 0usize, 0usize);
     for round in 0..=repeats {
         let mut t = [0f64; 5];
         for cx in 0..size {
@@ -106,6 +108,39 @@ fn main() -> Result<(), Error> {
                 std::hint::black_box(out);
                 if round == 0 {
                     extras += known.len() - 121;
+                    for &(key, _) in &known[121..] {
+                        let at = ChunkPos::unpack(key);
+                        context.reset();
+                        let bits = surface.sample_value(&mut context, [at.x, 0, at.z])?.to_bits();
+                        if let Some(before) = shared.insert(key, bits) {
+                            repeated += 1;
+                            scalar_unstable += usize::from(before != bits);
+                        }
+                    }
+                    let low = ChunkPos::unpack(known[0].0);
+                    let mut whole = vec![0f32; 121];
+                    context.reset();
+                    surface.sample_volume(&mut context, &mut whole, DensityVolume::new([11, 1, 11], [low.x, 0, low.z], [4, 1, 4])?)?;
+                    for shape in [[4i32, 1, 4], [1, 1, 11], [3, 1, 5], [7, 1, 2]] {
+                        for ox in (0..=11 - shape[0]).step_by(3) {
+                            for oz in (0..=11 - shape[2]).step_by(3) {
+                                context.reset();
+                                let mut part = vec![0f32; (shape[0] * shape[2]) as usize];
+                                let volume = DensityVolume::new(shape, [low.x + ox * 4, 0, low.z + oz * 4], [4, 1, 4])?;
+                                surface.sample_volume(&mut context, &mut part, volume)?;
+                                for x in 0..shape[0] { for z in 0..shape[2] {
+                                    let a = part[volume.index([x as usize, 0, z as usize]).unwrap()];
+                                    bits_checked += 1;
+                                    bits_differ += usize::from(a.to_bits() != whole[((ox + x) * 11 + oz + z) as usize].to_bits());
+                                } }
+                            }
+                        }
+                    }
+                    for x in 0..11 { for z in 0..11 {
+                        context.reset();
+                        let one = surface.sample_value(&mut context, [low.x + x * 4, 0, low.z + z * 4])?;
+                        scalar_bits_differ += usize::from(one.to_bits() != whole[(x * 11 + z) as usize].to_bits());
+                    } }
                     for (at, status) in aquifer.cached_cells() {
                         if status.is_some() {
                             let at = BlockPos::unpack(at);
@@ -133,6 +168,8 @@ fn main() -> Result<(), Error> {
             for (list, t) in [&mut setup, &mut query, &mut extra, &mut tile, &mut density].into_iter().zip(t) { list.push(t * 1e6 / chunks); }
         }
     }
+    println!("AQUIFER bits: {bits_checked} grid levels in other volume shapes, {bits_differ} differ; scalar against grid {scalar_bits_differ} of {} differ; {:.1}% of the levels outside the grid were already worked out for an earlier chunk, {scalar_unstable} of them unlike before",
+        121 * size * size, 100.0 * repeated as f64 / extras as f64);
     let n = (size * size) as f64;
     println!("AQUIFER ms per chunk: setup {:.4} (one 4x4 tile {:.4}), scalar levels outside the grid {:.4}, all substance queries {:.4}, density {:.4}",
         median(&mut setup), median(&mut tile), median(&mut extra), median(&mut query), median(&mut density));
