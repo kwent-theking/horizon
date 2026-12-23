@@ -13,6 +13,7 @@ pub mod callgrind;
 pub mod file_acl;
 #[cfg(windows)]
 pub mod file_publish;
+pub mod full_speed;
 pub mod heap_census;
 /// Which heap, that is which thread, holds the memory: measuring only (#19332).
 pub mod heap_owner;

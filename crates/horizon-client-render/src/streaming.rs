@@ -1506,6 +1506,9 @@ pub struct Streaming {
     pub mesh: bool,
     /// The pregeneration band (`set_band`).
     band: Option<Band>,
+    /// Held while there is a band: a dedicated server has no window in front, for which
+    /// Windows may slow a process down.
+    full_speed: Option<horizon_threads::full_speed::FullSpeed>,
     /// The columns and the next row the band's decoration ranks were given
     /// for (`set_band`).
     band_ranked: Option<(i32, i32, i32)>,
@@ -2314,6 +2317,7 @@ impl Streaming {
             forced_cover: None,
             mesh: true,
             band: None,
+            full_speed: None,
             band_ranked: None,
             immediate_faces: None,
             immediate_scratch: MeshScratch::default(),
@@ -4861,6 +4865,11 @@ impl Streaming {
     pub fn set_band(&mut self, band: Option<Band>) {
         if self.band == band {
             return;
+        }
+        if band.is_none() {
+            self.full_speed = None;
+        } else if self.band.is_none() {
+            self.full_speed = horizon_threads::full_speed::FullSpeed::hold();
         }
         self.band = band;
         self.generation_scan.exhausted = false;
