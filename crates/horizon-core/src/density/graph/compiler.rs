@@ -367,11 +367,17 @@ impl DensityCompiler {
                     .noise(&self.graph, noise)?,
                 kind,
             ),
-            GraphNode::BlendedNoise(definition) => self
-                .context
-                .as_ref()
-                .ok_or(CompileError::MissingSeededContext)?
-                .blended(definition)?,
+            GraphNode::BlendedNoise(definition) => {
+                let noise = self
+                    .context
+                    .as_ref()
+                    .ok_or(CompileError::MissingSeededContext)?
+                    .blended(definition)?;
+                Arc::new(super::super::edges::EdgeSharingSampler::new(
+                    noise,
+                    (self.instance, id.0),
+                ))
+            }
             GraphNode::Spline(ref spline) => {
                 let mut ids = HashMap::new();
                 let mut coordinates = Vec::new();

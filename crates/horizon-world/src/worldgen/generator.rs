@@ -49,7 +49,7 @@ use crate::{
 use horizon_core::chunk_alias::LevelAlias;
 use horizon_core::{
     biome::{BiomeZoom, obfuscate_seed},
-    density::{DensitySampler, LatticeSamples, SamplerContext},
+    density::{DensitySampler, LatticeEdges, LatticeSamples, SamplerContext},
     fast_hash::FxHashMap,
     noise::{DensityVolume, Noise},
     position::{BlockPos, ChunkPos},
@@ -559,6 +559,8 @@ struct PipelineCore<R: RandomSource> {
     /// The terrain density's cell lattice each biome chunk's climate volume
     /// sampled, for the noise fill of this chunk and its -X/-Z neighbours.
     lattice_cache: LatticeCache,
+    /// The terrain noise on the borders of the chunks filled last, for their neighbours.
+    lattice_edges: Arc<LatticeEdges>,
     biome_work: ChunkWork,
     carver_cache: CarverCache,
     pub(super) decoration: Option<Arc<super::generator_decoration::Decoration>>,
@@ -1005,6 +1007,7 @@ where
             biome_cache: BiomeCache::new(),
             surface_levels,
             lattice_cache: LatticeCache::new(),
+            lattice_edges: Arc::default(),
             biome_work: ChunkWork::new(),
             carver_cache: CarverCache::new(),
             decoration: None,
@@ -1509,9 +1512,9 @@ where
             .and_then(|s| s.beardifier(&references, &across, pos));
         // A structure's or an old chunk's surroundings change the levels, and
         // a mod's density function may do as it likes.
-        let share_levels = beard.is_none()
-            && blender.is_empty()
+        let share_edges = blender.is_empty()
             && super::mod_density_functions::mod_density_function_types().is_empty();
+        let share_levels = beard.is_none() && share_edges;
         if beard.is_some() || !blender.is_empty() {
             let mut fields = horizon_core::density::WorldFields::default();
             if let Some(beard) = beard {
@@ -1578,6 +1581,9 @@ where
             }
         }
         context.set_lattice(lattice);
+        if share_edges {
+            context.share_edges(self.lattice_edges.clone());
+        }
         let mut block_entities = Vec::new();
         let generation = self.generation();
         // The surface rule, compiled by this worker's first chunk.
@@ -2754,6 +2760,7 @@ where
             levels.clear();
         }
         self.lattice_cache.clear();
+        self.lattice_edges.clear();
         self.carver_cache.clear();
     }
     fn cache_census(&self) -> CacheCensus {

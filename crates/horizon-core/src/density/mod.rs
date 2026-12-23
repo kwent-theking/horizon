@@ -21,6 +21,8 @@ mod world_fields;
 pub use world_fields::{
     BlendDensitySampler, ContextBoundSampler, DensityBlender, EmptyBlender, WorldField, WorldFields,
 };
+mod edges;
+pub use edges::LatticeEdges;
 mod end_islands;
 pub use end_islands::EndIslandSampler;
 pub mod graph;
@@ -118,6 +120,8 @@ pub struct SamplerContext {
     /// Known lattice samples interpolated samplers may read instead of
     /// sampling their (pointwise) input again.
     lattice: Vec<LatticeSamples>,
+    /// Where functions that may share their chunk borders with other workers' chunks keep them.
+    edges: Option<Arc<LatticeEdges>>,
     /// Inside a mapped leaf (`coordinate_map`): positions are already the mapped ones.
     mapped: bool,
     /// The column `find_top_surface` is probing, so a mod density sampler can fill
@@ -338,6 +342,7 @@ impl SamplerContext {
         }
         self.capture = None;
         self.lattice = Vec::new();
+        self.edges = None;
         self.probe_batch = None;
         self.sample_batch = None;
     }
@@ -461,6 +466,11 @@ impl SamplerContext {
     }
     pub fn clear_lattice(&mut self) {
         self.lattice = Vec::new();
+    }
+    /// Take chunk borders from `edges` and keep them there until [`Self::reset`]. For one
+    /// level's contexts: the borders are those of its compiled functions.
+    pub fn share_edges(&mut self, edges: Arc<LatticeEdges>) {
+        self.edges = Some(edges);
     }
     /// Release retained storage between worlds or after unusually large work.
     pub fn clear_scratch(&mut self) {
