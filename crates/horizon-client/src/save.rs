@@ -2983,7 +2983,7 @@ fn cached_region(
     // `open_writable` makes the missing folders, and the region's first
     // sync makes their names durable with the file's.
     // A file this process can't write (a read-only world) is still read.
-    let _kept = horizon_threads::long_lived("save.region_file");
+    let _tag = horizon_threads::heap_tag("save.region_file");
     let region = match RegionFile::open_writable(path, create) {
         Err(e) if !create && e.kind() == std::io::ErrorKind::PermissionDenied => {
             RegionFile::open(path)

@@ -585,7 +585,7 @@ impl StructureTemplate {
             return &[];
         };
         palette.jigsaws.get_or_init(|| {
-            let _kept = horizon_threads::long_lived("worldgen.jigsaws");
+            let _tag = horizon_threads::heap_tag("worldgen.jigsaws");
             let empty = Compound::new();
             palette
                 .blocks

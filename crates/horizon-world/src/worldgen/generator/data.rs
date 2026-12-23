@@ -529,7 +529,7 @@ impl GeneratorData {
             slot
         };
         slot.get_or_init(|| {
-            let _kept = horizon_threads::long_lived("worldgen.decoration");
+            let _tag = horizon_threads::heap_tag("worldgen.decoration");
             super::super::generator_decoration::Decoration::new(self, source)
                 .map(|d| d.map(Arc::new))
                 .map_err(|e| e.to_string())

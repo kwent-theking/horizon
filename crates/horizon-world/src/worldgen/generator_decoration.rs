@@ -334,7 +334,7 @@ impl Decoration {
         named
             .entry(name.to_owned())
             .or_insert_with(|| {
-                let _kept = horizon_threads::long_lived("worldgen.feature");
+                let _tag = horizon_threads::heap_tag("worldgen.feature");
                 self.catalog
                     .placed_feature_with_blocks(&Value::from(name).to_string(), &self.bindings)
                     .ok()

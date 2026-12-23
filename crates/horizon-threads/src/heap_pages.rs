@@ -6,10 +6,7 @@
 //! block; mimalloc writes its free list over a freed block's start, so the mark alone tells live
 //! blocks from free ones and no free list is read. Another thread can give a page back while it
 //! is read, which would fault: ask only when nothing generates, loads or unloads.
-use crate::{
-    heap_census::{self, TAGS},
-    long_lived::Heap,
-};
+use crate::heap_census::{self, TAGS};
 use libmimalloc_sys as mi;
 
 /// How many pages one walk collects; the walk allocates nothing.
@@ -60,6 +57,12 @@ struct Page {
     touched: usize,
     used: usize,
     block: usize,
+}
+
+/// mimalloc's `mi_heap_t`, opaque here.
+#[repr(C)]
+struct Heap {
+    _private: [u8; 0],
 }
 
 unsafe extern "C" {
@@ -152,13 +155,14 @@ fn add_up(pages: &[Page], tag_at: impl Fn(usize) -> Option<u32>) -> Report {
 /// the other threads neither allocate nor free much (see the module).
 pub fn report() -> Report {
     let mut pages: Vec<Page> = Vec::with_capacity(WALK_CAPACITY);
-    // SAFETY: returns the main heap, which always exists.
-    let main = unsafe { mi_heap_main() };
-    for heap in std::iter::once(main).chain(crate::long_lived::heap()) {
-        // SAFETY: walks a live heap's pages with a visitor that pushes within the capacity.
-        unsafe {
-            mi_heap_visit_blocks(heap, false, Some(visit_page), (&raw mut pages).cast());
-        }
+    // SAFETY: walks the main heap's pages with a visitor that pushes within the capacity.
+    unsafe {
+        mi_heap_visit_blocks(
+            mi_heap_main(),
+            false,
+            Some(visit_page),
+            (&raw mut pages).cast(),
+        );
     }
     // SAFETY: `at` is the start of a block a page handed out, which is committed memory of at
     // least eight bytes while the page stays, and it stays as long as the caller keeps the rule.

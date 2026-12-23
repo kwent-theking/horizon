@@ -187,7 +187,7 @@ pub fn census() -> Vec<(&'static str, isize)> {
 }
 
 #[cfg(not(miri))]
-use crate::long_lived::Allocator as BackingAlloc;
+use mimalloc::MiMalloc as BackingAlloc;
 #[cfg(miri)]
 use std::alloc::System as BackingAlloc;
 
