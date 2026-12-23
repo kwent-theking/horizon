@@ -2,7 +2,7 @@
 //! aquifers, surface rules, carvers and placed features) to chunk streaming.
 use crate::{
     biome::Biomes,
-    chunk::{BIOME_STRATEGY, BLOCK_BIOME_STRATEGY, Chunk, ColumnLayout, Section},
+    chunk::{BIOME_STRATEGY, BLOCK_BIOME_STRATEGY, Chunk, ColumnLayout, Section, block_strategy},
     save::SavedProto,
     streaming::{ChunkGenerator, LodSampler, Proto},
 };
@@ -25,7 +25,7 @@ use {
             },
             overrides::WorldgenOverrides,
             structure::legacy::PieceRandom,
-            terrain::PreLightChunkStage,
+            terrain::{PackedSection, PreLightChunkStage},
         },
     },
 };
@@ -629,17 +629,38 @@ impl VanillaTerrain {
         let mut out = Chunk::with_layout(pos.x, pos.z, self.layout());
         let (bx, bz) = (pos.x * 16, pos.z * 16);
         let (lo, hi) = Self::generated_range(chunk, &out);
-        let mut values = Box::new([0u32; 4096]);
+        let mut unpacked = None;
         for si in 0..out.sections.len() as i32 {
             let base = out.min_y() + si * 16;
             if base + 16 <= lo || base >= hi {
                 continue;
             }
+            let whole = base >= lo && base + 16 <= hi;
+            if let Some(section) = whole.then(|| chunk.terrain.packed_section(base)).flatten() {
+                let blocks = match section {
+                    PackedSection::Uniform(state) => {
+                        PalettedContainer::new(block_strategy(), state.0)
+                    }
+                    PackedSection::U4 { words, states } => {
+                        let mut palette = [0; 16];
+                        for (value, state) in palette.iter_mut().zip(states) {
+                            *value = state.0;
+                        }
+                        let palette = &palette[..states.len().min(16)];
+                        PalettedContainer::from_u4(block_strategy(), words, palette)
+                    }
+                };
+                if blocks.single_value() != Some(0) {
+                    Arc::make_mut(&mut out.sections[si as usize]).blocks = blocks;
+                }
+                continue;
+            }
+            let values = unpacked.get_or_insert_with(|| Box::new([0u32; 4096]));
             let mut any = false;
             // A whole generated section is read in one pass (it runs on the
             // server thread for every light view); a partly generated one
             // block by block.
-            if base >= lo && base + 16 <= hi && chunk.terrain.section_states(base, &mut values) {
+            if whole && chunk.terrain.section_states(base, values) {
                 any = values.iter().any(|&id| id != 0);
             } else {
                 values.fill(0);
@@ -654,8 +675,7 @@ impl VanillaTerrain {
                 }
             }
             if any {
-                Arc::make_mut(&mut out.sections[si as usize]).blocks =
-                    Section::from_blocks(&values);
+                Arc::make_mut(&mut out.sections[si as usize]).blocks = Section::from_blocks(values);
             }
         }
         out
@@ -721,6 +741,7 @@ impl VanillaTerrain {
             }
         }
         let baked_min_y = chunk.terrain.min_y();
+        let mut values = [0u32; 4096];
         for si in 0..out.sections.len() as i32 {
             let section_y = out.min_y() + si * 16;
             if section_y >= lo
@@ -734,7 +755,6 @@ impl VanillaTerrain {
                     continue;
                 }
                 if let Some(baked_section) = chunk.baked_biomes().section(baked_si) {
-                    let mut values = [0u32; 4096];
                     for (value, id) in values.iter_mut().zip(baked_section) {
                         *value = u32::from(self.biome_map.get(id.0 as usize).copied().unwrap_or(0));
                     }
@@ -743,7 +763,6 @@ impl VanillaTerrain {
                     continue;
                 }
             }
-            let mut values = [0u32; 4096];
             for (j, value) in values.iter_mut().enumerate() {
                 let x = j as i32 & 15;
                 let z = j as i32 >> 4 & 15;
