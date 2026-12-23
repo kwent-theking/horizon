@@ -4,7 +4,7 @@
 use crate::native_load_context::LoadContext;
 use serde_json::{Map, Value};
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::BTreeMap,
     fs, io,
     path::{Path, PathBuf},
     sync::{
@@ -16,8 +16,6 @@ use std::{
 /// An immutable default-component snapshot. Kept only while a resource load
 /// holds it: a later load reads the files and applies native hooks afresh.
 pub type Defaults = BTreeMap<String, Value>;
-/// The same entries as the item tables compare and save them.
-pub type Compounds = HashMap<String, horizon_core::nbt::Compound>;
 static SHARED: Mutex<Vec<(PathBuf, Weak<ItemDefaults>)>> = Mutex::new(Vec::new());
 
 /// A resource load already reading and applying hooks to `items.json` for a
@@ -212,26 +210,12 @@ impl ItemData {
 /// native changes before publishing this; consumers only borrow its entries.
 pub struct ItemDefaults {
     entries: Arc<Defaults>,
-    /// The entries as NBT, made by the first item table that asks and shared with the others.
-    compounds: OnceLock<Arc<Compounds>>,
     generation: u64,
 }
 
 impl ItemDefaults {
     pub fn entries(&self) -> &BTreeMap<String, Value> {
         &self.entries
-    }
-
-    /// The entries as NBT: `convert`ed once, then the same copy for every caller.
-    pub fn compounds<E>(
-        &self,
-        convert: impl FnOnce(&Defaults) -> Result<Compounds, E>,
-    ) -> Result<Arc<Compounds>, E> {
-        if let Some(compounds) = self.compounds.get() {
-            return Ok(compounds.clone());
-        }
-        let made = Arc::new(convert(&self.entries)?);
-        Ok(self.compounds.get_or_init(|| made).clone())
     }
 
     /// Identity for caches of metadata derived from this snapshot.
@@ -241,7 +225,6 @@ impl ItemDefaults {
 
     /// Apply the registration-time event before the snapshot is shared.
     pub(crate) fn apply_native(&mut self, context: &LoadContext) {
-        self.compounds = OnceLock::new();
         for (item, components) in Arc::make_mut(&mut self.entries) {
             let Value::Object(components) = components else {
                 continue;
@@ -286,7 +269,6 @@ pub fn read(root: &Path) -> io::Result<ItemDefaults> {
     }
     Ok(ItemDefaults {
         entries: Arc::new(entries),
-        compounds: OnceLock::new(),
         generation: next_generation(),
     })
 }
@@ -332,44 +314,6 @@ mod tests {
             2
         );
         fs::remove_dir_all(root).unwrap();
-    }
-
-    /// Every item table of a load holds one NBT copy of the prototypes, and a failed
-    /// conversion is not kept.
-    #[test]
-    fn the_prototypes_become_nbt_once() {
-        let root = std::env::temp_dir().join(format!("horizon-nbt-once-{}", std::process::id()));
-        fs::create_dir_all(&root).unwrap();
-        fs::write(root.join("items.json"), r#"{"a:item": {}}"#).unwrap();
-        let mut defaults = super::read(&root).unwrap();
-        let context = crate::native_load_context::LoadContext::new(
-            crate::native_load_context::DataLoadOrigin::ServerDataLoad,
-            std::sync::Arc::new(crate::native_load_context::LoadInputs::new(
-                Default::default(),
-                root.join("settings"),
-            )),
-            [],
-        );
-        fs::remove_dir_all(root).unwrap();
-        assert_eq!(defaults.compounds(|_| Err("broken")).unwrap_err(), "broken");
-        let convert = |entries: &super::Defaults| {
-            Ok::<_, ()>(
-                entries
-                    .keys()
-                    .map(|k| (k.clone(), Default::default()))
-                    .collect(),
-            )
-        };
-        let first = defaults.compounds(convert).unwrap();
-        assert!(first.contains_key("a:item"));
-        let second = defaults
-            .compounds(|_| -> Result<_, ()> { panic!("converted again") })
-            .unwrap();
-        assert!(std::sync::Arc::ptr_eq(&first, &second));
-        // Native changes replace the entries, so their NBT too.
-        defaults.apply_native(&context);
-        let changed = defaults.compounds(convert).unwrap();
-        assert!(!std::sync::Arc::ptr_eq(&first, &changed));
     }
 
     /// A data pack's stack size is kept to vanilla's 1..=99, so stack
