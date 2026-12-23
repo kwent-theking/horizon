@@ -2772,7 +2772,6 @@ impl Streaming {
             self.protos.insert(key, Some(proto));
             self.written.insert(key);
         }
-        self.ready.touch((x, z), ready_columns::DECORATED);
         for key in &failed {
             self.ready.touch(*key, ready_columns::LOST);
             self.light_views.remove(key);
