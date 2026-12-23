@@ -1081,7 +1081,7 @@ fn filter_blocks(
                     state: resources
                         .transforms
                         .rotate_at(b.state, pos, settings.rotation),
-                    nbt: b.nbt.clone(),
+                    nbt: b.nbt.cloned().map(Box::new),
                 })
         })
         .collect()

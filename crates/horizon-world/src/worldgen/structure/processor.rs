@@ -1402,7 +1402,7 @@ fn process_infos<W: PlacementContext>(
         .any(|p| p.evaluates_entire_piece());
     let mut original = Vec::new();
     let mut processed = Vec::new();
-    for info in template.palettes()[palette].blocks() {
+    for info in template.palettes()[palette].blocks().iter() {
         let relative = StructureTemplate::transform(
             info.pos,
             settings.mirror,
@@ -1416,7 +1416,7 @@ fn process_infos<W: PlacementContext>(
         let mut current = Some(BlockInfo {
             pos,
             state: info.state,
-            nbt: info.nbt.clone(),
+            nbt: info.nbt.cloned().map(Box::new),
         });
         let processors = settings.processors.clone();
         for processor in processors {
@@ -1427,7 +1427,7 @@ fn process_infos<W: PlacementContext>(
         }
         if let Some(value) = current {
             processed.push(value);
-            original.push(info.clone());
+            original.push(info.to_info());
         }
     }
     let processors = settings.processors.clone();
