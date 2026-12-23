@@ -553,8 +553,9 @@ struct PipelineCore<R: RandomSource> {
     picker: GlobalFluidPicker,
     zoom: BiomeZoom,
     biome_cache: BiomeCache,
-    /// Surface levels the aquifers of neighbouring chunks ask for again.
-    surface_levels: Arc<SurfaceLevels>,
+    /// Surface levels the aquifers of neighbouring chunks ask for again;
+    /// `None` without an aquifer.
+    surface_levels: Option<Arc<SurfaceLevels>>,
     /// The terrain density's cell lattice each biome chunk's climate volume
     /// sampled, for the noise fill of this chunk and its -X/-Z neighbours.
     lattice_cache: LatticeCache,
@@ -983,6 +984,7 @@ where
             default("minecraft:lava")?,
             default("minecraft:air")?,
         );
+        let surface_levels = aquifer.is_some().then(Arc::default);
         let core = PipelineCore {
             coordinate_map,
             zoom: BiomeZoom::new(obfuscate_seed(seed)),
@@ -1001,7 +1003,7 @@ where
             extensions,
             picker,
             biome_cache: BiomeCache::new(),
-            surface_levels: Arc::default(),
+            surface_levels,
             lattice_cache: LatticeCache::new(),
             biome_work: ChunkWork::new(),
             carver_cache: CarverCache::new(),
@@ -1550,10 +1552,9 @@ where
                     context,
                 )
                 .map_err(stage("aquifer"))?;
-                let aquifer = if share_levels {
-                    aquifer.with_shared_levels(self.surface_levels.clone())
-                } else {
-                    aquifer
+                let aquifer = match &self.surface_levels {
+                    Some(levels) if share_levels => aquifer.with_shared_levels(levels.clone()),
+                    _ => aquifer,
                 };
                 Box::new(aquifer.for_terrain())
             }
@@ -2743,7 +2744,9 @@ where
     }
     fn release_caches(&self) {
         self.biome_cache.clear();
-        self.surface_levels.clear();
+        if let Some(levels) = &self.surface_levels {
+            levels.clear();
+        }
         self.lattice_cache.clear();
         self.carver_cache.clear();
     }
