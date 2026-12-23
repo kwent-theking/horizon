@@ -19,7 +19,10 @@ use std::{
     },
 };
 
-const TAGS: usize = 512;
+pub(crate) const TAGS: usize = 512;
+/// The high half of the first eight bytes of a live block; the low half is its tag. mimalloc
+/// writes its free list there once the block is freed (`heap_pages`).
+const LIVE_MARK: u32 = 0xC3A5_1DE7;
 /// Blocks allocated while this thread names itself, and past the table's end.
 const UNTAGGED: u32 = 0;
 const NONE: u32 = u32::MAX;
@@ -131,7 +134,7 @@ fn thread_tag() -> u32 {
     tag
 }
 
-fn slot_name(i: u32) -> Option<&'static str> {
+pub(crate) fn slot_name(i: u32) -> Option<&'static str> {
     let i = i as usize;
     let ptr = NAME_PTR.get(i)?.load(Acquire);
     if ptr.is_null() {
@@ -191,6 +194,17 @@ use std::alloc::System as BackingAlloc;
 /// mimalloc with a tag in front of each block (see the module).
 pub struct CensusAllocator;
 
+/// The tag of the live block that mimalloc handed out at `base`, or None when it is free (or was
+/// aligned past its start).
+///
+/// # Safety
+/// `base` is the start of a block in a committed page.
+pub(crate) unsafe fn live_tag(base: *const u8) -> Option<u32> {
+    // SAFETY: a block holds at least eight bytes; volatile, as another thread may write them.
+    let mark = unsafe { base.cast::<u64>().read_volatile() };
+    ((mark >> 32) as u32 == LIVE_MARK).then_some(mark as u32)
+}
+
 /// The header in front of a block of `layout`: 16 bytes, or its alignment.
 fn header(layout: Layout) -> usize {
     layout.align().max(16)
@@ -218,6 +232,8 @@ unsafe impl GlobalAlloc for CensusAllocator {
         // SAFETY: `h` bytes precede the caller's block inside the allocation.
         unsafe {
             let block = base.add(h);
+            base.cast::<u64>()
+                .write(u64::from(LIVE_MARK) << 32 | u64::from(tag));
             block.sub(4).cast::<u32>().write_unaligned(tag);
             block
         }

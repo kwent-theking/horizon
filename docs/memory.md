@@ -104,6 +104,12 @@ Two things to keep in mind when reading it:
 
 The census is for measuring: it is off in players' builds, and `heap_by_tag_mb` is `null` there. An external profiler needed more than 7 GB to run the game under heaptrack (18 GB with line tables); the census needs nothing besides its headers.
 
+### Who keeps part-filled pages: `horizon-ctl memory pages`
+
+mimalloc gives a page back only once no block in it is live, so the memory it has committed can be far more than the live bytes. In an `alloc-census` build a dedicated server answers `horizon-ctl memory pages` with `classes`, one `[block bytes, pages, committed MB, used MB]` row for each block size, and `tags`, one `[tag, live blocks, used MB, free MB]` row for each census tag. The last number is the free memory in the pages the tag's blocks keep, shared alike among the live blocks of a page. Sizes include the census' headers.
+
+Ask only while the server is idle: the walk reads every page, and a page given back meanwhile would crash the server.
+
 ### What the census costs
 
 Measured on Linux (Vulkan, `--offscreen`, `--profile fast`, one commit built with and without `--features alloc-census`), five runs of `horizon-client --benchmark standard` without the census and four with it, alternating, on a machine shared with other builds. Medians of the runs:

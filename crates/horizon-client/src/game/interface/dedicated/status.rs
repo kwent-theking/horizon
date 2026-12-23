@@ -181,6 +181,8 @@ impl Game<'_> {
                 }),
                 // `horizon-ctl memory`: what holds the server's memory (memory.rs).
                 _ if request.line.trim() == "memory" => self.memory_value(),
+                // `horizon-ctl memory pages`: which blocks keep part-filled pages, while idle.
+                Some(("memory", "pages")) => super::super::memory::heap_pages(),
                 // A proxy reading whether it may send players here (transfer.rs).
                 _ if request.line.trim() == "transfer-status" => self.transfer_status(),
                 Some(("server-events", since)) => {
