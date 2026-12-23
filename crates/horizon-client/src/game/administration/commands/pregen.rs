@@ -242,6 +242,11 @@ impl Game<'_> {
             .is_some_and(|t| t.dim == self.dim && !t.paused)
     }
 
+    /// Whether a task runs in any level, and is not paused.
+    pub(in crate::game) fn pregen_runs(&self) -> bool {
+        self.cmds.pregen.as_ref().is_some_and(|t| !t.paused)
+    }
+
     /// The level a running task needs ticked, whoever is in it.
     pub(in crate::game) fn pregen_level(&self) -> Option<Dim> {
         self.cmds.pregen.as_ref().map(|t| t.dim)

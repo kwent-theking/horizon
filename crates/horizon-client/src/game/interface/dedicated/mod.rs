@@ -2374,7 +2374,7 @@ const GIVE_BACK_AFTER: [Duration; 2] = [Duration::from_secs(5), Duration::from_s
 /// without this a server that was never empty kept their pages until a restart. Horizon's own.
 const RELEASE_WHILE_BUSY: Duration = Duration::from_secs(300);
 
-/// [`RELEASE_WHILE_BUSY`] while a `/pregen` task is left, which moves far more chunks between the
+/// [`RELEASE_WHILE_BUSY`] while a `/pregen` task runs (not while it is paused), which moves far more chunks between the
 /// workers and the server thread than players do.
 const RELEASE_WHILE_PREGENERATING: Duration = Duration::from_secs(10);
 
@@ -3522,10 +3522,9 @@ impl Game<'_> {
     /// While players are on or a `/pregen` task is left, the threads give back what their heaps
     /// hold free every [`RELEASE_WHILE_BUSY`] or [`RELEASE_WHILE_PREGENERATING`].
     fn give_memory_back_when_empty(&self, state: &mut ServerState, players: usize, now: Instant) {
-        let pregenerating = self.pregen_level().is_some();
-        let busy = players > 0 || pregenerating;
+        let busy = players > 0 || self.pregen_level().is_some();
         if !empty_pass_due(&mut state.empty_since, &mut state.given_back, busy, now) {
-            let every = if pregenerating {
+            let every = if self.pregen_runs() {
                 RELEASE_WHILE_PREGENERATING
             } else {
                 RELEASE_WHILE_BUSY
