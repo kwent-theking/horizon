@@ -284,7 +284,6 @@ impl TemplateStore {
         if let Some(found) = self.loaded.read().unwrap().get(id) {
             return found.clone();
         }
-        let _tag = horizon_threads::heap_tag("worldgen.template");
         let bytes = match self.pack_templates.get(id) {
             Some(resource) => resource.read().ok(),
             None => template_path(&self.dir, id)
@@ -295,6 +294,7 @@ impl TemplateStore {
             flate2::read::GzDecoder::new(bytes.as_slice())
                 .read_to_end(&mut raw)
                 .ok()?;
+            let _kept = horizon_threads::long_lived("worldgen.template");
             StructureTemplate::from_bytes_upgraded(
                 &raw,
                 Limits::templates(),
@@ -303,6 +303,7 @@ impl TemplateStore {
             )
             .ok()
         });
+        let _kept = horizon_threads::long_lived("worldgen.template");
         // StructureTemplateManager.getOrCreate: missing templates are empty.
         let mut loaded = loaded.unwrap_or_else(StructureTemplate::empty);
         loaded.location = id.into();
@@ -455,6 +456,8 @@ impl StructureResources {
         if let Some(found) = self.saved_elements.read().unwrap().get(&key) {
             return Ok(found.clone());
         }
+        let _kept = horizon_threads::long_lived("worldgen.saved_element");
+        let key = key.clone();
         let decoded = Arc::new(decode(element)?);
         let mut kept = self.saved_elements.write().unwrap();
         Ok(kept.entry(key).or_insert(decoded).clone())

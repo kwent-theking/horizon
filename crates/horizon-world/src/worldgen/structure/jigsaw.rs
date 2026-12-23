@@ -567,6 +567,7 @@ impl Pools {
         if let Some(found) = self.decoded.read().unwrap().get(name) {
             return found.clone();
         }
+        let _kept = horizon_threads::long_lived("worldgen.pool");
         let pool = self.raw.get(name).and_then(|json| {
             let value: Value = serde_json::from_str(json).ok()?;
             let (mut templates, mut entries, mut raw, mut rules, mut limits) =

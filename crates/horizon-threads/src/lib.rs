@@ -19,6 +19,8 @@ pub mod heap_census;
 pub mod heap_owner;
 /// How full the allocator's pages are: measuring only.
 pub mod heap_pages;
+pub mod long_lived;
+pub use long_lived::long_lived;
 #[cfg(target_os = "linux")]
 pub mod heap_sample;
 pub mod jobs;
@@ -779,7 +781,7 @@ pub fn catch_stop_signals() {}
 #[cfg(all(target_os = "linux", not(feature = "test-allocation-count")))]
 pub type Allocator = heap_sample::SamplingAllocator;
 #[cfg(all(not(target_os = "linux"), not(feature = "test-allocation-count")))]
-pub type Allocator = mimalloc::MiMalloc;
+pub type Allocator = long_lived::Allocator;
 /// The game's mimalloc allocator.
 #[cfg(not(feature = "test-allocation-count"))]
 pub const ALLOCATOR: Allocator = Allocator {};

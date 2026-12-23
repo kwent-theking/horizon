@@ -88,20 +88,23 @@ unsafe impl GlobalAlloc for SamplingAllocator {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
         if !ON.load(Relaxed) {
             // SAFETY: the caller's contract.
-            return unsafe { mimalloc::MiMalloc.alloc(layout) };
+            return unsafe { crate::long_lived::Allocator.alloc(layout) };
         }
         // SAFETY: the caller's contract.
-        sampled(unsafe { mimalloc::MiMalloc.alloc(layout) }, layout.size())
+        sampled(
+            unsafe { crate::long_lived::Allocator.alloc(layout) },
+            layout.size(),
+        )
     }
     #[inline]
     unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
         if !ON.load(Relaxed) {
             // SAFETY: the caller's contract.
-            return unsafe { mimalloc::MiMalloc.alloc_zeroed(layout) };
+            return unsafe { crate::long_lived::Allocator.alloc_zeroed(layout) };
         }
         // SAFETY: the caller's contract.
         sampled(
-            unsafe { mimalloc::MiMalloc.alloc_zeroed(layout) },
+            unsafe { crate::long_lived::Allocator.alloc_zeroed(layout) },
             layout.size(),
         )
     }
@@ -112,18 +115,18 @@ unsafe impl GlobalAlloc for SamplingAllocator {
             return;
         }
         // SAFETY: the caller's contract.
-        unsafe { mimalloc::MiMalloc.dealloc(block, layout) }
+        unsafe { crate::long_lived::Allocator.dealloc(block, layout) }
     }
     #[inline]
     unsafe fn realloc(&self, block: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
         on_free(block);
         if !ON.load(Relaxed) {
             // SAFETY: the caller's contract.
-            return unsafe { mimalloc::MiMalloc.realloc(block, layout, new_size) };
+            return unsafe { crate::long_lived::Allocator.realloc(block, layout, new_size) };
         }
         // SAFETY: the caller's contract.
         sampled(
-            unsafe { mimalloc::MiMalloc.realloc(block, layout, new_size) },
+            unsafe { crate::long_lived::Allocator.realloc(block, layout, new_size) },
             new_size,
         )
     }

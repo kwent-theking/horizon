@@ -584,6 +584,7 @@ impl StructureTemplate {
             return &[];
         };
         palette.jigsaws.get_or_init(|| {
+            let _kept = horizon_threads::long_lived("worldgen.jigsaws");
             palette
                 .blocks
                 .iter()
