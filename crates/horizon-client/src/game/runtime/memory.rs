@@ -437,15 +437,24 @@ fn unattributed(resident: Option<u64>, named: usize) -> Option<f64> {
 }
 
 /// How full the allocator's pages are, in a build with the `alloc-census` feature, otherwise null:
-/// `classes` as `[block bytes, pages, committed MB, used MB]`, `tags` as `[name, blocks, used MB,
-/// free MB in the pages they keep]`. For an idle server only (`horizon_threads::heap_pages`).
+/// `classes` as `[block bytes, pages, reserved MB, touched MB, used MB, live MB]`, `tags` as
+/// `[name, blocks, used MB, free MB in the pages they keep]`. For an idle server only (`horizon_threads::heap_pages`).
 pub(super) fn heap_pages() -> Value {
     if !horizon_threads::HEAP_CENSUS {
         return Value::Null;
     }
     let report = horizon_threads::heap_pages::report();
     let classes: Vec<_> = (report.classes.iter())
-        .map(|c| (c.block, c.pages, mb(c.committed), mb(c.used)))
+        .map(|c| {
+            (
+                c.block,
+                c.pages,
+                mb(c.reserved),
+                mb(c.touched),
+                mb(c.used),
+                mb(c.live),
+            )
+        })
         .collect();
     let tags: Vec<_> = (report.tags.iter())
         .map(|t| (t.name, t.blocks, mb(t.used), mb(t.kept_free as usize)))

@@ -18,10 +18,15 @@ pub struct SizeClass {
     /// Bytes of one block.
     pub block: usize,
     pub pages: usize,
-    /// Bytes of the blocks handed out at least once, which is what a page commits.
-    pub committed: usize,
-    /// Bytes of the live blocks.
+    /// Bytes the pages have room for.
+    pub reserved: usize,
+    /// Bytes of the blocks handed out at least once: the part of a page that was touched.
+    pub touched: usize,
+    /// Bytes of the blocks mimalloc counts as in use: the live ones, and those another thread
+    /// freed that the page's own thread has not taken back yet.
     pub used: usize,
+    /// Bytes of the live blocks.
+    pub live: usize,
 }
 
 /// What the blocks of one census tag take.
@@ -46,7 +51,8 @@ pub struct Report {
 #[derive(Clone, Copy)]
 struct Page {
     at: usize,
-    committed: usize,
+    reserved: usize,
+    touched: usize,
     used: usize,
     block: usize,
 }
@@ -81,7 +87,8 @@ unsafe extern "C" fn visit_page(
     }
     pages.push(Page {
         at: area.blocks as usize,
-        committed: area.committed,
+        reserved: area.reserved,
+        touched: area.committed,
         used: area.used,
         block: area.full_block_size,
     });
@@ -97,16 +104,18 @@ fn add_up(pages: &[Page], tag_at: impl Fn(usize) -> Option<u32>) -> Report {
         let class = classes.entry(page.block).or_default();
         class.block = page.block;
         class.pages += 1;
-        class.committed += page.committed;
+        class.reserved += page.reserved;
+        class.touched += page.touched;
         class.used += page.used * page.block;
         live.clear();
         live.extend(
-            (0..page.committed / page.block)
+            (0..page.touched / page.block)
                 .filter_map(|i| tag_at(page.at + i * page.block))
                 .map(|tag| tag as usize)
                 .filter(|&tag| tag < TAGS),
         );
-        let free = page.committed.saturating_sub(page.used * page.block) as f64;
+        class.live += live.len() * page.block;
+        let free = page.touched.saturating_sub(live.len() * page.block) as f64;
         for &tag in &live {
             tags[tag].blocks += 1;
             tags[tag].used += page.block;
@@ -152,13 +161,14 @@ mod tests {
     fn free_blocks_are_shared_among_the_blocks_that_keep_their_page() {
         let page = |at, used| Page {
             at,
-            committed: 400,
+            reserved: 800,
+            touched: 400,
             used,
             block: 100,
         };
-        // Slot 0 has one block, slot 1 one block, then a page with no block of the census.
+        // One block each of slots 0 and 1 and one freed by another thread; a full page; an empty one.
         let report = add_up(
-            &[page(1000, 2), page(2000, 4), page(3000, 0)],
+            &[page(1000, 3), page(2000, 4), page(3000, 0)],
             |at| match at {
                 1000 => Some(0),
                 1300 => Some(1),
@@ -171,8 +181,10 @@ mod tests {
             [SizeClass {
                 block: 100,
                 pages: 3,
-                committed: 1200,
-                used: 600
+                reserved: 2400,
+                touched: 1200,
+                used: 700,
+                live: 600
             }]
         );
         let blocks: Vec<_> = report
