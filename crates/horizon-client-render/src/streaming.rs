@@ -1266,12 +1266,31 @@ pub struct StreamingCommit {
     paused: bool,
 }
 
-/// What `complete_commit`'s `decorated` cleanup looked at last: the cleanup runs again only when
-/// this differs, a mark was added or a keeper left (`dirty`).
+/// When `complete_commit`'s `decorated` cleanup has to run: only after something that keeps a mark
+/// (a proto, a finishing job, a resident or lent chunk) may have left it without one.
 #[derive(Default)]
 struct DecoratedScan {
+    /// What the last update saw. A difference alone is no reason to run; debug builds check then
+    /// that the cleanup had nothing to do.
     seen: Option<DecoratedSeen>,
+    /// A keeper left, or a mark came without one.
     dirty: bool,
+    /// Columns were lent at the last update: which ones may change unseen.
+    lent: bool,
+}
+impl DecoratedScan {
+    /// Whether the cleanup has to run now, and whether anything changed at all since the last
+    /// update.
+    fn due(&mut self, seen: DecoratedSeen, world: &World) -> (bool, bool) {
+        let changed = self.seen != Some(seen);
+        let kept_chunks = self.seen.is_some_and(|last| {
+            last.chunks.0 == seen.chunks.0 && only_gained_columns(world, last.chunks.1)
+        });
+        let lent = seen.lent.0 != 0;
+        let due = std::mem::take(&mut self.dirty) || !kept_chunks || lent || self.lent;
+        (self.lent, self.seen) = (lent, Some(seen));
+        (due, changed)
+    }
 }
 
 /// The sets that keep a `decorated` mark, as far as a change shows in a count: the world's
@@ -2713,14 +2732,19 @@ impl Streaming {
     /// column now, it may have to be asked for again: the next update scans the areas.
     fn column_settled(&mut self, key: (i32, i32), world: &World) {
         self.result_arrived();
-        let held = world.chunks.contains_key(&key)
-            || self.protos.contains_key(&key)
-            || self.finishing.contains(&key)
-            || self.generating.contains(&key)
-            || self.failed.contains(&key);
-        if !held {
+        if self.keeps_mark(key, world) {
+            return;
+        }
+        self.decorated_scan.dirty = true;
+        if !self.generating.contains(&key) && !self.failed.contains(&key) {
             self.generation_scan.invalidate();
         }
+    }
+    /// Whether column `key` is here in a form that keeps its `decorated` mark.
+    fn keeps_mark(&self, key: (i32, i32), world: &World) -> bool {
+        world.chunks.contains_key(&key)
+            || self.protos.contains_key(&key)
+            || self.finishing.contains(&key)
     }
     fn receive_decorated(
         &mut self,
@@ -2765,7 +2789,7 @@ impl Streaming {
         // around it wait for the failed one, which is asked for again later.
         if failed.is_empty() {
             self.decorated.insert((x, z));
-            self.decorated_scan.dirty = true;
+            self.decorated_scan.dirty |= !self.keeps_mark((x, z), world);
         }
         if world.chunks.contains_key(&(x, z)) {
             return;
@@ -2854,7 +2878,6 @@ impl Streaming {
         let key = (chunk.x, chunk.z);
         self.generating.remove(&key);
         self.finishing.remove(&key);
-        self.decorated_scan.dirty = true;
         // A column adopted into this world (e.g., on region merge) while an
         // earlier load/finish job was in flight is already live: drop the
         // stale result so it cannot overwrite the live chunk, its block
@@ -3317,7 +3340,6 @@ impl Streaming {
                         self.light_views.remove(&(x, z));
                         self.protos.insert((x, z), Some(proto));
                         if decorated || !self.decorates {
-                            self.decorated_scan.dirty = true;
                             self.decorated.insert((x, z));
                         }
                     }
@@ -3559,22 +3581,26 @@ impl Streaming {
         columns.clear();
         let mut hz_laps = crate::spans::laps();
         // The marks only lose a column when what keeps it (a proto, a finishing job, a resident or lent
-        // chunk) goes: with none of those seen and no mark added since, the pass finds nothing.
+        // chunk) goes: while those only come, the pass finds nothing.
         let seen = DecoratedSeen::of(self, world);
-        if self.decorated_scan.dirty
-            || self.decorated_scan.seen != Some(seen)
-            || !removed.is_empty()
+        let (due, changed) = self.decorated_scan.due(seen, world);
         {
-            self.decorated_scan.dirty = false;
-            self.decorated_scan.seen = Some(seen);
             let (protos, finishing) = (&self.protos, &self.finishing);
             let lent = self.lent.as_deref();
-            self.decorated.retain(|k| {
+            let kept = |k: &(i32, i32)| {
                 protos.contains_key(k)
                     || finishing.contains(k)
                     || world.chunks.contains_key(k)
                     || lent.is_some_and(|l| l.contains(k))
-            });
+            };
+            if due || !removed.is_empty() {
+                self.decorated.retain(kept);
+            } else {
+                debug_assert!(
+                    !changed || self.decorated.iter().all(kept),
+                    "a decorated mark outlived its column"
+                );
+            }
         }
         // Finalize chunks whose neighbourhood is decorated.
         if !self.protos.is_empty() {
@@ -3751,7 +3777,6 @@ impl Streaming {
                     let has_final = keys.iter().any(|k| world.chunks.contains_key(k));
                     if has_final && !self.saves_beside_final {
                         self.decorated.insert((x, z));
-                        self.decorated_scan.dirty = true;
                         waiting.borrow_mut().insert((x, z), false);
                         continue;
                     }
