@@ -1929,8 +1929,9 @@ where
     }
 }
 /// Entries a worker's memo of structure queries takes before it starts over: what a table of
-/// 32,768 buckets holds. One entry more doubles the table, and clearing keeps the larger one.
-const MEMO_LIMIT: usize = 28_672;
+/// 8,192 buckets holds. One entry more doubles the table, and clearing keeps the larger one. Every
+/// worker keeps two, and a quarter of a megabyte each covers the checks of the starts at hand.
+const MEMO_LIMIT: usize = 7_168;
 /// Keeps `value` for `key`, not in `memo` yet, after emptying a full one.
 fn remember<K: Eq + std::hash::Hash, V>(memo: &mut FxHashMap<K, V>, key: K, value: V) {
     if memo.len() >= MEMO_LIMIT {
