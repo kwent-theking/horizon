@@ -1,0 +1,205 @@
+//! How full mimalloc's pages are and whose blocks keep them, for `horizon-ctl memory pages` in a
+//! build with the `alloc-census` feature (measuring only).
+//!
+//! mimalloc gives a page back only once no block in it is live, so a few long-lived blocks can
+//! keep a page of freed ones. The census ([`crate::heap_census`]) marks the start of each live
+//! block; mimalloc writes its free list over a freed block's start, so the mark alone tells live
+//! blocks from free ones and no free list is read. Another thread can give a page back while it
+//! is read, which would fault: ask only when nothing generates, loads or unloads.
+use crate::heap_census::{self, TAGS};
+use libmimalloc_sys as mi;
+
+/// How many pages one walk collects; the walk allocates nothing.
+const WALK_CAPACITY: usize = 1 << 17;
+
+/// The pages of one block size.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SizeClass {
+    /// Bytes of one block.
+    pub block: usize,
+    pub pages: usize,
+    /// Bytes of the blocks handed out at least once, which is what a page commits.
+    pub committed: usize,
+    /// Bytes of the live blocks.
+    pub used: usize,
+}
+
+/// What the blocks of one census tag take.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct TagPages {
+    pub name: &'static str,
+    /// Live blocks, and their bytes with the census' headers and mimalloc's rounding.
+    pub blocks: usize,
+    pub used: usize,
+    /// Bytes of the free blocks in the pages these blocks keep, shared among a page's live
+    /// blocks alike.
+    pub kept_free: f64,
+}
+
+pub struct Report {
+    /// Smallest blocks first.
+    pub classes: Vec<SizeClass>,
+    /// The tags that keep most free memory first.
+    pub tags: Vec<TagPages>,
+}
+
+#[derive(Clone, Copy)]
+struct Page {
+    at: usize,
+    committed: usize,
+    used: usize,
+    block: usize,
+}
+
+/// mimalloc's `mi_heap_t`, opaque here.
+#[repr(C)]
+struct Heap {
+    _private: [u8; 0],
+}
+
+unsafe extern "C" {
+    fn mi_heap_main() -> *mut Heap;
+    fn mi_heap_visit_blocks(
+        heap: *mut Heap,
+        visit_all_blocks: bool,
+        visitor: mi::mi_block_visit_fun,
+        arg: *mut std::ffi::c_void,
+    ) -> bool;
+}
+
+unsafe extern "C" fn visit_page(
+    _heap: *const mi::mi_heap_t,
+    area: *const mi::mi_heap_area_t,
+    _block: *mut std::ffi::c_void,
+    _block_size: usize,
+    arg: *mut std::ffi::c_void,
+) -> bool {
+    // SAFETY: mimalloc passes a live area, and `arg` is the list `report` fills.
+    let (area, pages) = unsafe { (&*area, &mut *arg.cast::<Vec<Page>>()) };
+    if pages.len() == pages.capacity() {
+        return false;
+    }
+    pages.push(Page {
+        at: area.blocks as usize,
+        committed: area.committed,
+        used: area.used,
+        block: area.full_block_size,
+    });
+    true
+}
+
+/// Adds up `pages`, reading the tag of the live block at an address with `tag_at`.
+fn add_up(pages: &[Page], tag_at: impl Fn(usize) -> Option<u32>) -> Report {
+    let mut classes = std::collections::BTreeMap::<usize, SizeClass>::new();
+    let mut tags = vec![TagPages::default(); TAGS];
+    let mut live = Vec::new();
+    for page in pages.iter().filter(|page| page.block > 0) {
+        let class = classes.entry(page.block).or_default();
+        class.block = page.block;
+        class.pages += 1;
+        class.committed += page.committed;
+        class.used += page.used * page.block;
+        live.clear();
+        live.extend(
+            (0..page.committed / page.block)
+                .filter_map(|i| tag_at(page.at + i * page.block))
+                .map(|tag| tag as usize)
+                .filter(|&tag| tag < TAGS),
+        );
+        let free = page.committed.saturating_sub(page.used * page.block) as f64;
+        for &tag in &live {
+            tags[tag].blocks += 1;
+            tags[tag].used += page.block;
+            tags[tag].kept_free += free / live.len() as f64;
+        }
+    }
+    for (slot, tag) in tags.iter_mut().enumerate() {
+        tag.name = heap_census::slot_name(slot as u32).unwrap_or("untagged");
+    }
+    tags.retain(|tag| tag.blocks > 0);
+    tags.sort_by(|a, b| b.kept_free.total_cmp(&a.kept_free));
+    Report {
+        classes: classes.into_values().collect(),
+        tags,
+    }
+}
+
+/// The pages of this process now. Only in a build whose allocator is the census, and only while
+/// the other threads neither allocate nor free much (see the module).
+pub fn report() -> Report {
+    let mut pages: Vec<Page> = Vec::with_capacity(WALK_CAPACITY);
+    // SAFETY: walks the main heap's pages with a visitor that pushes within the capacity.
+    unsafe {
+        mi_heap_visit_blocks(
+            mi_heap_main(),
+            false,
+            Some(visit_page),
+            (&raw mut pages).cast(),
+        );
+    }
+    // SAFETY: `at` is the start of a block a page handed out, which is committed memory of at
+    // least eight bytes while the page stays, and it stays as long as the caller keeps the rule.
+    add_up(&pages, |at| unsafe {
+        heap_census::live_tag(at as *const u8)
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn free_blocks_are_shared_among_the_blocks_that_keep_their_page() {
+        let page = |at, used| Page {
+            at,
+            committed: 400,
+            used,
+            block: 100,
+        };
+        // Slot 0 has one block, slot 1 one block, then a page with no block of the census.
+        let report = add_up(
+            &[page(1000, 2), page(2000, 4), page(3000, 0)],
+            |at| match at {
+                1000 => Some(0),
+                1300 => Some(1),
+                2000..=2300 => Some(1),
+                _ => None,
+            },
+        );
+        assert_eq!(
+            report.classes,
+            [SizeClass {
+                block: 100,
+                pages: 3,
+                committed: 1200,
+                used: 600
+            }]
+        );
+        let blocks: Vec<_> = report
+            .tags
+            .iter()
+            .map(|t| (t.blocks, t.kept_free))
+            .collect();
+        assert_eq!(blocks.len(), 2);
+        assert!(blocks.contains(&(1, 100.0)) && blocks.contains(&(5, 100.0)));
+    }
+
+    #[test]
+    #[cfg(not(miri))]
+    fn a_blocks_mark_goes_when_it_is_freed() {
+        use crate::heap_census::{CensusAllocator, live_tag};
+        use std::alloc::{GlobalAlloc, Layout};
+        let layout = Layout::from_size_align(240, 8).unwrap();
+        // Neighbours that stay keep the page while the block is freed.
+        // SAFETY: nonzero layouts, each block freed once with its own layout.
+        unsafe {
+            let blocks: Vec<_> = (0..8).map(|_| CensusAllocator.alloc(layout)).collect();
+            assert!(blocks.iter().all(|b| live_tag(b.sub(16)).is_some()));
+            CensusAllocator.dealloc(blocks[3], layout);
+            assert!(live_tag(blocks[3].sub(16)).is_none());
+            for i in [0, 1, 2, 4, 5, 6, 7] {
+                CensusAllocator.dealloc(blocks[i], layout);
+            }
+        }
+    }
+}

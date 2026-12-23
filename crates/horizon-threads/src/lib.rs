@@ -16,6 +16,8 @@ pub mod file_publish;
 pub mod heap_census;
 /// Which heap, that is which thread, holds the memory: measuring only (#19332).
 pub mod heap_owner;
+/// How full the allocator's pages are: measuring only.
+pub mod heap_pages;
 #[cfg(target_os = "linux")]
 pub mod heap_sample;
 pub mod jobs;

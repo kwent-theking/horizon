@@ -436,6 +436,23 @@ fn unattributed(resident: Option<u64>, named: usize) -> Option<f64> {
     resident.map(|r| mb_signed(r as i64 - named as i64))
 }
 
+/// How full the allocator's pages are, in a build with the `alloc-census` feature, otherwise null:
+/// `classes` as `[block bytes, pages, committed MB, used MB]`, `tags` as `[name, blocks, used MB,
+/// free MB in the pages they keep]`. For an idle server only (`horizon_threads::heap_pages`).
+pub(super) fn heap_pages() -> Value {
+    if !horizon_threads::HEAP_CENSUS {
+        return Value::Null;
+    }
+    let report = horizon_threads::heap_pages::report();
+    let classes: Vec<_> = (report.classes.iter())
+        .map(|c| (c.block, c.pages, mb(c.committed), mb(c.used)))
+        .collect();
+    let tags: Vec<_> = (report.tags.iter())
+        .map(|t| (t.name, t.blocks, mb(t.used), mb(t.kept_free as usize)))
+        .collect();
+    serde_json::json!({ "classes": classes, "tags": tags })
+}
+
 /// mimalloc's heaps and their big pages, for a build with the `heap-owner` feature.
 #[derive(Serialize)]
 struct Heaps {
