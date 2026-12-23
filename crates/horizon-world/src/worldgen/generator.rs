@@ -2021,6 +2021,16 @@ where
         context.reset();
     }
 }
+/// Entries a worker's memo of structure queries takes before it starts over: what a table of
+/// 32,768 buckets holds. One entry more doubles the table, and clearing keeps the larger one.
+const MEMO_LIMIT: usize = 28_672;
+/// Keeps `value` for `key`, not in `memo` yet, after emptying a full one.
+fn remember<K: Eq + std::hash::Hash, V>(memo: &mut FxHashMap<K, V>, key: K, value: V) {
+    if memo.len() >= MEMO_LIMIT {
+        memo.clear();
+    }
+    memo.insert(key, value);
+}
 /// Biome and height queries for structure generation on one worker.
 pub(super) struct StructureQueries<'a, R: RandomSource> {
     pipeline: &'a Pipeline<R>,
@@ -2043,10 +2053,7 @@ where
             return *h;
         }
         let h = self.pipeline.base_height(self.worker, x, z, kind);
-        if self.worker.heights.len() > 65536 {
-            self.worker.heights.clear();
-        }
-        self.worker.heights.insert((x, z, kind as u8), h);
+        remember(&mut self.worker.heights, (x, z, kind as u8), h);
         h
     }
     /// JigsawPlacement.couldStructureExistInColumn: one resolver for the
@@ -2157,10 +2164,7 @@ where
             return id;
         }
         let id = self.noise_biomes(&[quart])[0];
-        if self.worker.structure_biomes.len() >= 1 << 16 {
-            self.worker.structure_biomes.clear();
-        }
-        self.worker.structure_biomes.insert(quart, id);
+        remember(&mut self.worker.structure_biomes, quart, id);
         id
     }
     fn noise_biomes(&mut self, quarts: &[[i32; 3]]) -> Vec<BiomeId> {
@@ -5339,6 +5343,17 @@ mod tests {
             surface.is_none() && spans.is_empty(),
             "direct sampling retains End void"
         );
+    }
+
+    #[test]
+    fn a_full_memo_starts_over_without_growing() {
+        let mut memo = FxHashMap::default();
+        for i in 0..3 * MEMO_LIMIT as i32 {
+            remember(&mut memo, [i, 0, -i], i);
+            assert!(memo.len() <= MEMO_LIMIT);
+            assert_eq!(memo.get(&[i, 0, -i]), Some(&i));
+        }
+        assert_eq!(memo.capacity(), MEMO_LIMIT);
     }
 
     #[test]
