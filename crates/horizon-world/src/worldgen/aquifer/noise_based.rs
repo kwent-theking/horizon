@@ -1,5 +1,5 @@
 //! Stateful 26.4 underground fluid and pressure selection.
-use super::{AquiferField, AquiferSamplers, FluidPicker, FluidStatus};
+use super::{AquiferField, AquiferSamplers, FluidPicker, FluidStatus, SurfaceLevels};
 use crate::registry::{BlockRegistry, BlockStateId};
 use horizon_core::{
     density::{SampleError, SamplerContext},
@@ -8,6 +8,7 @@ use horizon_core::{
     position::{BlockPos, ChunkPos},
     random::{PositionalRandom, RandomSource},
 };
+use std::sync::Arc;
 
 const WAY_BELOW_MIN_Y: i32 = -32512;
 const FLOWING_UPDATE_GAP: i32 = 44;
@@ -159,6 +160,7 @@ pub struct NoiseBasedAquifer<P, F, B> {
     surface_size: [i32; 2],
     surfaces: Vec<i32>,
     surface_extra: FxHashMap<i64, i32>,
+    shared_levels: Option<Arc<SurfaceLevels>>,
     /// The anchor `cells` holds, once all 12 of its cells are in the grid.
     anchor: Option<[i32; 3]>,
     /// The column `cells.horizontal` was computed for.
@@ -238,6 +240,7 @@ impl<P: FluidPicker, F: PositionalRandom, B: AquiferBlockStates> NoiseBasedAquif
             surface_size: [0; 2],
             surfaces: Vec::new(),
             surface_extra: FxHashMap::default(),
+            shared_levels: None,
             // The common sea-to-lava sweep spans about ten 12-block bands.
             // A single-column query has no adjacent columns to reuse them.
             bands: if volume.sizes()[0] == 1 && volume.sizes()[2] == 1 {
@@ -272,6 +275,14 @@ impl<P: FluidPicker, F: PositionalRandom, B: AquiferBlockStates> NoiseBasedAquif
         let skip_grid = max_surface.wrapping_add(12).div_euclid(12).wrapping_add(1);
         result.skip_above_y = skip_grid.wrapping_mul(12).wrapping_add(11).wrapping_sub(1);
         Ok(result)
+    }
+    /// Share the surface levels asked for outside this aquifer's own grid
+    /// with other chunks' aquifers. Only for one and the same surface sampler,
+    /// and only when its values depend on nothing but the position: no
+    /// blending, no beardifier.
+    pub fn with_shared_levels(mut self, levels: Arc<SurfaceLevels>) -> Self {
+        self.shared_levels = Some(levels);
+        self
     }
     /// Read-only diagnostic state; enumeration never populates a cache.
     pub fn cached_cells(&self) -> impl Iterator<Item = (i64, Option<FluidStatus>)> + '_ {
@@ -350,9 +361,19 @@ impl<P: FluidPicker, F: PositionalRandom, B: AquiferBlockStates> NoiseBasedAquif
         if let Some(level) = self.surface_extra.get(&key) {
             return Ok(*level);
         }
-        let level = self
-            .sample(AquiferField::SurfaceLevel, context, [sx, 0, sz])?
-            .floor() as i32;
+        let shared = self.shared_levels.as_ref();
+        let level = match shared.and_then(|levels| levels.get([qx, qz])) {
+            Some(level) => level,
+            None => {
+                let level = self
+                    .sample(AquiferField::SurfaceLevel, context, [sx, 0, sz])?
+                    .floor() as i32;
+                if let Some(levels) = shared {
+                    levels.insert([qx, qz], level);
+                }
+                level
+            }
+        };
         self.surface_extra.insert(key, level);
         Ok(level)
     }
@@ -895,7 +916,6 @@ mod tests {
     use crate::worldgen::aquifer::GlobalFluidPicker;
     use horizon_core::nbt::Tag;
     use horizon_core::{density::DensitySampler, random::LegacyPositionalRandom};
-    use std::sync::Arc;
 
     /// States as `(name, level)`; each name's first state is its default.
     pub(super) fn registry(states: &[(&str, &str)]) -> BlockRegistry {

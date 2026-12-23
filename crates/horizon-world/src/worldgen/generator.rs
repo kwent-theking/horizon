@@ -12,7 +12,7 @@ use super::{
     anchor::WorldGenerationContext,
     aquifer::{
         AquiferConfig, AquiferField, AquiferSamplers, DisabledAquifer, GlobalFluidPicker,
-        NoiseBasedAquifer, RegistryAquiferBlockStates,
+        NoiseBasedAquifer, RegistryAquiferBlockStates, SurfaceLevels,
     },
     biome::BiomeId,
     biome_chunk::{BiomeChunk, BiomeRegionError, BlockBiomeChunk, bake_block_biomes},
@@ -553,6 +553,8 @@ struct PipelineCore<R: RandomSource> {
     picker: GlobalFluidPicker,
     zoom: BiomeZoom,
     biome_cache: BiomeCache,
+    /// Surface levels the aquifers of neighbouring chunks ask for again.
+    surface_levels: Arc<SurfaceLevels>,
     /// The terrain density's cell lattice each biome chunk's climate volume
     /// sampled, for the noise fill of this chunk and its -X/-Z neighbours.
     lattice_cache: LatticeCache,
@@ -999,6 +1001,7 @@ where
             extensions,
             picker,
             biome_cache: BiomeCache::new(),
+            surface_levels: Arc::default(),
             lattice_cache: LatticeCache::new(),
             biome_work: ChunkWork::new(),
             carver_cache: CarverCache::new(),
@@ -1501,6 +1504,11 @@ where
             .structures
             .as_ref()
             .and_then(|s| s.beardifier(&references, &across, pos));
+        // A structure's or an old chunk's surroundings change the levels, and
+        // a mod's density function may do as it likes.
+        let share_levels = beard.is_none()
+            && blender.is_empty()
+            && super::mod_density_functions::mod_density_function_types().is_empty();
         if beard.is_some() || !blender.is_empty() {
             let mut fields = horizon_core::density::WorldFields::default();
             if let Some(beard) = beard {
@@ -1530,8 +1538,8 @@ where
         worker.timings.structures += lap(&mut clock);
         worker.timings.noise += lap(&mut clock);
         let mut aquifer: Box<dyn TerrainAquifer> = match &self.aquifer {
-            Some(samplers) => Box::new(
-                NoiseBasedAquifer::new(
+            Some(samplers) => {
+                let aquifer = NoiseBasedAquifer::new(
                     AquiferSamplers::new(samplers.clone()),
                     self.picker,
                     self.root
@@ -1541,9 +1549,14 @@ where
                     volume,
                     context,
                 )
-                .map_err(stage("aquifer"))?
-                .for_terrain(),
-            ),
+                .map_err(stage("aquifer"))?;
+                let aquifer = if share_levels {
+                    aquifer.with_shared_levels(self.surface_levels.clone())
+                } else {
+                    aquifer
+                };
+                Box::new(aquifer.for_terrain())
+            }
             None => Box::new(DisabledAquifer::new(
                 self.picker,
                 data.registry.default_state("minecraft:air").unwrap(),
@@ -2730,6 +2743,7 @@ where
     }
     fn release_caches(&self) {
         self.biome_cache.clear();
+        self.surface_levels.clear();
         self.lattice_cache.clear();
         self.carver_cache.clear();
     }
