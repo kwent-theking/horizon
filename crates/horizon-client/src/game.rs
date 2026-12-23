@@ -820,6 +820,9 @@ struct WorldTableInputs {
     conditions: horizon_world::conditions::LoadConditions,
     registry: &'static horizon_world::registry::BlockRegistry,
     recipes_use_class_tags: bool,
+    /// The tables hold what a mod enabled at this load put there; one disabled since would
+    /// leave it in them.
+    mods_shape_recipes: bool,
 }
 
 /// Movement and climbing state tables rebound from `server_items` (remote
@@ -1469,6 +1472,8 @@ struct Game<'a> {
     kept_block_entities: std::cell::RefCell<native_block_entity_draw::KeptGeometry>,
     /// Mod screens' living scenes, per mod and clock id (game/modding/native_scene_live.rs).
     live_scenes: std::cell::RefCell<native_scene_live::LiveScenes>,
+    /// Cached vanilla block-entity world for the most recently drawn scene.
+    scene_world_cache: std::cell::RefCell<native_scene::SceneWorldCache>,
     /// Glyphs from `native_draw_text` (`&self`): uploaded to the font atlas with the frame.
     text_patches: std::cell::RefCell<Vec<horizon_client::font::Patch>>,
     /// Prepared block-entity copies for this frame, in entity-stream order.
@@ -1485,6 +1490,8 @@ struct Game<'a> {
     debug_hitboxes: Vec<mod_api::DebugEntityHitbox>,
     /// Next undrawn mod layer in HUD `gui_layers::order`; `None` while hidden or outside its pass.
     hud_layer_next: Option<usize>,
+    /// What drew in this HUD pass, for the elements that show with a parent.
+    hud_pass: horizon_client::gui_layers::HudPass,
     /// Where each HUD layer drew this frame and the last (`hud_layer_bounds`).
     hud_layers_drawn: horizon_client::gui_layers::LayerBounds,
     /// The mod block entities' view distances, asked of the parts once (`native_block_entity_draw`).
@@ -1860,7 +1867,7 @@ struct Game<'a> {
     tick_scratch: TickScratch,
     tick_chunks: horizon_client::tick_chunk_membership::TickChunkMembership,
     tickets: horizon_client::ticket_levels::ChunkTickets,
-    /// The warm tier of a dedicated server's terrain (`tier_terrain`).
+    /// The warm tier of a server level's terrain (`tier_terrain`).
     terrain_tiers: horizon_client::terrain_tiers::TerrainTiers,
     random_tick_sections: horizon_client::random_tick_sections::RandomTickSections,
     /// The chunks `postprocess_chunks` runs generation's marks on, kept per level.
@@ -2295,6 +2302,8 @@ struct Game<'a> {
     rendered_mobs: std::cell::Cell<usize>,
     /// Whether a native mod requested background blur for this frame (`apply_screen_blur`).
     screen_blur_requested: std::cell::Cell<bool>,
+    /// This frame's `DrawContext::blur_region` calls, which are capped.
+    blur_regions: native_hooks::BlurRegions,
     /// `ServerChunkCache.lastSpawnState` of each level: its spawnable chunks
     /// and each `MobCategory`'s count.
     spawn_counts: HashMap<Dim, (i32, [i32; 8])>,
@@ -2777,7 +2786,7 @@ impl Game<'_> {
             return (player_context && self.held().is_some_and(|s| *s.item == **name))
                 .then_some([0.0, 0.0, 0.0, 1.0, 1.0, 1.0]);
         }
-        if !name.ends_with("shulker_box") {
+        if !self.res.behaviours().is_shulker_box(state) {
             return None;
         }
         let progress = anims.shulkers.get(&pos).map_or(0.0, |s| s.progress);
@@ -3784,13 +3793,14 @@ impl Game<'_> {
     /// rule skips holds none), its forced chunks and its portal tickets. A game
     /// with neither a server nor a player (the headless fixtures) ticks
     /// everywhere.
-    /// A dedicated server's terrain in two tiers (terrain_tiers.rs): the columns of its level
+    /// A server's terrain in two tiers (terrain_tiers.rs): the columns of its level
     /// that simulation can't reach (no chunk within one of them is `FULL` or better on the
     /// simulation track) pack their block words, a few a tick, and unpack when it can again.
     /// `HORIZON_TERRAIN_TIERS=0` keeps every column as it is.
     fn tier_terrain(&mut self) {
         static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        if !self.is_dedicated_server()
+        let integrated = self.serving.is_some();
+        if !(integrated || self.is_dedicated_server())
             || !*ON.get_or_init(|| std::env::var("HORIZON_TERRAIN_TIERS").as_deref() != Ok("0"))
         {
             return;
@@ -3804,8 +3814,18 @@ impl Game<'_> {
                 })
             })
         };
+        // Splitscreen's players are several windows and a swap reaches one: the sections
+        // they hold are left as they are.
+        let windows = self.lan.as_ref().map_or(0, |host| {
+            host.hub
+                .guests
+                .iter()
+                .filter(|g| g.address == horizon_client::lan::conn::MEMORY_ADDRESS && !g.is_fake())
+                .count()
+        });
+        let swaps = (integrated && windows <= 1).then(|| &*horizon_client::lan::handoff::SWAPS);
         self.terrain_tiers
-            .tick(self.ticks, &mut self.world.chunks, reach);
+            .tick(self.ticks, &mut self.world.chunks, reach, swaps);
     }
     fn update_chunk_tickets(&mut self) {
         let rule = self
@@ -4678,7 +4698,10 @@ impl Game<'_> {
         }
         // `ShulkerBoxBlock.useWithoutItem` asks for the lid's room before
         // `openMenu`, so a box that cannot open never reaches the lock.
-        if storage::is_shulker_box(&name) && !self.shulker_can_open(pos) {
+        let shulker_block = self.world.block(pos[0], pos[1], pos[2]);
+        if storage::is_shulker_box(self.res.behaviours(), shulker_block)
+            && !self.shulker_can_open(pos)
+        {
             return;
         }
         // `BaseContainerBlockEntity.createMenu`: a lock the opener cannot
@@ -4919,7 +4942,7 @@ impl Game<'_> {
         // breaking player (`RandomizableContainer.unpackLootTable`): luck,
         // this-entity and the generate-loot trigger. Other containers
         // unpack playerless on break, and a creative break never drops.
-        let loot_player = (!self.creative && storage::is_shulker_box(&facts.name))
+        let loot_player = (!self.creative && storage::is_shulker_box_name(&facts.name))
             .then(|| self.breaking_player())
             .flatten();
         self.unpack_loot(container_loot::LootTarget::Block(key), loot_player);
@@ -5057,6 +5080,17 @@ impl Game<'_> {
                         prevents_melting,
                     );
                 });
+            }
+        }
+        // A mod's box that no drop carried (a wrong tool, a box whose item places
+        // no shulker box) spills its contents. A creative break's box item has
+        // them already (`drop_creative_shulker`).
+        if removed && !(creative && spill::places_shulker_box(self.res.items(), &facts.item)) {
+            for stack in self.pending.take_leftover(pos, &facts.name) {
+                match self.break_collect.as_mut() {
+                    Some(kept) => kept.push(stack),
+                    None => self.pop_resource(pos, stack),
+                }
             }
         }
         self.pending.clear(pos);
@@ -5469,7 +5503,7 @@ impl Game<'_> {
         }
         // ChunkMap still ticks while /tick freeze holds block/entity ticks.
         if !running {
-            self.answer_region_claims();
+            self.land_frozen_level();
             span("save_chunks_eagerly", || self.save_chunks_eagerly());
         }
         self.begin_ordered_ticks();
@@ -6523,6 +6557,7 @@ impl Game<'_> {
         Ok(())
     }
 
+    #[cfg(test)]
     fn finish_open_world(&mut self, prepared: world_loading::PreparedWorld) -> Result<()> {
         self.finish_open_world_with_sync(prepared, None)
     }
@@ -6608,13 +6643,6 @@ impl Game<'_> {
         )
         .map_err(|e| format!("world registries: {e}"))?;
         drop(sync_step);
-        // Adopt the no-pack preload before mod hooks below call `registry_sync()`;
-        // otherwise `sync_data` misses the cache and builds network recipes twice (#25257).
-        if let Some(sync) = sync {
-            horizon_client::spans::startup::time("server.sync_adopt", || {
-                sync.adopt(&pack_files(&self.world_tables))
-            });
-        }
         // Warm this world's pack-aware loot data before gameplay can unpack
         // a container's pending table on its first inventory access.
         startup::time("open.loot", || self.load_server_loot());
@@ -6627,6 +6655,14 @@ impl Game<'_> {
         // server event; their randoms are seeded on the first raid tick.
         if self.remote.is_none() {
             self.read_raids();
+        }
+        // Adopt the no-pack preload before mod hooks below call `registry_sync()`;
+        // otherwise `sync_data` misses the cache and builds network recipes twice (#25257).
+        // No earlier: it waits for the preload, which has the work above to finish beside.
+        if let Some(sync) = sync {
+            horizon_client::spans::startup::time("server.sync_adopt", || {
+                sync.adopt(&pack_files(&self.world_tables))
+            });
         }
         self.announce_data_bound(mod_api::TagsUpdateCause::ServerDataLoad { reload: false });
         self.announce_loot_tables_all_loaded(false);
@@ -8769,6 +8805,7 @@ impl Game<'_> {
         else {
             return Ok(false);
         };
+        self.blur_regions.begin_frame();
         // A pack reload covers the frame with its progress (`LoadingOverlay`)
         // until its fade-out finishes, unless a mod hides it in
         // `reload_overlay`: then the frame below draws the world or screen as
@@ -11978,6 +12015,7 @@ impl<'a> Game<'a> {
             glint_frame: Default::default(),
             kept_block_entities: Default::default(),
             live_scenes: Default::default(),
+            scene_world_cache: Default::default(),
             text_patches: Default::default(),
             prepared_model_draws: Default::default(),
             particle_quads: Default::default(),
@@ -11987,6 +12025,7 @@ impl<'a> Game<'a> {
             debug_renderers_version: None,
             debug_hitboxes: Vec::new(),
             hud_layer_next: None,
+            hud_pass: Default::default(),
             hud_layers_drawn: Default::default(),
             mod_view_distances: Default::default(),
             item_level_cache: Default::default(),
@@ -12401,6 +12440,7 @@ impl<'a> Game<'a> {
             dynamic_resolution: Default::default(),
             rendered_mobs: Default::default(),
             screen_blur_requested: Default::default(),
+            blur_regions: Default::default(),
             spawn_counts: HashMap::new(),
             spawn_policies: HashMap::new(),
             passages: Default::default(),
@@ -12811,10 +12851,16 @@ pub(crate) fn run_with(
         pack_error = Some(e.to_string());
         mods::content_root(&vanilla_root, &options.mods)
     })?;
+    let world = launch_world(&options);
+    if options.execution_role.is_dedicated_server()
+        && let Some(dir) = world.as_deref()
+    {
+        dedicated::preload_provenance(std::path::Path::new(dir));
+    }
     let mut loaded = load_resources(
         selected_root,
         pack_finders::data_packs(&options.mods),
-        launch_world(&options).as_deref(),
+        world.as_deref(),
         &vanilla_root,
         &early_settings,
         started,

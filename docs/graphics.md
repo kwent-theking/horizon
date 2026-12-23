@@ -57,7 +57,7 @@ Every preset also turns on the optimizations that leave the picture as it is: as
 | Page | Setting | Stored in |
 | --- | --- | --- |
 | General | vanilla's graphics preset, render distance, simulation distance, brightness, GUI scale, fullscreen, exclusive fullscreen and its mode, VSync, max framerate, inactivity framerate, menu background blur, attack indicator, autosave indicator | `options.txt` (vanilla keys) |
-| | preset, LOD distance, far detail | `horizon-graphics.txt` |
+| | preset, LOD distance, far detail, simple distant chunks ([below](#simple-distant-chunks)) | `horizon-graphics.txt` |
 | Quality | clouds, cloud distance, weather radius, particles, smooth lighting, biome blend, entity distance, entity shadows, vignette, chunk fade, mipmap levels, texture filtering, max anisotropy, cutout leaves, improved transparency | `options.txt` |
 | | hide block-break particles, dynamic lights, fullbright, Better Grass ([extras.md](extras.md)) | `horizon-extras.txt` |
 | | sky, fog, weather, animated textures, distant plant dither (`ditherCutoutMips`, off by default: cutouts from 64 texels up), resolution scale, dynamic resolution and its target FPS, anti-aliasing (FXAA or TAA), TAA upscaling, screenshot quality, frame generation | `horizon-graphics.txt` |
@@ -130,6 +130,15 @@ decodes and is cached with it, so the option costs nothing while it is off.
 
 A full opaque cube means `RenderShape::Model`, `can_occlude`, `solid_render` and a full collision shape. Glass, water, slabs, stairs, chests and unknown or partial models are not opaque neighbours, so they always expose a leaf. Missing chunks, missing sections, the column's Y limits, section boundaries and the mask's outer shell are unknown rather than assumed to continue, so nothing is hidden at an edge the worker cannot see (or that the neighbouring section may not have meshed yet). A resource pack that may replace block models (anything besides `vanilla`) turns leaf culling off, as it does for entity culling.
 
+## Simple distant chunks
+
+**Simple Distant Chunks** (General, under Far Detail; Off, 16, 24, 32 or 48 chunks, off by default) meshes full chunks past that distance with less detail. It is stored as `simpleDistantChunks` in `horizon-graphics.txt`, and no preset changes it. It changes only section meshes, not far terrain.
+
+- Small plants are left out: short and tall grass, ferns, flowers, bushes, saplings, mushrooms, and nether roots, sprouts and fungi. Crops, stems, sugar cane, bamboo, vines, kelp, tall flowers, petals, leaf litter and anything with light, fluid or a block entity stay.
+- Leaves draw solid, as with Cutout Leaves off.
+
+A chunk meshes this way once it is more than the distance plus two chunks away, and in full again when it comes within the distance. A chunk that only moves away keeps its full mesh until something else meshes it again, so memory is saved on chunks first meshed far off and never more is used than with the setting off.
+
 ## Distant terrain
 
 **LOD Distance** is off by default. Enable it on the graphics settings' General page with the slider, from 64 chunks up to 4194304, which covers the whole world. With LODs enabled, **Full Detail Distance** controls the nearby normal chunks; LOD Distance controls the outer view. Keep the nearby range modest, for example 12 chunks with a 256-chunk LOD distance. Increasing the distant range does not increase simulation distance. The world is planned in up to 22 levels, and from level 6 up (cells of 64 blocks or more) a tile is a heightmap of its surface and water instead of full strata. Past 1024 chunks the cells are also larger, about 1/48 of their distance. On a 2 GiB GPU the whole world costs about twice the 1024-chunk quads (5.5 M against 2.8 M at reduced far detail), so keep the slider lower on weak GPUs. `lod-distance` over the control socket takes the same range.
@@ -172,7 +181,9 @@ Horizon's downloads hold no NVIDIA binary, header or SDK file. The game's side, 
 
 **Frame Generation** (`frameGeneration` in `horizon-graphics.txt`, Off or FSR 3.1, off by default) shows a made frame between each two real ones: AMD FidelityFX Super Resolution 3.1's optical flow and frame interpolation (FidelityFX SDK 1.1.4, MIT), ported to WGSL, so it runs on every GPU Horizon does. Each frame keeps the world without the hand and HUD at the screen's size; the optical flow finds how its 8×8 blocks moved since the last one, and the interpolation builds the frame halfway from those and the motion vectors, fills what neither frame shows from a pyramid of the result, and the hand and HUD are drawn over it as over the real frame, the hand at its halfway pose. The motion vectors are the camera's (from the depth and the camera's movement), except on mobs and dropped items: the game tags each one's vertices with its entity id, and one whose model has the same shape as last frame gets each vertex's own motion (walking, limbs, bobbing and spin) where the world shows it (its depth, or a translucent item's texture). Other moving things (boats, minecarts, projectiles) follow the optical flow. A present thread copies the made frame to the swapchain, then the real one half a real frame later, so frames show about half a frame later than without it. With VSync on, real frames run at half the refresh rate and the screen gets one frame per refresh. With HDR output it runs on the float frame with the HUD's layer (HDR, above): the world it keeps is light before the tone curve, and the made frame goes through the tone curve, the HUD's layer and the last pass as the real one does, so the two match in brightness and HUD; the optical flow reads that light as perceived brightness up to the Peak Brightness. It is off under a shader pack, with HDR output on another frame, on the title screen and over menus that blur the world. The F3 screen's first line adds the frames per second reaching the screen while it runs. `HORIZON_FRAMEGEN_DEBUG=generated` shows (and screenshots) only made frames; `motion` paints, on each made frame, what has motion vectors of its own in blue. What differs from AMD's code is listed at the top of `gfx/frame_gen/*.rs`: WGSL has no image atomics, wave operations or 16-bit floats everywhere, so those are storage buffers, workgroup atomics and integer packing, with the same results.
 
-Not implemented: anisotropic filtering (wgpu needs linear magnification for it, which blurs close blocks) and exclusive fullscreen (fullscreen is borderless).
+Not implemented: anisotropic filtering (wgpu needs linear magnification for it, which blurs close blocks).
+
+**Exclusive Fullscreen** sets the display to the picked mode, or the desktop's size with none picked. It is borderless on Wayland, whose windows can't set a mode, and on a Mac whenever the mode is the desktop's own: a Retina display lists that size only as its 1x mode, and switching to it left the game in part of the screen ([#16768](https://github.com/horizon-rust/horizon/issues/16768)).
 
 ## Visibility buffer (experimental)
 
