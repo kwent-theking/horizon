@@ -12,7 +12,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        sha: ['38e7761494efcf56c44158f9bbe33e8c3ed93e99']
+        sha: ['48920caa843304ebd3cf7cf3de4b8cdc1de9379d']
     env:
       HORIZON_GAME_BUILD_ID: ${{ matrix.sha }}
       CARGO_INCREMENTAL: '0'
