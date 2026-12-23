@@ -346,7 +346,7 @@ pub(super) fn load_core(
                     .map_err(|e| e.to_string())
             });
             let collision = Step::spawn(scope, parallel, "collision", || {
-                startup::time("core.collision", || collisions::load(root, registry))
+                startup::time("core.collision", || collisions::load_shared(root, registry))
                     .map_err(|e| e.to_string())
             });
             let gameplay = gameplay_tables(root, assets, parallel, progress, occlusion);

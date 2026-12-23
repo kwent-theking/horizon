@@ -171,7 +171,7 @@ impl BlockBehavior {
                 tables
             }
         };
-        let collision = Arc::new(BlockCollisionRegistry::new(Arc::new(collisions))?);
+        let collision = Arc::new(BlockCollisionRegistry::new(collisions.shared())?);
         let rules = json("survival-rules.json")?
             .as_object()
             .ok_or_else(|| resource("survival rules"))?
