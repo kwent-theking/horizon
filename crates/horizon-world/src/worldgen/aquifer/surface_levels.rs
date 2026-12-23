@@ -1,8 +1,10 @@
 //! Preliminary surface levels kept from one chunk's aquifer to the next.
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
-const X_BITS: u32 = 8;
-const Z_BITS: u32 = 7;
+/// 256 chunks along x, the widest strip pregeneration sweeps from north to
+/// south, by 16 along z: a row still finds what the rows before it asked for.
+const X_BITS: u32 = 10;
+const Z_BITS: u32 = 6;
 /// Bits of a quart coordinate an entry holds: enough for the world border.
 const COORDINATE_BITS: u32 = 24;
 
@@ -10,7 +12,7 @@ const COORDINATE_BITS: u32 = 24;
 /// cells: they look up to 48 blocks around themselves and ask for mostly the
 /// same columns.
 ///
-/// Direct-mapped and of a fixed 256 KiB: a column replaces the one that had
+/// Direct-mapped and of a fixed 512 KiB: a column replaces the one that had
 /// its entry. An entry is one word holding its column and level, so a reader
 /// sees a whole entry or another column's, never a mix, without a lock.
 pub struct SurfaceLevels {
@@ -78,14 +80,14 @@ mod tests {
             }
             // The columns that share its entry.
             let [x, z] = column;
-            for other in [[x ^ 256, z], [x, z ^ 128], [x ^ 1024, z ^ 4096]] {
+            for other in [[x ^ 1024, z], [x, z ^ 64], [x ^ 4096, z ^ 1024]] {
                 assert_eq!(levels.get(other), None, "{column:?} {other:?}");
             }
         }
-        levels.insert([256, 0], 9);
-        assert_eq!((levels.get([0, 0]), levels.get([256, 0])), (None, Some(9)));
+        levels.insert([1024, 0], 9);
+        assert_eq!((levels.get([0, 0]), levels.get([1024, 0])), (None, Some(9)));
         levels.clear();
-        assert_eq!(levels.get([256, 0]), None);
+        assert_eq!(levels.get([1024, 0]), None);
     }
 
     #[test]
