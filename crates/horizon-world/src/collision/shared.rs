@@ -118,7 +118,9 @@ mod tests {
     #[test]
     fn a_table_that_differs_stays_separate() {
         let registry = registry();
-        let shapes = || vec![VoxelShape::empty(), slab(0.5)];
+        // Not a multiple of 1/8, to which `from_box` would round the changed bit away.
+        let top = 0.3_f64;
+        let shapes = || vec![VoxelShape::empty(), slab(top)];
         let game = table(registry, shapes()).shared();
         let differs = |change: &dyn Fn(&mut CachedCollisionRegistry<'static>)| {
             let mut other = table(registry, shapes());
@@ -127,7 +129,7 @@ mod tests {
         };
         assert!(!differs(&|_| {}));
         assert!(differs(&|t| {
-            t.shapes[1] = slab(f64::from_bits(0.5f64.to_bits() + 1));
+            t.shapes[1] = slab(f64::from_bits(top.to_bits() + 1));
         }));
         assert!(differs(&|t| {
             t.shapes[0] = VoxelShape::empty().fresh_identity();
