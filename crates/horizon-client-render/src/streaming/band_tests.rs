@@ -344,6 +344,14 @@ fn a_band_aborted_with_decorations_out_still_updates_and_saves() {
         let started = Instant::now();
         streaming.save(&mut world, true);
         assert!(started.elapsed() < Duration::from_secs(10));
+        drop(streaming);
+        let mut streaming = streamer(&generator, 11);
+        let mut world = World::new(BlockStateId(0), 0);
+        sweep(&mut streaming, &mut world, |_, _, _| true);
+        let finished = generator.finished.lock().unwrap();
+        let area = (STRIPS[0].0..=STRIPS[1].1).flat_map(|x| (ROWS.0..=ROWS.1).map(move |z| (x, z)));
+        let short = area.clone().filter(|key| finished[key].len() != 9).count();
+        println!("MEASURED abort before save at {stop:?}: {short} of {} chunks lack a write or have it twice", area.count());
     }
 }
 
