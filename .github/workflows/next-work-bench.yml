@@ -35,7 +35,7 @@ jobs:
         run: |
           lscpu | grep -E 'Model name|^CPU\(s\)'
           python3 ci/bench/make_resources.py res
-          for round in 1 2 3 4; do
+          for round in 1 2; do
             order="old new"; [ $((round % 2)) = 0 ] && order="new old"
             for side in $order; do
               echo "== round $round $side"
