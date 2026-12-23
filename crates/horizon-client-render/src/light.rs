@@ -461,16 +461,13 @@ impl SectionScratch {
 }
 
 /// Lighting scratch (about 3 MiB at 384 blocks) shared by every thread that lights: a job takes one
-/// (or makes one) and gives it back, and at most [`kept_scratch`] stay allocated between jobs. One per
+/// (or makes one) and gives it back, and at most [`KEPT_SCRATCH`] stay allocated between jobs. One per
 /// thread kept that much on every generation worker for good.
 static SCRATCH_POOL: std::sync::Mutex<Vec<LightScratch>> = std::sync::Mutex::new(Vec::new());
 
-/// How many scratches the pool keeps: one per worker thread (at least 4), so a chunk-load burst
-/// that lights on every streaming worker at once reuses them instead of building and freeing a
-/// scratch per job. `worker_count` is read once and cached.
-fn kept_scratch() -> usize {
-    horizon_threads::worker_count().max(4)
-}
+/// How many scratches the pool keeps. The streaming workers spend about a tenth of their time on
+/// light: a job that finds all of these taken builds one for itself.
+const KEPT_SCRATCH: usize = 4;
 
 /// A scratch from the pool, or a new one.
 fn take_scratch() -> LightScratch {
@@ -481,20 +478,20 @@ fn take_scratch() -> LightScratch {
     taken.unwrap_or_else(LightScratch::new)
 }
 
-/// Gives a scratch back to the pool, unless it already keeps [`kept_scratch`].
+/// Gives a scratch back to the pool, unless it already keeps [`KEPT_SCRATCH`].
 fn give_scratch(scratch: LightScratch) {
     let mut pool = SCRATCH_POOL
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    if pool.len() < kept_scratch() {
+    if pool.len() < KEPT_SCRATCH {
         pool.push(scratch);
     }
 }
 
 /// Frees the pooled scratch, once the streaming workers have had nothing to
-/// do for a while (`jobs::Source::all_idle`): a full pool is about 36 MiB on
-/// twelve threads, and a loaded view lights nothing new until the player
-/// moves on. The next job builds one again.
+/// do for a while (`jobs::Source::all_idle`): a full pool is about 12 MiB, and
+/// a loaded view lights nothing new until the player moves on. The next job
+/// builds one again.
 pub fn release_scratch() {
     let pool = std::mem::take(
         &mut *SCRATCH_POOL
@@ -4363,7 +4360,7 @@ pub(crate) mod tests {
             std::array::from_fn(|dz| std::array::from_fn(|dx| Some(&chunks[dz * 3 + dx])));
         let want = old_light_chunk(&region, &t, true);
         std::thread::scope(|s| {
-            for _ in 0..kept_scratch() + 2 {
+            for _ in 0..KEPT_SCRATCH + 2 {
                 s.spawn(|| {
                     for _ in 0..3 {
                         let got = light_chunk(&region, &t, true);
@@ -4375,7 +4372,7 @@ pub(crate) mod tests {
                 });
             }
         });
-        assert!(SCRATCH_POOL.lock().unwrap().len() <= kept_scratch());
+        assert!(SCRATCH_POOL.lock().unwrap().len() <= KEPT_SCRATCH);
     }
 
     #[test]
@@ -5270,7 +5267,7 @@ pub(crate) mod tests {
         });
 
         release_scratch();
-        assert!(SCRATCH_POOL.lock().unwrap().len() <= kept_scratch());
+        assert!(SCRATCH_POOL.lock().unwrap().len() <= KEPT_SCRATCH);
         RELIGHT_SCRATCH.with_borrow(|scratch| {
             assert_eq!(scratch.region.slots.capacity(), 0);
             assert_eq!(scratch.region.index.capacity(), 0);
