@@ -28,7 +28,8 @@ use horizon_gameplay::trident::{
 };
 
 /// A player a trident can return to (its owner) or that can pick it up: this
-/// game's own, or a server's guest in this level, which is all a server has.
+/// game's own, or a server's guest.
+#[derive(Clone, Copy)]
 struct Catcher {
     /// The guest's connection; `None` for this game's player.
     guest: Option<u32>,
@@ -567,7 +568,7 @@ impl Game<'_> {
             });
         }
         if let Some(host) = self.lan.as_ref() {
-            for g in host.hub.guests.iter().filter(|g| host.hub.here(g)) {
+            for g in host.hub.guests.iter().filter(|g| host.hub.here(g) && !g.won_game) {
                 let [x, y, z] = g.position;
                 out.push(Catcher {
                     guest: Some(g.conn),
@@ -692,15 +693,56 @@ impl Game<'_> {
             );
         }
     }
-    /// The player who owns `t`, if they are in this level, and its owner as an attacker.
-    fn trident_owner<'c>(
+    /// The trident's owner while another region or another level holds them: `Projectile.getOwner` finds a
+    /// player anywhere on the server (`getEntityInAnyDimension`), but not one who watches the End credits
+    /// (`showEndCredits` removes them). At most a tick old.
+    fn trident_owner_elsewhere(&self, uuid: [i32; 4]) -> Option<Catcher> {
+        let hub = &self.lan.as_ref()?.hub;
+        let id = horizon_client::lan::playerdata::ints_uuid(uuid);
+        let owner = |conn, id, [x, y, z]: [f64; 3], eye_height, touches, creative| Catcher {
+            guest: Some(conn),
+            id,
+            feet: Vec3::new(x, y, z),
+            eye: Vec3::new(x, y + eye_height, z),
+            touches,
+            creative,
+            uuid: Some(uuid),
+        };
+        if let Some(g) = hub.guests.iter().find(|g| g.uuid == id) {
+            if g.won_game {
+                return None;
+            }
+            let touches = !g.dead && !g.spectator();
+            return Some(owner(
+                g.conn,
+                g.entity_id,
+                g.position,
+                g.eye_height(),
+                touches,
+                g.creative(),
+            ));
+        }
+        let far = hub.far_player(id)?;
+        let place = far.place.filter(|place| !place.won_game)?;
+        Some(owner(
+            far.conn,
+            far.entity_id as i32,
+            place.position,
+            f64::from(1.62f32),
+            place.health > 0.0 && place.game_mode != horizon_client::lan::guest::SPECTATOR,
+            place.game_mode == 1,
+        ))
+    }
+    /// The player who owns `t`, if they are on the server, and its owner as an attacker.
+    fn trident_owner(
         &self,
         t: &ThrownTrident,
-        catchers: &'c [Catcher],
-    ) -> (Option<&'c Catcher>, Option<Who>) {
-        let owner = catchers
-            .iter()
-            .find(|c| t.owner_uuid.is_some() && c.uuid == t.owner_uuid);
+        catchers: &[Catcher],
+    ) -> (Option<Catcher>, Option<Who>) {
+        let owner = t.owner_uuid.and_then(|uuid| {
+            let here = catchers.iter().find(|c| c.uuid == Some(uuid)).copied();
+            here.or_else(|| self.trident_owner_elsewhere(uuid))
+        });
         let who = owner
             .map(|c| c.guest.map_or(Who::Player, |_| Who::Mob(c.id as u32)))
             .or_else(|| t.owner_uuid.and_then(|uuid| self.who_by_uuid(uuid)));
@@ -760,7 +802,7 @@ impl Game<'_> {
             if t.in_ground_time > 4 {
                 t.dealt_damage = true;
             }
-            // ThrownTrident.tick: Loyalty needs its owner, who is in this level.
+            // ThrownTrident.tick: Loyalty needs its owner, who is on the server.
             let (mut owner, mut owner_who) = self.trident_owner(&t, &catchers);
             let owner_eye = owner.map(|c| c.eye);
             if let Some(owner) = owner {
@@ -1426,7 +1468,7 @@ impl Game<'_> {
             }
             // playerTouch: stuck or returning tridents go back to a player.
             // ThrownTrident.playerTouch: only its owner takes it, or anyone
-            // once the owner is not in this level (`getOwner() == null`), and
+            // once the owner is not on the server (`getOwner() == null`), and
             // not while `AbstractArrow.shakeTime` still runs.
             if (t.in_ground || t.no_physics) && t.shake <= 0 {
                 let near = |c: &&Catcher| {
@@ -1484,6 +1526,26 @@ impl Game<'_> {
                 t.previous.y + (t.position.y - t.previous.y) * alpha,
                 t.previous.z + (t.position.z - t.previous.z) * alpha,
             ];
+            // Frame generation and temporal upscaling follow its own flight and spin.
+            self.mark_entity(out.len(), "minecraft:trident");
+            self.mark_motion(out.len(), Self::MOTION_OBJECT | u64::from(t.id));
+            if !self.mod_entity_pre(camera, out, || {
+                super::native_thing_draw::Thing::new(
+                    t.id,
+                    "minecraft:trident",
+                    alpha as f32,
+                    super::entity_culling::at(t.previous),
+                    super::entity_culling::at(t.position),
+                )
+                .turned(None, [t.yaw, t.pitch])
+                .aged(t.age as f32)
+                .lit(horizon_client::block_entity_render::vertex_light(
+                    self.trident_light(t),
+                ))
+                .seen(sight.camera)
+            }) {
+                return;
+            }
             draw(t, at, sight.camera, out);
         }
     }
@@ -1504,9 +1566,19 @@ impl Game<'_> {
         });
         let draw = self.draw_tridents(camera);
         for (trident, at, seen) in taken {
+            self.mark_entity(out.len(), "minecraft:trident");
+            self.mark_motion(out.len(), Self::MOTION_OBJECT | u64::from(trident.id));
             draw(trident, at, seen, out);
         }
         self.mark_motion(out.len(), 0);
+    }
+
+    fn trident_light(&self, t: &ThrownTrident) -> u8 {
+        self.world.light(
+            t.position.x.floor() as i32,
+            t.position.y.floor() as i32,
+            t.position.z.floor() as i32,
+        )
     }
 
     fn draw_tridents(
@@ -1533,18 +1605,11 @@ impl Game<'_> {
             let (Some(model), Some(uv)) = (&self.trident_model, uv) else {
                 return;
             };
-            // Frame generation and temporal upscaling follow its own flight and spin.
-            self.mark_entity(out.len(), "minecraft:trident");
-            self.mark_motion(out.len(), Self::MOTION_OBJECT | u64::from(t.id));
             let p = glam::DVec3::from_array(at) - camera;
             let base = glam::Mat4::from_translation(p.as_vec3())
                 * glam::Mat4::from_rotation_y((t.yaw - 90.0).to_radians())
                 * glam::Mat4::from_rotation_z((t.pitch + 90.0).to_radians());
-            let l = self.world.light(
-                t.position.x.floor() as i32,
-                t.position.y.floor() as i32,
-                t.position.z.floor() as i32,
-            );
+            let l = self.trident_light(t);
             if t.fire_ticks > 0 && seen {
                 // The flames face the camera, turned round in the front view.
                 let fire_yaw =
