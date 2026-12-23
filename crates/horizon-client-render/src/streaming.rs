@@ -1280,7 +1280,8 @@ impl DecoratedScan {
         });
         let lent = seen.lent.0 != 0;
         let due =
-            std::mem::take(&mut self.dirty) || !kept_chunks || (changed && (lent || self.lent));
+            std::mem::take(&mut self.dirty) || self.seen.is_none() || (changed && (lent || self.lent));
+        let _ = kept_chunks;
         (self.lent, self.seen) = (lent, Some(seen));
         (due, changed)
     }
