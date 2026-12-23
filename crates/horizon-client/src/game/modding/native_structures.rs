@@ -156,7 +156,7 @@ fn placements<'a>(
                     pos,
                     rotation,
                 ),
-                nbt: block.nbt.as_deref(),
+                nbt: block.nbt,
             }
         })
         .collect();
