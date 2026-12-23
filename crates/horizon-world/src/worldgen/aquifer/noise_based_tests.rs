@@ -132,3 +132,59 @@ fn closest_tie_breaking_and_overflow_matches_vanilla_across_all_isas() {
         }
     }
 }
+
+/// Neighbouring chunks that share their surface levels decide every block as
+/// chunks that work them out alone.
+#[test]
+fn shared_surface_levels_change_no_block() {
+    let registry = registry(&STATES);
+    let [air, water, lava] = ["air", "water", "lava"].map(|name| {
+        registry
+            .default_state(&format!("minecraft:{name}"))
+            .unwrap()
+    });
+    let levels = Arc::new(SurfaceLevels::default());
+    let mut context = SamplerContext::cached();
+    let mut columns = std::collections::HashSet::new();
+    let mut asked = 0;
+    for chunk in 0..16 {
+        let (bx, bz) = ((chunk % 4 - 2) * 16, (chunk / 4 - 2) * 16);
+        let volume = DensityVolume::new([16, 384, 16], [bx, -64, bz], [1; 3]).unwrap();
+        let mut aquifer = || {
+            NoiseBasedAquifer::new(
+                samplers(),
+                GlobalFluidPicker::new(63, water, lava, air),
+                LegacyPositionalRandom::new(7),
+                RegistryAquiferBlockStates::new(&registry).unwrap(),
+                volume,
+                &mut context,
+            )
+            .unwrap()
+        };
+        let mut alone = aquifer();
+        let mut shared = aquifer().with_shared_levels(levels.clone());
+        for x in (0..16).step_by(3) {
+            for z in (0..16).step_by(3) {
+                for y in (-64..100).rev().step_by(2) {
+                    let position = [bx + x, y, bz + z];
+                    let density = f64::from(x * 7 + z * 3 + y).sin() * 0.2 - 0.15;
+                    let mut decide = |aquifer: &mut NoiseBasedAquifer<_, _, _>| {
+                        let state = aquifer.compute_substance(&mut context, position, density);
+                        (state.unwrap(), aquifer.should_schedule_fluid_update())
+                    };
+                    assert_eq!(decide(&mut shared), decide(&mut alone), "{position:?}");
+                }
+            }
+        }
+        assert!(shared.cached_cells().eq(alone.cached_cells()));
+        assert_eq!(shared.surface_extra, alone.surface_extra);
+        for (&key, &level) in &alone.surface_extra {
+            let at = ChunkPos::unpack(key);
+            let kept = levels.get([at.x >> 2, at.z >> 2]);
+            assert_eq!(kept, Some(level));
+            asked += usize::from(!columns.insert(key));
+        }
+    }
+    // Later chunks did ask for columns of earlier ones.
+    assert!(asked > 100, "{asked}");
+}

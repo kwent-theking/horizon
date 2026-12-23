@@ -341,6 +341,15 @@ impl<T: Clone + PartialEq> BlockBiomeChunk<T> {
             _ => None,
         }
     }
+    /// The distinct biomes of section `index` and the index of each block's biome, in
+    /// [`Self::section`]'s order and 1, 2, 4 or 8 bits wide, the first in the lowest bits of a
+    /// byte. None for a section of one biome or of more than 256.
+    pub fn packed_section(&self, index: usize) -> Option<(&[T], &[u8])> {
+        match self.sections.get(index)? {
+            BlockBiomeSection::Paletted(palette, indices) => Some((palette, indices)),
+            _ => None,
+        }
+    }
     pub fn biome(&self, block: [i32; 3]) -> &T {
         let y = block[1].clamp(self.min_y, self.min_y + self.height - 1);
         let section = ((y - self.min_y) >> 4) as usize;
@@ -356,6 +365,26 @@ impl<T: Clone + PartialEq> BlockBiomeChunk<T> {
         values[index] = value;
         *slot = BlockBiomeSection::from_dense(values);
     }
+}
+
+/// The ids of the corners nearest to the four quarter steps along x of one
+/// cell row, from each corner's squared offsets; the first of equally near
+/// corners. The steps are compared side by side and without a branch: which
+/// corner is nearest is as good as random.
+#[inline(always)]
+fn nearest_corners(xs: &[[f64; 4]; 8], y: &[f64; 8], z: &[f64; 8], ids: &[u64; 8]) -> [u64; 4] {
+    let mut best = [f64::INFINITY; 4];
+    let mut nearest = [ids[0]; 4];
+    for corner in 0..8 {
+        let zy = z[corner] + y[corner];
+        for step in 0..4 {
+            let distance = zy + xs[corner][step];
+            let nearer = best[step] > distance;
+            best[step] = if nearer { distance } else { best[step] };
+            nearest[step] = if nearer { ids[corner] } else { nearest[step] };
+        }
+    }
+    nearest
 }
 
 /// Bake the 26.4 `CachedChunkBiomeResolver` result for one chunk. The source
@@ -490,25 +519,19 @@ pub fn bake_block_biomes<T: Clone + PartialEq>(
                         })
                     };
                     let (xs, ys, zs) = (squares(0), squares(1), squares(2));
+                    let xs: [[f64; 4]; 8] =
+                        std::array::from_fn(|corner| std::array::from_fn(|step| xs[step][corner]));
+                    let ids = corners.map(u64::from);
                     let step = |local: usize| (local + 2) & 3;
                     for ly in ly0..ly1 {
                         for lz in lz0..lz1 {
                             let (y, z) = (&ys[step(ly)], &zs[step(lz)]);
-                            let zy: [f64; 8] = std::array::from_fn(|corner| z[corner] + y[corner]);
+                            let nearest = nearest_corners(&xs, y, z, &ids);
                             let row = (ly << 8) | (lz << 4);
                             for lx in lx0..lx1 {
-                                let x = &xs[step(lx)];
-                                let mut selected = 0;
-                                let mut best = f64::INFINITY;
-                                for corner in 0..8 {
-                                    let distance = zy[corner] + x[corner];
-                                    if best > distance {
-                                        best = distance;
-                                        selected = corner;
-                                    }
-                                }
-                                blocks[row | lx] = corners[selected];
-                                held[usize::from(corners[selected])] = true;
+                                let id = nearest[step(lx)] as u8;
+                                blocks[row | lx] = id;
+                                held[usize::from(id)] = true;
                             }
                         }
                     }
@@ -851,6 +874,49 @@ mod tests {
     /// Each baked section against one compacted from the biome of every block,
     /// zoomed on its own: the same blocks, in the same form and size, also when
     /// a corner's biome gets no block and must not count as present.
+    /// Against the search this replaced, one block at a time. Every other
+    /// round draws from a few values only, so that many corners are equally
+    /// near.
+    #[test]
+    fn nearest_corners_are_those_a_search_block_by_block_finds() {
+        let mut state = 0x9e37_79b9_7f4a_7c15u64;
+        let mut ties = 0;
+        for round in 0..20_000 {
+            let mut term = || {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                if round % 2 == 0 {
+                    (state >> 62) as f64 * 0.25
+                } else {
+                    (state >> 11) as f64 / (1u64 << 53) as f64 * 2.0
+                }
+            };
+            let xs: [[f64; 4]; 8] = std::array::from_fn(|_| std::array::from_fn(|_| term()));
+            let y: [f64; 8] = std::array::from_fn(|_| term());
+            let z: [f64; 8] = std::array::from_fn(|_| term());
+            let zy: [f64; 8] = std::array::from_fn(|corner| z[corner] + y[corner]);
+            let expected: [u64; 4] = std::array::from_fn(|step| {
+                let mut selected = 0;
+                let mut best = f64::INFINITY;
+                for corner in 0..8 {
+                    let distance = zy[corner] + xs[corner][step];
+                    ties += u32::from(best == distance);
+                    if best > distance {
+                        best = distance;
+                        selected = corner;
+                    }
+                }
+                selected as u64
+            });
+            assert_eq!(
+                nearest_corners(&xs, &y, &z, &[0, 1, 2, 3, 4, 5, 6, 7]),
+                expected
+            );
+        }
+        assert!(ties > 1_000, "{ties}");
+    }
+
     #[test]
     fn baked_sections_equal_sections_compacted_from_every_block() {
         let (min_y, height) = (-16, 32);
@@ -931,6 +997,42 @@ mod tests {
             }
         }
         assert_eq!(baked.uniform_section(1), None);
+    }
+
+    /// A baked section handed over packed is the container its unpacked biomes make, also when
+    /// two biomes become one value.
+    #[test]
+    fn packed_sections_make_the_container_of_the_unpacked_biomes() {
+        use horizon_core::paletted::{PalettedContainer, Strategy};
+        let strategy = Strategy::block_biomes(16);
+        let mut packed = [0; 9];
+        for seed in 0..24i32 {
+            let kinds = 1 + seed % 12;
+            let quart_biome = |q: [i32; 3]| (q[0] / 2 + q[1] / 3 + q[2]).rem_euclid(kinds) as u32;
+            let pos = ChunkPos::new(seed * 7 - 60, 31 - seed * 5);
+            let baked = bake_block_biomes(pos, -64, 64, i64::from(seed) << 33, quart_biome);
+            let baked = baked.unwrap();
+            for merged in [false, true] {
+                let value = |&id: &u32| if merged { 9 - id / 2 } else { 700 - id };
+                for index in 0..4 {
+                    let values: Vec<u32> = baked.section(index).unwrap().map(value).collect();
+                    let Some((biomes, indices)) = baked.packed_section(index) else {
+                        assert!(baked.uniform_section(index).is_some());
+                        continue;
+                    };
+                    let palette: Vec<u32> = biomes.iter().map(value).collect();
+                    let got = PalettedContainer::from_packed_indices(strategy, indices, &palette);
+                    let expected = PalettedContainer::from_values(strategy, &values);
+                    assert_eq!(
+                        got.to_wire(),
+                        expected.to_wire(),
+                        "{pos:?}, section {index}"
+                    );
+                    packed[usize::from(got.bits())] += 1;
+                }
+            }
+        }
+        assert!(packed[1..=4].iter().all(|&count| count > 0), "{packed:?}");
     }
 
     #[test]
