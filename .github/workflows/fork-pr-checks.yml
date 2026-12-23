@@ -38,7 +38,7 @@ jobs:
         timeout-minutes: 5
         with:
           ref: ${{ inputs.sha }}
-          fetch-depth: 32
+          fetch-depth: 200
           persist-credentials: false
       - name: Resolve the upstream base
         run: |
