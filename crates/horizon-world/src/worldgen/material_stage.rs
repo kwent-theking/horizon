@@ -917,7 +917,6 @@ where
         if density.len() < size {
             density.resize(size, 0.0);
         }
-        density[..size].fill(0.0);
         let air = chunk.air_state();
         let air_above = aquifer.air_above_y();
         let limit = if aquifer.sign_only() {

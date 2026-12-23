@@ -1046,7 +1046,6 @@ pub fn fill_noise<B: TerrainBlockStates>(
         if scratch.density.len() < size {
             scratch.density.resize(size, 0.0);
         }
-        scratch.density[..size].fill(0.0);
         fill_noise_inner(
             chunk,
             volume,
