@@ -41,6 +41,7 @@ jobs:
               echo "== round $round $side"
               $side/target/release/examples/biome_bake_bench
               $side/target/release/examples/aquifer_setup_bench res
+              echo "-- 151 wide"; $side/target/release/examples/aquifer_setup_bench res --size 151 --repeats 3
             done
           done
   windows:

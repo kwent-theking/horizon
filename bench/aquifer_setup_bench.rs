@@ -55,7 +55,7 @@ fn main() -> Result<(), Error> {
     let picker = GlobalFluidPicker::new(63, BlockStateId(0), BlockStateId(1), BlockStateId(2));
     let random = XoroshiroRandom::new(seed).fork_positional().from_hash_of("minecraft:aquifer").fork_positional();
     let mut context = SamplerContext::cached();
-    let chunks = f64::from(size * size) * 1e3;
+    let chunks = f64::from(size * size.min(24)) * 1e3;
     let (mut setup, mut query, mut extra, mut tile, mut density) = (vec![], vec![], vec![], vec![], vec![]);
     let (mut extras, mut cells, mut on_lattice, mut differ, mut scalar_differ, mut asked) = (0usize, 0, 0, 0, 0, 0usize);
     let mut hash = 0u64;
@@ -64,8 +64,8 @@ fn main() -> Result<(), Error> {
     for round in 0..=repeats {
         let mut t = [0f64; 5];
 //NEW         let levels = Arc::new(horizon_world::worldgen::aquifer::SurfaceLevels::default());
-        for cx in 0..size {
-            for cz in 0..size {
+        for cz in 0..size.min(24) {
+            for cx in 0..size {
                 let (bx, bz) = (cx * 16 - 100, cz * 16 + 2000);
                 let (bx, bz) = (bx & !15, bz & !15);
                 let volume = DensityVolume::new([16, 384, 16], [bx, -64, bz], [1; 3])?;
@@ -171,8 +171,8 @@ fn main() -> Result<(), Error> {
         }
     }
     println!("AQUIFER bits: {bits_checked} grid levels in other volume shapes, {bits_differ} differ; scalar against grid {scalar_bits_differ} of {} differ; {:.1}% of the levels outside the grid were already worked out for an earlier chunk, {scalar_unstable} of them unlike before",
-        121 * size * size, 100.0 * repeated as f64 / extras as f64);
-    let n = (size * size) as f64;
+        121 * size * size.min(24), 100.0 * repeated as f64 / extras as f64);
+    let n = f64::from(size * size.min(24));
     println!("AQUIFER ms per chunk: setup {:.4} (one 4x4 tile {:.4}), scalar levels outside the grid {:.4}, all substance queries {:.4}, density {:.4}",
         median(&mut setup), median(&mut tile), median(&mut extra), median(&mut query), median(&mut density));
     println!("per chunk: {:.1} scalar levels, {:.1} fluid cells of which {:.2} on the quart lattice, {:.0} blocks asked; levels that differ by shape {differ}, by scalar path {scalar_differ}; hash {hash:016x}",
