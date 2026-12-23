@@ -436,7 +436,7 @@ struct SavedNbt {
     budget: Arc<SavedPaletteBudget>,
     charge: usize,
     ids: Box<[u32]>,
-    words: Box<[i64]>,
+    words: Box<[u64]>,
 }
 
 impl Drop for SavedNbt {
@@ -1588,34 +1588,40 @@ impl PalettedContainer {
         words
     }
 
-    fn pack_nbt_fields(
-        palette: &[u32],
-        data: Option<Vec<i64>>,
-        name: impl FnMut(u32) -> Tag,
-    ) -> Tag {
-        let mut fields = vec![(
-            "palette",
-            Tag::List(palette.iter().copied().map(name).collect()),
-        )];
-        if let Some(words) = data {
-            fields.push(("data", Tag::LongArray(words)));
-        }
-        Tag::compound(fields)
-    }
-
-    /// Canonical `palette` and `data` NBT compound for a saved section.
-    ///
-    /// When `budget` is `Some`, a non-uniform container caches its canonical
-    /// palette ids and packed `data` words lazily on the first save within the
-    /// budget's byte cap. Repeated saves of an unchanged container (or clones
-    /// sharing the entry) reuse those words and re-resolve `name` against the
-    /// caller's current registry. Mutating a cell via [`Self::set`] drops the
-    /// entry and releases its budget reservation when the last owner drops.
+    /// Canonical `palette` and `data` NBT compound for a saved section, from
+    /// [`Self::with_saved_form`].
     pub fn pack_nbt(
         &self,
         budget: Option<&Arc<SavedPaletteBudget>>,
         name: impl FnMut(u32) -> Tag,
     ) -> Tag {
+        self.with_saved_form(budget, |palette, data| {
+            let mut fields = vec![(
+                "palette",
+                Tag::List(palette.iter().copied().map(name).collect()),
+            )];
+            if let Some(words) = data {
+                let words = words.iter().map(|&word| word as i64).collect();
+                fields.push(("data", Tag::LongArray(words)));
+            }
+            Tag::compound(fields)
+        })
+    }
+
+    /// `read` given the canonical palette ids and packed `data` words of a
+    /// saved section ([`Self::pack`]), borrowed where they are at hand.
+    ///
+    /// When `budget` is `Some`, a non-uniform container caches its canonical
+    /// palette ids and packed `data` words lazily on the first save within the
+    /// budget's byte cap. Repeated saves of an unchanged container (or clones
+    /// sharing the entry) reuse those words; the ids are resolved to names by the
+    /// caller, against its current registry. Mutating a cell via [`Self::set`] drops the
+    /// entry and releases its budget reservation when the last owner drops.
+    pub fn with_saved_form<R>(
+        &self,
+        budget: Option<&Arc<SavedPaletteBudget>>,
+        read: impl FnOnce(&[u32], Option<&[u64]>) -> R,
+    ) -> R {
         let count = |pick: fn(&SavedPaletteCounters) -> &AtomicUsize| {
             if let Some(budget) = budget {
                 pick(&budget.stats).fetch_add(1, Ordering::Relaxed);
@@ -1625,33 +1631,27 @@ impl PalettedContainer {
             Some(Saved::Resident) => {
                 if let Palette::List(list) = &self.palette {
                     count(|c| &c.resident);
-                    return Self::pack_nbt_fields(list, Some(self.words_as_i64()), name);
+                    return read(list, Some(&self.words_cow()));
                 }
             }
             Some(Saved::Owned(saved))
                 if budget.is_some_and(|budget| Arc::ptr_eq(budget, &saved.budget)) =>
             {
                 count(|c| &c.hits);
-                return Self::pack_nbt_fields(&saved.ids, Some(saved.words.to_vec()), name);
+                return read(&saved.ids, Some(&saved.words));
             }
             Some(Saved::Owned(_)) => {}
             None if budget.is_some() && self.resident_is_saved_form() => {
                 let _ = self.saved_nbt.set(Saved::Resident);
                 if let Palette::List(list) = &self.palette {
                     count(|c| &c.resident);
-                    return Self::pack_nbt_fields(list, Some(self.words_as_i64()), name);
+                    return read(list, Some(&self.words_cow()));
                 }
             }
             None => {}
         }
         count(|c| &c.packs);
         let Packed { palette, data, .. } = self.pack();
-        let data = data.map(|words| {
-            words
-                .into_iter()
-                .map(|word| word as i64)
-                .collect::<Vec<_>>()
-        });
         if let (Some(budget), Some(words), None) = (budget, data.as_deref(), self.saved_nbt.get()) {
             // Keep a copy only once a save has seen this container unchanged.
             if self.packed_once.0.swap(true, Ordering::Relaxed) {
@@ -1672,12 +1672,7 @@ impl PalettedContainer {
                 }
             }
         }
-        Self::pack_nbt_fields(&palette, data, name)
-    }
-
-    fn words_as_i64(&self) -> Vec<i64> {
-        let words = self.words_cow();
-        words.iter().map(|&word| word as i64).collect()
+        read(&palette, data.as_deref())
     }
 
     /// Whether `palette` and `words` are exactly what [`Self::pack`] writes: a

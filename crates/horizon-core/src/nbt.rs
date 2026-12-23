@@ -1450,6 +1450,9 @@ pub use snbt::{
     SnbtError, parse_snbt, parse_snbt_argument, parse_snbt_utf16, snbt_suggestions, snbt_whitespace,
 };
 
+mod spliced;
+pub use spliced::write_named_spliced;
+
 /// A tag as its network NBT bytes (`write_network`), the form it crosses to a wasm mod in; a
 /// tag past the default limits is refused, with the reason.
 impl TryFrom<&Tag> for Vec<u8> {

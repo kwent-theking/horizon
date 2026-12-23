@@ -19,6 +19,7 @@ use backpressure::compress_records;
 pub mod biome_regions;
 pub mod block_entity_encode;
 mod block_entity_order;
+mod chunk_bytes;
 mod conversion;
 pub use conversion::{decode_rest_strict, decode_saved_full_strict};
 pub mod far_changes;
@@ -1642,13 +1643,23 @@ fn encode_saved(
     blending: Option<&BlendingData>,
     caches: SaveCaches<'_>,
 ) -> NamedTag {
+    let sections = encode_sections(chunk, registry, biomes, tables, shape, caches.palettes);
+    encode_saved_root(chunk, sections, registry, tables, shape, blending, caches)
+}
+/// [`encode_saved`] around `sections`, encoded already.
+fn encode_saved_root(
+    chunk: &Chunk,
+    sections: Vec<Tag>,
+    registry: &BlockRegistry,
+    tables: Option<&SaveTables>,
+    shape: LevelShape,
+    blending: Option<&BlendingData>,
+    caches: SaveCaches<'_>,
+) -> NamedTag {
     let mut root = crate::lan::provenance::maybe_disk_codec(caches.provenance, || {
-        let mut caches = caches;
         // A revision compares stack values, which deliberately ignore their IDs.
-        if caches.provenance {
-            caches.block_entities = None;
-        }
-        encode_with_palette_cache(chunk, registry, biomes, tables, shape, caches)
+        let cache = caches.block_entities.filter(|_| !caches.provenance);
+        encode_root(chunk, sections, registry, tables, shape, true, cache)
     });
     if let Some(data) = blending {
         put_calculated_blending(&mut root, data);
@@ -1689,18 +1700,12 @@ pub fn encode_with(
     tables: Option<&SaveTables>,
     shape: LevelShape,
 ) -> NamedTag {
-    encode_with_palette_cache(
-        chunk,
-        registry,
-        biomes,
-        tables,
-        shape,
-        SaveCaches::default(),
-    )
+    let sections = encode_sections(chunk, registry, biomes, tables, shape, None);
+    encode_root(chunk, sections, registry, tables, shape, true, None)
 }
 
-/// The caches a `SaveDir` lends its chunk encoder; none for a one-off encode.
-#[derive(Clone, Copy, Default)]
+/// The caches a `SaveDir` lends its chunk encoder.
+#[derive(Clone, Copy)]
 struct SaveCaches<'a> {
     palettes: Option<&'a Arc<SavedPaletteBudget>>,
     block_entities: Option<&'a block_entity_cache::BlockEntityCache>,
@@ -1884,26 +1889,6 @@ fn fresh_encode_is_canonical(
     })
 }
 
-fn encode_with_palette_cache(
-    chunk: &Chunk,
-    registry: &BlockRegistry,
-    biomes: &Biomes,
-    tables: Option<&SaveTables>,
-    shape: LevelShape,
-    caches: SaveCaches<'_>,
-) -> NamedTag {
-    let sections = encode_sections(chunk, registry, biomes, tables, shape, caches.palettes);
-    encode_root(
-        chunk,
-        sections,
-        registry,
-        tables,
-        shape,
-        true,
-        caches.block_entities,
-    )
-}
-
 /// The chunk NBT of [`encode_with`] without sections, heightmaps or saved tick lists.
 /// A backend that stores sections and ticks in its own format keeps this beside them.
 pub fn encode_rest(
@@ -1962,6 +1947,30 @@ fn encode_rest_with_cache(
     root
 }
 
+/// The highest section with sky light other than 15.
+fn highest_shaded_section(chunk: &Chunk) -> Option<usize> {
+    chunk
+        .sections
+        .iter()
+        .rposition(|s| s.light.any_not(0xF0, 0xF0))
+}
+
+/// Whether section `si` saves its block light and its sky light. Sky layers
+/// up to the one above `top_sky` ([`highest_shaded_section`]) are written
+/// (even all-zero ones): vanilla derives missing layers from the layer above
+/// them.
+fn saved_light(
+    chunk: &Chunk,
+    si: usize,
+    shape: LevelShape,
+    top_sky: Option<usize>,
+) -> (bool, bool) {
+    (
+        chunk.lit && chunk.sections[si].light.any(15),
+        chunk.lit && shape.sky_light && top_sky.is_some_and(|top| si <= top + 1),
+    )
+}
+
 fn encode_sections(
     chunk: &Chunk,
     registry: &BlockRegistry,
@@ -1970,15 +1979,8 @@ fn encode_sections(
     shape: LevelShape,
     palette_cache: Option<&Arc<SavedPaletteBudget>>,
 ) -> Vec<Tag> {
-    let sky_light = shape.sky_light;
     let mut sections = Vec::new();
-    // Sky layers below the highest section with light other than 15 are
-    // written (even all-zero ones): vanilla derives missing layers from the
-    // layer above them.
-    let top_sky = chunk
-        .sections
-        .iter()
-        .rposition(|s| s.light.any_not(0xF0, 0xF0));
+    let top_sky = highest_shaded_section(chunk);
     for (si, section) in chunk.sections.iter().enumerate() {
         let y = (chunk.min_y() >> 4) + si as i32;
         if !shape.has_section(y) {
@@ -1991,14 +1993,12 @@ fn encode_sections(
             ("block_states", block_states),
             ("biomes", biomes_tag),
         ];
-        if chunk.lit {
-            let block_lit = section.light.any(15);
-            if block_lit {
-                entries.push(("BlockLight", Tag::ByteArray(nibbles(&section.light, false))));
-            }
-            if sky_light && top_sky.is_some_and(|top| si <= top + 1) {
-                entries.push(("SkyLight", Tag::ByteArray(nibbles(&section.light, true))));
-            }
+        let (block_light, sky_light) = saved_light(chunk, si, shape, top_sky);
+        if block_light {
+            entries.push(("BlockLight", Tag::ByteArray(nibbles(&section.light, false))));
+        }
+        if sky_light {
+            entries.push(("SkyLight", Tag::ByteArray(nibbles(&section.light, true))));
         }
         sections.push(Tag::compound(entries));
     }
@@ -3260,6 +3260,15 @@ struct Encoding {
     block_entities: Option<Arc<block_entity_cache::BlockEntityCache>>,
     provenance: bool,
 }
+impl Encoding {
+    fn caches(&self) -> SaveCaches<'_> {
+        SaveCaches {
+            palettes: self.section_palettes.as_ref(),
+            block_entities: self.block_entities.as_deref(),
+            provenance: self.provenance,
+        }
+    }
+}
 impl Record {
     fn ensure_saveable(&self) -> std::io::Result<()> {
         if let Self::Chunk(_, encoding, _) | Self::Proto(_, encoding) = self {
@@ -3281,11 +3290,7 @@ impl Record {
                 e.tables.as_deref(),
                 e.shape,
                 blending.as_deref(),
-                SaveCaches {
-                    palettes: e.section_palettes.as_ref(),
-                    block_entities: e.block_entities.as_deref(),
-                    provenance: e.provenance,
-                },
+                e.caches(),
             ))),
             Record::Proto(p, e) => Some(Arc::new(encode_proto(
                 p,

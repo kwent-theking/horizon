@@ -1,5 +1,8 @@
 //! Lazy canonical section palette caching for vanilla chunk saves.
-use super::{Biomes, BlockRegistry, BlockStateId, SaveTables, Section, Tag, string};
+use super::{
+    BLOCK_BIOME_STRATEGY, Biomes, BlockRegistry, BlockState, BlockStateId, PalettedContainer,
+    SaveTables, Section, Tag, string,
+};
 use horizon_core::paletted::SavedPaletteBudget;
 use std::sync::Arc;
 
@@ -85,18 +88,35 @@ pub(super) fn report_final(budget: &SavedPaletteBudget) {
     print_stats(budget);
 }
 
-fn block_state_nbt(id: u32, registry: &BlockRegistry, tables: Option<&SaveTables>) -> Tag {
+/// The state a palette holds as a compound, or the block name it holds alone.
+pub(super) fn saved_state<'a>(
+    id: u32,
+    registry: &'a BlockRegistry,
+    tables: Option<&SaveTables>,
+) -> std::result::Result<&'a BlockState, &'a str> {
     match registry.state(BlockStateId(id)) {
         // BlockState.CODEC: the block name for default states.
         Some(state)
             if tables
                 .is_some_and(|tables| tables.default_state.get(id as usize) == Some(&true)) =>
         {
-            string(&state.name)
+            Err(&state.name)
         }
-        Some(state) => state.to_nbt(),
-        None => string("minecraft:air"),
+        Some(state) => Ok(state),
+        None => Err("minecraft:air"),
     }
+}
+
+/// The biomes of a section that holds different ones by quart cell, by block.
+pub(super) fn biomes_per_block(section: &Section) -> Option<PalettedContainer> {
+    if section.biomes.strategy().entries() != 64 || section.biomes.uniform().is_some() {
+        return None;
+    }
+    // A custom generator can still supply quart cells. A mixed 26.4
+    // palette must contain an index for every block in the section.
+    let values: [u32; 4096] = std::array::from_fn(|i| section.biome_at_block(i));
+    let by_block = PalettedContainer::from_values(BLOCK_BIOME_STRATEGY, &values);
+    Some(by_block)
 }
 
 pub(super) fn palettes(
@@ -108,17 +128,14 @@ pub(super) fn palettes(
 ) -> (Tag, Tag) {
     let blocks = section
         .blocks
-        .pack_nbt(budget, |id| block_state_nbt(id, registry, tables));
+        .pack_nbt(budget, |id| match saved_state(id, registry, tables) {
+            Ok(state) => state.to_nbt(),
+            Err(name) => string(name),
+        });
     let name = |id| string(&biomes.saved_name(id as u16));
-    let biomes = if section.biomes.strategy().entries() == 64 && section.biomes.uniform().is_none()
-    {
-        // A custom generator can still supply quart cells. A mixed 26.4
-        // palette must contain an index for every block in the section.
-        let values: [u32; 4096] = std::array::from_fn(|i| section.biome_at_block(i));
-        super::PalettedContainer::from_values(super::BLOCK_BIOME_STRATEGY, &values)
-            .pack_nbt(None, name)
-    } else {
-        section.biomes.pack_nbt(budget, name)
+    let biomes = match biomes_per_block(section) {
+        Some(biomes) => biomes.pack_nbt(None, name),
+        None => section.biomes.pack_nbt(budget, name),
     };
     if let Some(budget) = budget {
         report(budget);

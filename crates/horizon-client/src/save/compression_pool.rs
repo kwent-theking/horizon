@@ -9,7 +9,6 @@ use std::{
     },
 };
 
-use horizon_core::nbt::Limits;
 use horizon_world::{compression::Compression, region::ChunkRecord};
 
 use super::Record;
@@ -93,7 +92,7 @@ impl CompressionPool {
         });
         for i in 0..workers {
             let worker_weak = Arc::downgrade(&inner);
-            // `Record::tag()` can enter a wasm mod, which needs the guest stack.
+            // Encoding a `Record` can enter a wasm mod, which needs the guest stack.
             let _ =
                 horizon_guest_stack::spawn(format!("horizon-save-compression-{i}"), move || {
                     worker_loop(worker_weak)
@@ -284,10 +283,7 @@ pub fn compress_records_with_pool(
     let compress = move |record: &Record| {
         std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             record.ensure_saveable()?;
-            record
-                .tag()
-                .map(|tag| ChunkRecord::from_nbt(&tag, compression, timestamp, Limits::saved()))
-                .transpose()
+            record.compressed(compression, timestamp)
         }))
         .unwrap_or_else(|_| Err(io::Error::other("chunk compression worker panicked")))
     };
