@@ -10,7 +10,7 @@ use crate::{
     chunk::block_entity::BlockEntity,
     chunk_map::ChunkMembershipDelta,
     graphics::LeafCullingMode,
-    light::{LightChanges, LightScratch, LightTables, light_chunk_with_scratch},
+    light::{LightChanges, LightTables, light_chunk},
     mesher::{MeshScratch, MeshTables, ModelData, Region, SectionMesh, borrow},
     world::World,
 };
@@ -1868,11 +1868,10 @@ struct WorkerLocal {
     mesh_scratch: MeshScratch,
 }
 /// What a pool worker keeps between its jobs for every streamer sharing it (one, and its forks):
-/// the generator's worker and the chunk lighting scratch. A server's regions are each a fork, so
-/// one of these per streamer would be one per region.
+/// the generator's worker. A server's regions are each a fork, so one of these per streamer would
+/// be one per region.
 struct PoolWorker<W> {
     generator: W,
-    light_scratch: Option<LightScratch>,
 }
 /// A streamer's jobs, run by the process's shared pool (`horizon_threads::jobs`).
 struct Jobs<G: ChunkGenerator> {
@@ -1980,7 +1979,6 @@ impl<G: ChunkGenerator> Source for Jobs<G> {
                     worker,
                     || PoolWorker {
                         generator: self.generator.worker(),
-                        light_scratch: None,
                     },
                     |shared| self.run_job(job.job, shared, local),
                 )
@@ -2008,11 +2006,10 @@ impl<G: ChunkGenerator> Source for Jobs<G> {
     }
     fn idle(&self, worker: usize) {
         // A server nobody is on, a client standing still: free the
-        // generator's buffers and the lighting scratch (and the mesher's
-        // face cache and scratch) until the next job needs them.
+        // generator's buffers (and the mesher's face cache and scratch)
+        // until the next job needs them.
         self.workers.release_idle(worker, |shared| {
             self.generator.idle(&mut shared.generator);
-            shared.light_scratch = None;
         });
         self.locals.with_existing(worker, |local| {
             local.faces = None;
@@ -2035,10 +2032,7 @@ impl<G: ChunkGenerator> Jobs<G> {
         local: &mut WorkerLocal,
     ) -> Option<Done> {
         let (generator, shared, light) = (&self.generator, &self.shared, &self.light);
-        let PoolWorker {
-            generator: worker,
-            light_scratch,
-        } = shared_worker;
+        let PoolWorker { generator: worker } = shared_worker;
         let WorkerLocal {
             faces,
             mesh_scratch,
@@ -2122,19 +2116,7 @@ impl<G: ChunkGenerator> Jobs<G> {
                 return None;
             }
             Job::Light(x, z, region, seq, sky) => {
-                let scratch = light_scratch.get_or_insert_with(LightScratch::new);
-                Done::Lit(
-                    x,
-                    z,
-                    light_chunk_with_scratch(
-                        &borrow(&region),
-                        light,
-                        sky,
-                        scratch,
-                        horizon_simd::Isa::detect(),
-                    ),
-                    seq,
-                )
+                Done::Lit(x, z, light_chunk(&borrow(&region), light, sky), seq)
             }
             Job::Mesh(x, sy, z, region, model_data, seq, settings) => {
                 let context = shared.context.read().unwrap().clone();
