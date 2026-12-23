@@ -21,7 +21,8 @@ pub struct BlockInfo {
 }
 #[derive(Clone, Debug)]
 pub struct JigsawInfo {
-    pub info: BlockInfo,
+    pub pos: [i32; 3],
+    pub state: BlockStateId,
     pub rollable: bool,
     pub name: String,
     pub pool: String,
@@ -584,17 +585,19 @@ impl StructureTemplate {
             return &[];
         };
         palette.jigsaws.get_or_init(|| {
+            let _tag = horizon_threads::heap_tag("worldgen.jigsaws");
+            let empty = Compound::new();
             palette
                 .blocks
                 .iter()
                 .filter_map(|info| {
                     let horizontal = jigsaw_states(info.state)?;
-                    let nbt = info.nbt.cloned().unwrap_or_default();
-                    let joint = string(get(&nbt, "joint"));
+                    let nbt = info.nbt.unwrap_or(&empty);
+                    let joint = string(get(nbt, "joint"));
                     let text = |key: &str, default: &str| {
-                        string(get(&nbt, key)).unwrap_or_else(|| default.to_owned())
+                        string(get(nbt, key)).unwrap_or_else(|| default.to_owned())
                     };
-                    let int = |key: &str| match get(&nbt, key) {
+                    let int = |key: &str| match get(nbt, key) {
                         Some(Tag::Int(v)) => *v,
                         _ => 0,
                     };
@@ -609,7 +612,8 @@ impl StructureTemplate {
                         target: text("target", "minecraft:empty"),
                         placement_priority: int("placement_priority"),
                         selection_priority: int("selection_priority"),
-                        info: info.to_info(),
+                        pos: info.pos,
+                        state: info.state,
                     })
                 })
                 .collect()
