@@ -1,6 +1,6 @@
 //! The decoration ranks of the pregeneration band's chunks ([`Streaming::set_band`]): row by row,
 //! whatever ranked them before.
-use super::{Band, Streaming};
+use super::{Band, Ranges, Streaming};
 
 /// How far past the band its chunks are ranked: decoration reaches two chunks past it and
 /// generation three.
@@ -12,7 +12,10 @@ impl Streaming {
         let (x0, x1) = (band.x0 - REACH, band.x1 + REACH);
         let first = match self.band_ranked {
             Some((rx0, rx1, next)) if (rx0, rx1) == (x0, x1) => next,
-            _ => band.z0 - REACH,
+            _ => {
+                self.forget_idle_ranks(x0, x1);
+                band.z0 - REACH
+            }
         };
         let end = band.z1 + REACH;
         for z in first..=end {
@@ -21,6 +24,22 @@ impl Streaming {
             }
         }
         self.band_ranked = Some((x0, x1, end.max(first - 1) + 1));
+    }
+
+    /// Forget the ranks in the columns `x0..=x1` of chunks that nothing but a band decorates.
+    /// The strip before ranks a few columns of the next one and leaves them undecorated. Such a
+    /// chunk, ranked before its whole strip, would hold back the rows above it from the moment the
+    /// band reaches it: whether they are decorated by then is up to the workers' timing.
+    fn forget_idle_ranks(&mut self, x0: i32, x1: i32) {
+        let mut order = std::mem::take(&mut self.decoration_order);
+        let others = Ranges {
+            band: None,
+            ..self.ranges()
+        };
+        order.retain(|x, z| {
+            !(x0..=x1).contains(&x) || others.in_range(x, z, 2) || others.near_finished(x, z, 1)
+        });
+        self.decoration_order = order;
     }
 }
 
