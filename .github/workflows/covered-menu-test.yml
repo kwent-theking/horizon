@@ -1,24 +1,22 @@
-name: 'Windows chunk benchmark builds'
+name: 'Windows game build for #25226'
 on:
   push:
-    branches: [ci/win-census]
+    branches: [ci/covered-menu-test]
 permissions:
   contents: read
+env:
+  HORIZON_GAME_BUILD_ID: a5f1f5eb8b4de6287857d752f7cabca2baa10207
 jobs:
-  server:
+  tests:
     if: github.repository == 'kwent-theking/horizon'
     runs-on: windows-latest
-    timeout-minutes: 150
-    strategy:
-      fail-fast: false
-      matrix:
-        sha: ['019c02e704410546cf33da126a7f0528f577b525']
+    timeout-minutes: 120
     env:
-      HORIZON_GAME_BUILD_ID: ${{ matrix.sha }}
       CARGO_INCREMENTAL: '0'
       CARGO_BUILD_JOBS: '4'
       CARGO_NET_RETRY: '5'
-      RUSTFLAGS: -C target-feature=+crt-static
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_PROFILE_DEV_OVERFLOW_CHECKS: 'false'
     steps:
       - name: Download the pinned source
         shell: pwsh
@@ -28,28 +26,25 @@ jobs:
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           tar.exe -xzf $archive --strip-components=1
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
-      - name: Use the game's allocator in the benchmark
-        shell: pwsh
-        run: |
-          Add-Content crates/horizon-world/examples/chunkgen_bench.rs "`n#[global_allocator]`nstatic GAME_HEAP: horizon_threads::GameAllocator = horizon_threads::GAME_ALLOCATOR;"
       - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec
         with:
           toolchain: '1.100.1'
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          shared-key: horizon-windows-release-server
+          shared-key: horizon-windows-libtest-16909
           cache-on-failure: true
-      - name: Build
+      - name: Build the game's lib test binary
         shell: pwsh
         run: |
-          cargo build --release --locked -p horizon-game --no-default-features --features alloc-census --bin horizon-client
-          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          cargo test --locked --no-run -p horizon-client --lib --message-format json > messages.json
+          if ($LASTEXITCODE) { Get-Content messages.json | Select-String '"level":"error"' | Select-Object -First 5; exit $LASTEXITCODE }
+          $exe = Get-Content messages.json | ForEach-Object { try { $_ | ConvertFrom-Json } catch {} } | Where-Object { $_.executable } | Select-Object -Last 1 -ExpandProperty executable
           New-Item -ItemType Directory out | Out-Null
-          Copy-Item target/release/horizon-client.exe out/
-          Get-FileHash -Algorithm SHA256 out/* | Format-List
+          Copy-Item $exe out/horizon-client-tests.exe
+          Get-FileHash -Algorithm SHA256 out/horizon-client-tests.exe | Format-List
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
-          name: census-${{ matrix.sha }}
-          retention-days: 5
+          name: horizon-client-tests-covered-menu
+          retention-days: 3
           if-no-files-found: error
-          path: out/
+          path: out/horizon-client-tests.exe
