@@ -709,7 +709,10 @@ pub(super) fn load_resources_with_source(
     // here, before any pool size is read or a pool starts; a later change waits
     // for the next launch.
     horizon_threads::sizing::set_battery(settings.horizon.battery && !headless);
-    let threads = settings.horizon.worker_threads();
+    let threads = match settings.horizon.workers {
+        0 if headless => horizon_threads::sizing::server_jobs(),
+        _ => settings.horizon.worker_threads(),
+    };
     // One pool of workers for every level's streaming, the client's and the
     // server thread's (horizon_threads::jobs), sized before any world opens.
     horizon_threads::jobs::configure(threads);
