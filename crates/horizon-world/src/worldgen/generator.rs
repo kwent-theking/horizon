@@ -19,7 +19,7 @@ use super::{
     biome_chunks::BiomeChunks,
     biome_source::{BiomeSourceCatalog, ResolvedBiomeSource, regions::RegionLayout},
     biome_temperature::{BiomeTemperature, BiomeTemperatureSettings},
-    carver::{CarverCatalog, WorldCarver, generate_carving_mask_seeded},
+    carver::{CarverCatalog, CarverReach, WorldCarver, carver_reach, generate_carving_mask_seeded},
     carving::{CarvingBlocks, apply_carving_mask_shared},
     climate::{ClimateSampler, decode_parameter, quantize},
     decode_noise,
@@ -531,7 +531,7 @@ struct Settings {
 
 /// What a [`Pipeline`] and its siblings share: the level's seeded samplers, rules and data, which
 /// never change once the level is built, and the caches of what those compute (a chunk's biomes,
-/// the density lattice and the carver origins' biomes depend on the seed and the position alone).
+/// the density lattice and the carver origins depend on the seed and the position alone).
 struct PipelineCore<R: RandomSource> {
     data: Arc<GeneratorData>,
     seed: i64,
@@ -617,8 +617,16 @@ struct Recipe {
     /// (`chunk_shaper::chunk_shaper_for`) under the new seed.
     dimension: Option<String>,
 }
-/// Carver origins whose biome is kept.
-const CARVER_CACHE_LIMIT: usize = 65536;
+/// Carver origins kept for all workers, and by each worker for itself.
+const CARVER_CACHE_LIMIT: usize = 16384;
+const LOCAL_CARVER_LIMIT: usize = 1024;
+/// Where the carvers of a chunk's biome carve.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct CarverOrigin {
+    biome: BiomeId,
+    /// The chunks around it; `None` without any.
+    reach: Option<Arc<CarverReach>>,
+}
 /// What a generator's shared caches hold ([`OverworldGenerator::cache_census`]).
 #[derive(Clone, Copy, Debug, Default)]
 pub struct CacheCensus {
@@ -748,7 +756,7 @@ impl BiomeCache {
 }
 
 type LatticeCache = PositionCache<Arc<Vec<LatticeSamples>>, LATTICE_CACHE_LIMIT>;
-type CarverCache = PositionCache<BiomeId, CARVER_CACHE_LIMIT>;
+type CarverCache = PositionCache<CarverOrigin, CARVER_CACHE_LIMIT>;
 
 struct PositionCache<V, const LIMIT: usize>(Box<[CachePadded<RwLock<FxHashMap<(i32, i32), V>>>]>);
 impl<V: Clone, const LIMIT: usize> PositionCache<V, LIMIT> {
@@ -1247,18 +1255,53 @@ where
         self.biome_cache.insert((pos.x, pos.z), chunk.clone());
         Ok(Some(chunk))
     }
-    fn carver_biome(&self, worker: &mut WorkerState, origin: ChunkPos) -> Result<BiomeId, String> {
+    /// The chunk whose seed `origin`'s carvers draw.
+    fn carver_seed_chunk(&self, origin: ChunkPos) -> ChunkPos {
+        match &self.coordinate_map {
+            Some(map) => {
+                let [x, z] = map.seed_chunk(origin.x, origin.z);
+                ChunkPos::new(x, z)
+            }
+            None => origin,
+        }
+    }
+    /// `origin`'s carvers, or none if all their paths miss `target`.
+    fn carvers_reaching(
+        &self,
+        worker: &mut WorkerState,
+        origin: ChunkPos,
+        target: ChunkPos,
+    ) -> Result<&[Arc<WorldCarver>], String> {
+        let reaching = |found: &CarverOrigin| match &found.reach {
+            Some(reach) if reach.contains(origin, target) => {
+                self.data.biome_carvers[found.biome.0 as usize].as_slice()
+            }
+            _ => &[],
+        };
         let key = (origin.x, origin.z);
-        if let Some(id) = worker.carver_biomes.get(&key) {
-            return Ok(*id);
+        if let Some(found) = worker.carver_origins.get(&key) {
+            return Ok(reaching(found));
         }
-        if worker.carver_biomes.len() >= 4096 {
-            worker.carver_biomes.clear();
+        if worker.carver_origins.len() >= LOCAL_CARVER_LIMIT {
+            worker.carver_origins.clear();
         }
-        if let Some(id) = self.carver_cache.get(&key) {
-            worker.carver_biomes.insert(key, id);
-            return Ok(id);
-        }
+        let found = match self.carver_cache.get(&key) {
+            Some(found) => found,
+            None => {
+                let found = self.carver_origin(worker, origin)?;
+                self.carver_cache.insert(key, found.clone());
+                found
+            }
+        };
+        let carvers = reaching(&found);
+        worker.carver_origins.insert(key, found);
+        Ok(carvers)
+    }
+    fn carver_origin(
+        &self,
+        worker: &mut WorkerState,
+        origin: ChunkPos,
+    ) -> Result<CarverOrigin, String> {
         let mut resolver = self.source.resolver(
             &self.climate,
             self.router.get(RouterField::Erosion).as_ref(),
@@ -1271,10 +1314,18 @@ where
         let name = resolver
             .sample(&mut worker.carver_context, quart)
             .map_err(|e| e.to_string())?;
-        let id = self.data.biome_id(name).ok_or_else(|| name.to_owned())?;
-        self.carver_cache.insert(key, id);
-        worker.carver_biomes.insert(key, id);
-        Ok(id)
+        let biome = self.data.biome_id(name).ok_or_else(|| name.to_owned())?;
+        let reach = carver_reach(
+            self.seed,
+            self.generation(),
+            origin,
+            self.carver_seed_chunk(origin),
+            &self.data.biome_carvers[biome.0 as usize],
+        );
+        Ok(CarverOrigin {
+            biome,
+            reach: (!reach.is_empty()).then(|| Arc::new(reach)),
+        })
     }
     fn generate(
         &self,
@@ -1592,29 +1643,19 @@ where
             .mod_terrain
             .as_ref()
             .is_some_and(|terrain| terrain.owns(pos));
-        let seed_chunk = |origin: ChunkPos| match &self.coordinate_map {
-            Some(map) => {
-                let [x, z] = map.seed_chunk(origin.x, origin.z);
-                ChunkPos::new(x, z)
-            }
-            None => origin,
-        };
+        let seed_chunk = |origin| self.carver_seed_chunk(origin);
         if !mod_owned && !self.identity_end_surface(pos) {
             // Vanilla 26.4 `buildTerrain`: the carving mask is generated
             // before `ChunkTerrainBuilder.fillChunk`'s fused per-column
             // fill, surface and carving. A mod's own terrain (and the End
             // identity shortcut) keeps the separate stages below.
             worker.timings.noise += lap(&mut clock);
-            let carvers = &data.biome_carvers;
             let mask = generate_carving_mask_seeded(
                 self.seed,
                 pos,
                 generation,
                 false,
-                |origin| {
-                    self.carver_biome(worker, origin)
-                        .map(|id| carvers[id.0 as usize].as_slice())
-                },
+                |origin| self.carvers_reaching(worker, origin, pos),
                 &seed_chunk,
             )
             .map_err(stage("carvers"))?;
@@ -1704,7 +1745,6 @@ where
                 .map_err(stage("surface"))?;
             }
             worker.timings.surface += lap(&mut clock);
-            let carvers = &data.biome_carvers;
             let carves = stages.is_none_or(|stages| stages.carvers);
             let mask = generate_carving_mask_seeded(
                 self.seed,
@@ -1715,8 +1755,7 @@ where
                     if !carves {
                         return Ok(&[][..]);
                     }
-                    self.carver_biome(worker, origin)
-                        .map(|id| carvers[id.0 as usize].as_slice())
+                    self.carvers_reaching(worker, origin, pos)
                 },
                 &seed_chunk,
             )
@@ -2513,7 +2552,7 @@ pub(super) struct WorkerState {
     climate_buffers: [Vec<f32>; 6],
     /// Seed/dimension-bound lookups avoid the shared mutex for overlapping
     /// carver neighborhoods. Bounded independently of the shared cache.
-    carver_biomes: FxHashMap<(i32, i32), BiomeId>,
+    carver_origins: FxHashMap<(i32, i32), CarverOrigin>,
     /// Noise biomes asked one at a time by structure placement checks
     /// (`StartContext::noise_biome`): several structures test the same
     /// quarts, column checks whole columns, and each is a full climate sample.
@@ -4010,7 +4049,7 @@ impl OverworldGenerator {
         self.pipeline.data()
     }
     /// A generator over the same level that shares this one's seeded samplers, tables and caches
-    /// (a chunk's biomes, the density lattice, the carvers' biomes). Its structure starts are its
+    /// (a chunk's biomes, the density lattice, the carver origins). Its structure starts are its
     /// own and empty: their pieces carry one-shot placement flags, which a neighbour decorating
     /// another region must not consume. It has no saved starts. The cached biomes are blended
     /// with the old world, so [`Self::set_old_world`] comes before the first sibling.
@@ -4116,7 +4155,7 @@ impl OverworldGenerator {
                 column_context: SamplerContext::cached(),
                 column_density: Vec::new(),
                 climate_buffers: Default::default(),
-                carver_biomes: FxHashMap::default(),
+                carver_origins: FxHashMap::default(),
                 structure_biomes: FxHashMap::default(),
                 timings: StageTimings::default(),
                 structures_only: false,
@@ -4331,7 +4370,7 @@ impl GeneratorWorker {
         }
         state.column_density = Vec::new();
         state.climate_buffers = Default::default();
-        state.carver_biomes = FxHashMap::default();
+        state.carver_origins = FxHashMap::default();
         state.structure_biomes = FxHashMap::default();
         state.heights = FxHashMap::default();
         state.surface_rule = None;
@@ -5258,18 +5297,25 @@ mod tests {
         let mut second = generator.worker();
         let pos = ChunkPos::new(0, 0);
         let before = first.generate_proto(pos).unwrap();
-        assert!(!first.state.carver_biomes.is_empty());
-        assert!(second.state.carver_biomes.is_empty());
+        assert!(!first.state.carver_origins.is_empty());
+        assert!(second.state.carver_origins.is_empty());
         second.generate_proto(pos).unwrap();
-        assert_eq!(first.state.carver_biomes, second.state.carver_biomes);
-        let expected = first.state.carver_biomes.clone();
-        first.state.carver_biomes.clear();
+        assert_eq!(first.state.carver_origins, second.state.carver_origins);
+        let expected = first.state.carver_origins.clone();
+        first.state.carver_origins.clear();
         // Fill unrelated origins to force eviction on the next local miss.
-        for x in 0..4096 {
-            first.state.carver_biomes.insert((x, 100_000), BiomeId(0));
+        let unrelated = CarverOrigin {
+            biome: BiomeId(0),
+            reach: None,
+        };
+        for x in 0..LOCAL_CARVER_LIMIT as i32 {
+            first
+                .state
+                .carver_origins
+                .insert((x, 100_000), unrelated.clone());
         }
         let after = first.generate_proto(pos).unwrap();
-        assert_eq!(first.state.carver_biomes, expected);
+        assert_eq!(first.state.carver_origins, expected);
         for y in -64..320 {
             for z in 0..16 {
                 for x in 0..16 {
@@ -5283,10 +5329,10 @@ mod tests {
                 .unwrap()
                 .worker()
                 .state
-                .carver_biomes
+                .carver_origins
                 .is_empty()
         );
-        assert_eq!(second.state.carver_biomes, expected);
+        assert_eq!(second.state.carver_origins, expected);
     }
 
     /// A level whose coordinate map moves every column 4096 blocks along X reads the terrain
@@ -8345,16 +8391,20 @@ mod tests {
         let carver_key = (1, 2);
         let carver_shard = shard_of(carver_key, CACHE_SHARDS);
         let carver_bystander = other_shard_key(carver_shard);
-        carver_cache.insert(carver_key, BiomeId(11));
-        carver_cache.insert(carver_bystander, BiomeId(13));
-        assert_eq!(carver_cache.get(&carver_key), Some(BiomeId(11)));
+        let origin = |id| CarverOrigin {
+            biome: BiomeId(id),
+            reach: None,
+        };
+        carver_cache.insert(carver_key, origin(11));
+        carver_cache.insert(carver_bystander, origin(13));
+        assert_eq!(carver_cache.get(&carver_key), Some(origin(11)));
         assert_eq!(carver_cache.len(), 2);
         let carver_cap = (CARVER_CACHE_LIMIT / CACHE_SHARDS).max(1);
         for k in same_shard_keys(carver_shard, carver_cap, 400) {
-            carver_cache.insert(k, BiomeId(21));
+            carver_cache.insert(k, origin(21));
         }
         assert!(carver_cache.get(&carver_key).is_none());
-        assert_eq!(carver_cache.get(&carver_bystander), Some(BiomeId(13)));
+        assert_eq!(carver_cache.get(&carver_bystander), Some(origin(13)));
         carver_cache.clear();
         assert_eq!(carver_cache.len(), 0);
     }

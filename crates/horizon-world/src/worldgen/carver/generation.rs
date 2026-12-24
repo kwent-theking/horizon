@@ -1,5 +1,5 @@
 //! Biome-selected neighboring carvers and their per-entry legacy seeds.
-use super::{CanyonCarver, CarverError, CaveCarver};
+use super::{CanyonCarver, CarverError, CarverReach, CaveCarver};
 use crate::worldgen::{
     DecodeError, Object, anchor::WorldGenerationContext, density::identifier, required,
 };
@@ -10,6 +10,7 @@ use horizon_core::{
 };
 use std::{
     collections::{BTreeMap, BTreeSet},
+    convert::Infallible,
     sync::Arc,
 };
 
@@ -53,6 +54,20 @@ impl WorldCarver {
         match self {
             Self::Cave(c) => c.carve(context, random, target, origin, output),
             Self::Canyon(c) => c.carve(context, random, target, origin, output),
+        }
+    }
+    /// Add the chunks [`Self::carve`] can carve from `origin` to `reach`.
+    pub(super) fn reach(
+        &self,
+        context: WorldGenerationContext,
+        random: &mut impl RandomSource,
+        origin: ChunkPos,
+        reach: &mut CarverReach,
+    ) -> Result<(), CarverError<Infallible>> {
+        let mut target = reach.around(origin);
+        match self {
+            Self::Cave(c) => c.walk(context, random, origin, &mut target),
+            Self::Canyon(c) => c.walk(context, random, origin, &mut target),
         }
     }
 }

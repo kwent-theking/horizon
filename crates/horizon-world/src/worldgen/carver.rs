@@ -1,6 +1,7 @@
 //! Seeded carver paths using pinned scalar providers and shared mask geometry.
 mod canyon;
 mod generation;
+mod reach;
 use super::{
     DecodeError, Object,
     anchor::WorldGenerationContext,
@@ -15,11 +16,13 @@ pub use generation::{
     generate_carving_mask_seeded, large_feature_random,
 };
 use horizon_core::{
-    carving::{CarveError, CarverOutput, can_reach, carve_ellipsoid_with_budget},
+    carving::{CarveError, CarverOutput},
     geometry::trig::{sin, sin_cos},
     position::ChunkPos,
     random::{InvalidBound, LegacyRandom, RandomSource},
 };
+pub use reach::{CarverReach, carver_reach};
+use reach::{ChunkCells, PathTarget};
 
 #[derive(Clone, Debug)]
 pub struct CaveCarver {
@@ -124,11 +127,26 @@ impl CaveCarver {
         origin: ChunkPos,
         output: &mut O,
     ) -> Result<bool, CarverError<O::Error>> {
+        self.walk(
+            context,
+            random,
+            origin,
+            &mut ChunkCells::new(target, output),
+        )?;
+        Ok(true)
+    }
+    /// Walk one origin chunk's paths for `target`.
+    fn walk<T: PathTarget>(
+        &self,
+        context: WorldGenerationContext,
+        random: &mut impl RandomSource,
+        origin: ChunkPos,
+        target: &mut T,
+    ) -> Result<(), CarverError<T::Error>> {
         let count = self.count.sample(random)?;
         if count > 4096 {
             return Err(CarverError::IterationLimit);
         }
-        let mut budget = 1 << 24;
         for _ in 0..count {
             let x = f64::from(
                 origin
@@ -148,9 +166,7 @@ impl CaveCarver {
             let start_vertical = f64::from(self.start_vertical_radius_multiplier.sample(random));
             let floor = f64::from(self.floor_level.sample(random));
             let mut run = CaveRun {
-                target,
-                output,
-                budget: &mut budget,
+                target: &mut *target,
                 horizontal,
                 vertical,
                 floor,
@@ -184,13 +200,11 @@ impl CaveCarver {
                 })?;
             }
         }
-        Ok(true)
+        Ok(())
     }
 }
-struct CaveRun<'a, O: CarverOutput> {
-    target: ChunkPos,
-    output: &'a mut O,
-    budget: &'a mut usize,
+struct CaveRun<'a, T: PathTarget> {
+    target: &'a mut T,
     horizontal: f64,
     vertical: f64,
     floor: f64,
@@ -206,35 +220,27 @@ struct Tunnel {
     end: i32,
     vertical_scale: f64,
 }
-impl<O: CarverOutput> CaveRun<'_, O> {
+impl<T: PathTarget> CaveRun<'_, T> {
     fn ellipsoid(
         &mut self,
         position: [f64; 3],
         horizontal: f64,
         vertical: f64,
-    ) -> Result<(), CarverError<O::Error>> {
+    ) -> Result<(), CarverError<T::Error>> {
         let floor = self.floor;
-        Ok(carve_ellipsoid_with_budget(
-            self.target,
-            position,
-            horizontal,
-            vertical,
-            self.output,
-            |[x, y, z], _| y <= floor || x * x + y * y + z * z >= 1.,
-            self.budget,
-        )?)
+        Ok(self
+            .target
+            .ellipsoid(position, horizontal, vertical, |[x, y, z], _| {
+                y <= floor || x * x + y * y + z * z >= 1.
+            })?)
     }
-    fn tunnel(&mut self, mut path: Tunnel) -> Result<(), CarverError<O::Error>> {
+    fn tunnel(&mut self, mut path: Tunnel) -> Result<(), CarverError<T::Error>> {
         let mut random = LegacyRandom::new(path.seed);
         let split = random.next_int_bound(path.end / 2)? + path.end / 4;
         let gentle = random.next_int_bound(6)? == 0;
         let (mut yaw_change, mut pitch_change) = (0f32, 0f32);
-        // Every column center is within 11 blocks of the chunk center
-        // (7.5 * sqrt(2)). Bound the whole sine profile once per tunnel.
-        let center_x = f64::from(self.target.x.wrapping_shl(4).wrapping_add(8));
-        let center_z = f64::from(self.target.z.wrapping_shl(4).wrapping_add(8));
+        // Bounds the whole sine profile once per tunnel.
         let max_radius = (1.5 + f64::from(path.thickness.abs())) * self.horizontal.abs();
-        let reach_sq = (11. + max_radius) * (11. + max_radius);
         for step in path.start..path.end {
             let (sin_pitch, cos_pitch) = sin_cos(f64::from(path.pitch));
             let (sin_yaw, cos_yaw) = sin_cos(f64::from(path.yaw));
@@ -276,19 +282,11 @@ impl<O: CarverOutput> CaveRun<'_, O> {
             if random.next_int_bound(4)? == 0 {
                 continue;
             }
-            if !can_reach(
-                self.target,
-                path.position[0],
-                path.position[2],
-                step,
-                path.end,
-                path.thickness,
-            ) {
+            let [x, _, z] = path.position;
+            if !self.target.can_reach(x, z, step, path.end, path.thickness) {
                 return Ok(());
             }
-            let dx = path.position[0] - center_x;
-            let dz = path.position[2] - center_z;
-            if max_radius > 0. && dx * dx + dz * dz > reach_sq {
+            if max_radius > 0. && self.target.is_far(x, z, max_radius) {
                 continue;
             }
             let radius = 1.5

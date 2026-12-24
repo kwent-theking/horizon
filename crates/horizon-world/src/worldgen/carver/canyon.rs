@@ -70,6 +70,22 @@ impl CanyonCarver {
         origin: ChunkPos,
         output: &mut O,
     ) -> Result<bool, CarverError<O::Error>> {
+        self.walk(
+            context,
+            random,
+            origin,
+            &mut ChunkCells::new(target, output),
+        )?;
+        Ok(true)
+    }
+    /// Walk one origin chunk's canyon for `target`.
+    pub(super) fn walk<T: PathTarget>(
+        &self,
+        context: WorldGenerationContext,
+        random: &mut impl RandomSource,
+        origin: ChunkPos,
+        target: &mut T,
+    ) -> Result<(), CarverError<T::Error>> {
         let mut x = f64::from(
             origin
                 .x
@@ -89,10 +105,7 @@ impl CanyonCarver {
         let thickness = self.shape.thickness.sample(random);
         let end = (112f32 * self.shape.distance_factor.sample(random)) as i32;
         let mut local = LegacyRandom::new(random.next_long());
-        if !(1..=4064).contains(&context.height)
-            || output.min_y() < context.min_y
-            || i64::from(output.max_y()) > i64::from(context.min_y) + i64::from(context.height)
-        {
+        if !(1..=4064).contains(&context.height) || !target.is_within(context) {
             return Err(CarverError::InvalidBounds);
         }
         if end > 4096 {
@@ -116,7 +129,6 @@ impl CanyonCarver {
             *slot = factor * factor;
         }
         let (mut yaw_change, mut pitch_change) = (0f32, 0f32);
-        let mut budget = 1 << 24;
         for step in 0..end {
             let mut horizontal = 1.5
                 + f64::from(
@@ -144,23 +156,15 @@ impl CanyonCarver {
             if local.next_int_bound(4)? == 0 {
                 continue;
             }
-            if !can_reach(target, x, z, step, end, thickness) {
-                return Ok(true);
+            if !target.can_reach(x, z, step, end, thickness) {
+                return Ok(());
             }
-            carve_ellipsoid_with_budget(
-                target,
-                [x, y, z],
-                horizontal,
-                vertical,
-                output,
-                |[nx, ny, nz], by| {
-                    let factor = width[by.wrapping_sub(context.min_y).wrapping_sub(1) as usize];
-                    (nx * nx + nz * nz) * f64::from(factor) + ny * ny / 6. >= 1.
-                },
-                &mut budget,
-            )?;
+            target.ellipsoid([x, y, z], horizontal, vertical, |[nx, ny, nz], by| {
+                let factor = width[by.wrapping_sub(context.min_y).wrapping_sub(1) as usize];
+                (nx * nx + nz * nz) * f64::from(factor) + ny * ny / 6. >= 1.
+            })?;
         }
-        Ok(true)
+        Ok(())
     }
 }
 fn scalar(object: &Object, name: &'static str) -> Result<f32, DecodeError> {
