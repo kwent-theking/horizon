@@ -575,6 +575,9 @@ pub struct SurfaceVariants {
     base: usize,
     /// The first y of each band after the first, ascending.
     starts: Box<[i32]>,
+    /// The band of each y from the first of `starts` to the last, or empty
+    /// when those are too far apart.
+    bands: Box<[u16]>,
     /// Per band (two per band, below then above the surface, when
     /// `surface`): the variant once made. With `floors`, one more per band
     /// follows, below all of them. The last is `base` itself.
@@ -642,6 +645,20 @@ impl SurfaceFill {
     }
 }
 impl SurfaceVariants {
+    /// Most blocks `bands` covers: any dimension's height.
+    const MAX_BANDS_HEIGHT: usize = 4096;
+    /// `bands` for `starts`.
+    fn band_table(starts: &[i32]) -> Box<[u16]> {
+        let [first, .., last] = *starts else {
+            return Box::default();
+        };
+        if last.abs_diff(first) as usize >= Self::MAX_BANDS_HEIGHT {
+            return Box::default();
+        }
+        (first..=last)
+            .map(|y| starts.partition_point(|&start| start <= y) as u16)
+            .collect()
+    }
     fn from_rule<R: RandomSource>(base: usize, rule: &CompiledRule<R>) -> Self {
         let (mut starts, mut surface, mut floors) = (Vec::new(), false, Vec::new());
         rule.inputs(&mut starts, &mut surface, &mut floors);
@@ -661,6 +678,7 @@ impl SurfaceVariants {
             biomes: Vec::new(),
             floors: floors.into_boxed_slice(),
             fills: Vec::new(),
+            bands: Self::band_table(&starts),
             starts,
             retained_units: rule.retained_cost(),
             surface,
@@ -672,6 +690,7 @@ impl SurfaceVariants {
     fn retained_cost(&self, key_words: usize) -> usize {
         self.retained_units
             .saturating_add(self.starts.len())
+            .saturating_add(self.bands.len() / 4)
             .saturating_add(self.rules.len() * (1 + self.biomes.len()))
             .saturating_add(self.floors.len())
             .saturating_add(self.fills.len())
@@ -680,7 +699,14 @@ impl SurfaceVariants {
     /// The band holding `y`.
     #[inline]
     pub fn band(&self, y: i32) -> usize {
-        self.starts.partition_point(|&start| start <= y)
+        let from_first = self
+            .starts
+            .first()
+            .map(|&first| y.wrapping_sub(first) as usize);
+        match from_first.and_then(|offset| self.bands.get(offset)) {
+            Some(&band) => usize::from(band),
+            None => self.starts.partition_point(|&start| start <= y),
+        }
     }
     /// The run fill `BandRule::Fill` index refers to.
     pub fn fill(&self, index: usize) -> &SurfaceFill {

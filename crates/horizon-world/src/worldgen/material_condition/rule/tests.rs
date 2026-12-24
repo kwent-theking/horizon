@@ -590,3 +590,36 @@ fn a_descending_band_knows_the_biome_of_its_blocks() {
     assert_eq!(banded.into_surface().asked, 0);
     assert_ne!(whole.into_surface().asked, 0);
 }
+
+/// Whether the bands lie close enough to be looked up by y or not.
+#[test]
+fn a_y_is_in_the_band_whose_bounds_hold_it() {
+    for spread in [1, 50, 10_000] {
+        let rules = [-3, 0, 2, 40].map(|y| MaterialRule::Condition {
+            if_true: MaterialCondition::VerticalGradient {
+                random_name: "minecraft:bands".into(),
+                true_at_and_below: VerticalAnchor::Absolute(y * spread),
+                false_at_and_above: VerticalAnchor::Absolute(y * spread + 5),
+            },
+            then_run: Box::new(MaterialRule::Block(BlockStateId(1))),
+        });
+        let mut worker = MaterialConditions::<LegacyRandom, _>::new(
+            WorldGenerationContext::new(0, 64, 32),
+            LegacyRandom::new(5).fork_positional(),
+            LayeredSurface { asked: 0 },
+        );
+        let rule = worker
+            .add_rule(MaterialRule::Sequence(rules.into()))
+            .unwrap();
+        let variants = worker.surface_variants(rule).unwrap();
+        assert_eq!(variants.bands.is_empty(), spread == 10_000);
+        let edges = variants
+            .starts
+            .iter()
+            .flat_map(|&start| start - 2..start + 2);
+        for y in edges.chain([i32::MIN, i32::MAX]) {
+            let [low, high] = variants.band_bounds(variants.band(y));
+            assert!((low..=high).contains(&y), "{y} {low}..={high}");
+        }
+    }
+}
