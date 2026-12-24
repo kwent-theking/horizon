@@ -167,10 +167,11 @@ files ship beside the DLL as `DXC-LICENSE-MS.txt` and `DXC-LICENSE-LLVM.txt`, wi
 `third_party/libmimalloc-sys` is [libmimalloc-sys](https://github.com/purpleprotocol/mimalloc_rust)
 0.1.49 by Octavian Oncescu, with the [mimalloc](https://github.com/microsoft/mimalloc) v3 sources it
 bundles (Copyright (c) 2018-2025 Microsoft Corporation, Daan Leijen), both under the MIT license
-(`LICENSE.txt` and `c_src/mimalloc/v3/LICENSE` in that folder). It holds only the v3 sources. Two
+(`LICENSE.txt` and `c_src/mimalloc/v3/LICENSE` in that folder). It holds only the v3 sources. Three
 changes: `mi_popcount` in `include/mimalloc/bits.h` uses mimalloc's portable bit count on MSVC
-x86/x64 instead of the POPCNT instruction, which CPUs before Nehalem lack (#7264); and `build.rs`
-sets `MI_ENABLE_LARGE_PAGES=0`, which keeps less freed memory committed.
+x86/x64 instead of the POPCNT instruction, which CPUs before Nehalem lack (#7264); `build.rs`
+sets `MI_ENABLE_LARGE_PAGES=0`, which keeps less freed memory committed; and `src/arena.c` schedules
+purges as mimalloc 3.7.3 does, since 3.3.2 can lose them and keep freed pages committed.
 
 ## KEMAR headphone measurements
 
