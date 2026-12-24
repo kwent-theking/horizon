@@ -1458,3 +1458,5 @@ fn a_read_only_handle_reads_a_pending_header_without_taking_its_commit() {
         [(Some((0, 3)), 3), (Some((1, 1)), 1), (Some((2, 1)), 1)]
     );
 }
+
+mod absent_slots;
