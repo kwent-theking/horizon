@@ -366,21 +366,21 @@ fn idling_a_thread_takes() {
 }
 
 /// The option set is the purge delay: mimalloc v3's default for it is
-/// 1000 ms, and it is 0 once configured. Configured, a Linux process also
-/// takes no transparent huge pages, whatever the system's setting.
+/// 1000 ms, and it is `KEEP_FREE_PAGE_MS` once configured. Configured, a Linux
+/// process also takes no transparent huge pages, whatever the system's setting.
 ///
 /// The allocator's options are the process's, and libtest runs tests in
 /// parallel: this must stay the only test here that configures it, or the
 /// default read first sees another test's setting.
 #[test]
-fn configuring_the_allocator_purges_at_once() {
+fn configuring_the_allocator_purges_after_milliseconds() {
     // SAFETY: reads and sets one integer option.
     let get = || unsafe { libmimalloc_sys::mi_option_get(super::PURGE_DELAY) };
     if std::env::var_os("MIMALLOC_PURGE_DELAY").is_none() {
         assert_eq!(get(), 1000);
     }
     super::configure_allocator();
-    assert_eq!(get(), 0);
+    assert_eq!(get(), super::KEEP_FREE_PAGE_MS);
     #[cfg(target_os = "linux")]
     {
         // SAFETY: reads this process's flag.

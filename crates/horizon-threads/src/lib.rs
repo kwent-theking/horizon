@@ -823,6 +823,8 @@ pub fn heap_tag(name: &'static str) -> Option<heap_census::Tag> {
 /// `mi_option_purge_delay` in mimalloc.h (index 15 in v2 and v3); the bindings
 /// don't name it.
 const PURGE_DELAY: libmimalloc_sys::mi_option_t = 15;
+/// How many milliseconds a free page waits for its next use before it goes back to the OS.
+const KEEP_FREE_PAGE_MS: std::ffi::c_long = 3;
 /// `mi_option_page_commit_on_demand` in mimalloc.h (index 40 in v3): commit a page's memory as its
 /// blocks are touched instead of all of it when the page is made.
 const PAGE_COMMIT_ON_DEMAND: libmimalloc_sys::mi_option_t = 40;
@@ -831,9 +833,11 @@ const PAGE_COMMIT_ON_DEMAND: libmimalloc_sys::mi_option_t = 40;
 const ALLOW_THP: libmimalloc_sys::mi_option_t = 43;
 
 /// Set the allocator up, first thing in `main`: free pages go back to the OS
-/// at once instead of a second later. With mimalloc's delay the game held a
-/// quarter more memory than with the system heap; without it a few percent,
-/// and generation keeps most of its speed-up.
+/// a few milliseconds later instead of a second. With mimalloc's delay the game
+/// held a quarter more memory than with the system heap; without one a few
+/// percent, but every chunk's buffers came back from the OS page by page: on 15
+/// workers a server pregenerating the Overworld took 85,000 page faults a second.
+/// Three milliseconds cover most of those buffers for under 10 MB.
 ///
 /// It also commits a page's memory as its blocks are used rather than whole when the page is made.
 /// A page of the larger size classes is up to 512 KiB and a heap that grows by a block or two into
@@ -852,7 +856,7 @@ const ALLOW_THP: libmimalloc_sys::mi_option_t = 43;
 pub fn configure_allocator() {
     // SAFETY: sets integer options, which mimalloc reads at each purge and each new page.
     unsafe {
-        libmimalloc_sys::mi_option_set(PURGE_DELAY, 0);
+        libmimalloc_sys::mi_option_set(PURGE_DELAY, KEEP_FREE_PAGE_MS);
         libmimalloc_sys::mi_option_set(PAGE_COMMIT_ON_DEMAND, 1);
     }
     #[cfg(target_os = "linux")]
