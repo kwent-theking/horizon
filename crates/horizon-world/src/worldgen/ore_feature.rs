@@ -13,7 +13,7 @@ use crate::heightmap::HeightmapType;
 use crate::registry::BlockStateId;
 use horizon_core::{
     geometry::Direction,
-    jmath::{ceil_i32, floor_i32, floor_i32_in_range, floor_i64},
+    jmath::{ceil_i32, floor_i32, floor_i64},
     random::RandomSource,
 };
 
@@ -313,20 +313,22 @@ impl OreFeature {
         let level_max = world.max_y().map_err(FeatureExecutionError::Query)?;
         let x_bound = x_start.wrapping_add(size_xz).wrapping_sub(1);
         let z_bound = z_start.wrapping_add(size_xz).wrapping_sub(1);
-        let cells_xz = (size_xz as usize)
-            .checked_mul(size_xz as usize)
+        let stride = (size_xz as usize).div_ceil(4);
+        let fours = (size_xz as usize)
+            .checked_mul(stride)
             .ok_or(FeatureExecutionError::WorkLimit)?;
         // The metal ores' blobs fit the stack; the large ones (dirt, granite)
         // pay for one allocation.
-        let mut stack = [NO_CELLS; 128];
+        let mut stack = [NO_CELLS; 32];
         let mut heap;
-        let tested: &mut [(i32, i32)] = if cells_xz <= stack.len() {
-            &mut stack[..cells_xz]
+        let tested: &mut [Columns] = if fours <= stack.len() {
+            &mut stack[..fours]
         } else {
-            heap = vec![NO_CELLS; cells_xz];
+            heap = vec![NO_CELLS; fours];
             &mut heap
         };
         let overall = tested_columns(
+            horizon_simd::Isa::detect(),
             data,
             [x_start, z_start],
             [x_bound, z_bound],
@@ -341,11 +343,10 @@ impl OreFeature {
         for x_off in overall[0]..=overall[1] {
             let x = x_start.wrapping_add(x_off);
             for z_off in overall[2]..=overall[3] {
-                let index = ((x_off).wrapping_mul(size_xz).wrapping_add(z_off)) as usize;
-                let (lo, hi) = tested[index];
-                if lo == i32::MAX {
+                let columns = &tested[x_off as usize * stride + z_off as usize / 4];
+                let Some((lo, hi)) = columns.cells(z_off as usize % 4) else {
                     continue;
-                }
+                };
                 let z = z_start.wrapping_add(z_off);
                 let can_write = world
                     .ensure_can_write([x, lo, z])
@@ -472,68 +473,122 @@ impl OreFeature {
 /// the greatest size, 64, is lower: its ends lie at most two blocks apart in Y
 /// and its spheres' radii stay below five.
 const MAX_COLUMN: usize = 16;
-/// The Y interval of a column no sphere reaches.
-const NO_CELLS: (i32, i32) = (i32::MAX, i32::MIN);
-/// Widens each column's Y interval in `tested` (X-major, `size_xz` a side from
-/// `start`) to every surviving sphere's cells there: with
-/// `dy = sqrt(r^2 - dx^2 - dz^2)` over cell-centre offsets, the cells whose
-/// centre offset lies strictly inside `dy`, via `floor(cy - 0.5 - dy) + 1` to
-/// `ceil(cy - 0.5 + dy) - 1`, clamped to the level height. Returns the X and Z offsets
-/// the spheres' boxes span, or None for an empty box (`sphere_box`).
-fn tested_columns(
-    spheres: &[[f64; 4]],
-    [x_start, z_start]: [i32; 2],
-    [x_bound, z_bound]: [i32; 2],
-    size_xz: i32,
-    [level_min, level_max]: [i32; 2],
-    tested: &mut [(i32, i32)],
-) -> Option<[i32; 4]> {
-    let mut overall = [size_xz, -1, size_xz, -1];
-    for &sphere in spheres {
-        if sphere[3] < 0.0 {
-            continue;
-        }
-        let (x_lo, x_hi, z_lo, z_hi) = sphere_box(sphere, x_start, z_start, x_bound, z_bound)?;
-        overall[0] = overall[0].min(x_lo.wrapping_sub(x_start));
-        overall[1] = overall[1].max(x_hi.wrapping_sub(x_start));
-        overall[2] = overall[2].min(z_lo.wrapping_sub(z_start));
-        overall[3] = overall[3].max(z_hi.wrapping_sub(z_start));
-        let [cx, cy, cz, r] = sphere;
-        // Every bound below lies in the range of the cheap floor.
-        let near = cy.abs() + r < 1.0e9;
-        for x in x_lo..=x_hi {
-            let dx = f64::from(x) + 0.5 - cx;
-            let rem_x = r * r - dx * dx;
-            if rem_x <= 0.0 {
-                continue;
-            }
-            let row = x.wrapping_sub(x_start).wrapping_mul(size_xz);
-            let first = row.wrapping_add(z_lo.wrapping_sub(z_start)) as usize;
-            for (z, (lo, hi)) in (z_lo..=z_hi).zip(&mut tested[first..]) {
-                let dz = f64::from(z) + 0.5 - cz;
-                let rem_xz = rem_x - dz * dz;
-                if rem_xz <= 0.0 {
-                    continue;
-                }
-                let dy = rem_xz.sqrt();
-                let (low, high) = (cy - 0.5 - dy, cy - 0.5 + dy);
-                // Not `f64::floor`/`ceil`: libm calls on a baseline x86-64
-                // build, two per column of every sphere.
-                let (floor, ceil) = if near {
-                    (floor_i32_in_range(low), -floor_i32_in_range(-high))
-                } else {
-                    (floor_i32(low), ceil_i32(high))
-                };
-                let y_lo = floor.wrapping_add(1).max(level_min);
-                let y_hi = ceil.wrapping_sub(1).min(level_max);
-                if y_lo <= y_hi {
-                    *lo = y_lo.min(*lo);
-                    *hi = y_hi.max(*hi);
-                }
-            }
+/// The lowest and the highest cell that the spheres hold in each of four columns that follow in Z.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Columns {
+    low: [f64; 4],
+    high: [f64; 4],
+}
+/// Columns no sphere reaches.
+const NO_CELLS: Columns = Columns {
+    low: [f64::INFINITY; 4],
+    high: [f64::NEG_INFINITY; 4],
+};
+impl Columns {
+    /// The cells of the column `z` places from the first.
+    fn cells(&self, z: usize) -> Option<(i32, i32)> {
+        let (low, high) = (self.low[z], self.high[z]);
+        (low <= high).then_some((low as i32, high as i32))
+    }
+    /// Widens the columns from `z` on to the cells of a sphere, whose squared radius less the
+    /// squared X distance is `rem_x`. `cells` gives the first and the last cell strictly between
+    /// two heights. One loop of plain arithmetic, for the compiler to do all four at once.
+    #[inline(always)]
+    fn widen(
+        &mut self,
+        z: i32,
+        [_, cy, cz, _]: [f64; 4],
+        rem_x: f64,
+        [level_min, level_max]: [f64; 2],
+        cells: impl Fn(f64, f64) -> (f64, f64),
+    ) {
+        for lane in 0..4 {
+            let dz = f64::from(z.wrapping_add(lane as i32)) + 0.5 - cz;
+            let rem_xz = rem_x - dz * dz;
+            let dy = rem_xz.sqrt();
+            let (low, high) = cells(cy - 0.5 - dy, cy - 0.5 + dy);
+            let low = if low > level_min { low } else { level_min };
+            let high = if high < level_max { high } else { level_max };
+            let reached = (rem_xz > 0.0) & (low <= high);
+            let lower = reached & (low < self.low[lane]);
+            let higher = reached & (high > self.high[lane]);
+            self.low[lane] = if lower { low } else { self.low[lane] };
+            self.high[lane] = if higher { high } else { self.high[lane] };
         }
     }
-    Some(overall)
+}
+/// `f64::floor` of a value below 2^51 without the libm call of a baseline x86-64 build: the sum
+/// leaves the nearest integer, one too many where that is above the value.
+#[inline(always)]
+fn floor_near(value: f64) -> f64 {
+    const SHIFT: f64 = 6_755_399_441_055_744.0;
+    let nearest = (value + SHIFT) - SHIFT;
+    if value < nearest {
+        nearest - 1.0
+    } else {
+        nearest
+    }
+}
+horizon_simd::kernel! {
+    /// Widens each column's Y interval in `tested` (rows of `size_xz` columns in Z for each X
+    /// from `start` on, by fours) to every surviving sphere's cells there: with
+    /// `dy = sqrt(r^2 - dx^2 - dz^2)` over cell-centre offsets, the cells whose
+    /// centre offset lies strictly inside `dy`, via `floor(cy - 0.5 - dy) + 1` to
+    /// `ceil(cy - 0.5 + dy) - 1`, clamped to the level height. Returns the X and Z offsets
+    /// the spheres' boxes span, or None for an empty box (`sphere_box`).
+    fn tested_columns<'a, S: horizon_simd::Simd>(
+        _simd: S,
+        spheres: &'a [[f64; 4]],
+        start: [i32; 2],
+        bound: [i32; 2],
+        size_xz: i32,
+        level: [i32; 2],
+        tested: &'a mut [Columns],
+    ) -> Option<[i32; 4]> {
+        let mut overall = [size_xz, -1, size_xz, -1];
+        let stride = (size_xz as usize).div_ceil(4);
+        let level = level.map(f64::from);
+        for &sphere in spheres {
+            let [cx, cy, _, r] = sphere;
+            if r < 0.0 {
+                continue;
+            }
+            let (x_lo, x_hi, z_lo, z_hi) = sphere_box(sphere, start, bound)?;
+            let [x_from, x_to] = [x_lo, x_hi].map(|x| x.wrapping_sub(start[0]));
+            let [z_from, z_to] = [z_lo, z_hi].map(|z| z.wrapping_sub(start[1]));
+            overall = [
+                overall[0].min(x_from),
+                overall[1].max(x_to),
+                overall[2].min(z_from),
+                overall[3].max(z_to),
+            ];
+            // Whole fours: a column beside the box is out of the sphere's reach.
+            let fours = z_from as usize / 4..z_to as usize / 4 + 1;
+            let near = cy.abs() + r < 1.0e9;
+            let rows = tested.chunks_exact_mut(stride).skip(x_from as usize);
+            for (x, row) in (x_lo..=x_hi).zip(rows) {
+                let dx = f64::from(x) + 0.5 - cx;
+                let rem_x = r * r - dx * dx;
+                if rem_x <= 0.0 {
+                    continue;
+                }
+                for (four, columns) in fours.clone().zip(&mut row[fours.clone()]) {
+                    let z = start[1].wrapping_add(four as i32 * 4);
+                    if near {
+                        columns.widen(z, sphere, rem_x, level, |low, high| {
+                            (floor_near(low) + 1.0, -floor_near(-high) - 1.0)
+                        });
+                    } else {
+                        columns.widen(z, sphere, rem_x, level, |low, high| {
+                            let (low, high) = (floor_i32(low), ceil_i32(high));
+                            (f64::from(low.wrapping_add(1)), f64::from(high.wrapping_sub(1)))
+                        });
+                    }
+                }
+            }
+        }
+        Some(overall)
+    }
 }
 /// The clamped box `doPlace` scans for one sphere `[x, y, z, r]`: the
 /// floored centre-minus-radius corner raised to the blob start, and the
@@ -542,10 +597,8 @@ fn tested_columns(
 /// empty box is an invalid state). Returns `(x_lo, x_hi, z_lo, z_hi)`.
 fn sphere_box(
     [cx, _, cz, r]: [f64; 4],
-    x_start: i32,
-    z_start: i32,
-    x_bound: i32,
-    z_bound: i32,
+    [x_start, z_start]: [i32; 2],
+    [x_bound, z_bound]: [i32; 2],
 ) -> Option<(i32, i32, i32, i32)> {
     let x_lo = floor_i32(cx - r).max(x_start);
     let z_lo = floor_i32(cz - r).max(z_start);
@@ -612,6 +665,7 @@ fn skip_air_check(random: &mut impl RandomSource, discard: f32) -> bool {
 #[cfg(test)]
 mod tests {
     use super::{NO_CELLS, ceil_i32, floor_i32, sphere_box, tested_columns};
+    use horizon_simd::Isa;
 
     /// The Y interval `doPlace` derives for one sphere `[cx, cy, cz, r]` at
     /// column `(x, z)`, or None when the column misses the sphere: with
@@ -677,13 +731,20 @@ mod tests {
                     ]
                 })
                 .collect();
-            let mut tested = vec![NO_CELLS; (size * size) as usize];
-            let overall = tested_columns(&spheres, start, bound, size, level, &mut tested);
+            let stride = (size as usize).div_ceil(4);
+            let mut tested = vec![NO_CELLS; size as usize * stride];
+            let isa = Isa::detect();
+            let overall = tested_columns(isa, &spheres, start, bound, size, level, &mut tested);
+            for isa in Isa::supported_list() {
+                let mut other = vec![NO_CELLS; tested.len()];
+                let answer = tested_columns(isa, &spheres, start, bound, size, level, &mut other);
+                assert_eq!((answer, &other), (overall, &tested), "{isa:?}");
+            }
             let boxes: Vec<_> = spheres
                 .iter()
                 .filter(|s| s[3] >= 0.0)
                 .map(|&s| {
-                    let b = sphere_box(s, start[0], start[1], bound[0], bound[1]).unwrap();
+                    let b = sphere_box(s, start, bound).unwrap();
                     (s, b)
                 })
                 .collect();
@@ -706,20 +767,22 @@ mod tests {
                         .filter(|(_, b)| (b.0..=b.1).contains(&px) && (b.2..=b.3).contains(&pz))
                         .filter_map(|&(s, _)| sphere_column_range(s, px, pz, level[0], level[1]))
                         .collect();
-                    let expected = (
-                        ranges.iter().map(|r| r.0).min().unwrap_or(i32::MAX),
-                        ranges.iter().map(|r| r.1).max().unwrap_or(i32::MIN),
-                    );
-                    assert_eq!(tested[(x * size + z) as usize], expected, "{px} {pz}");
+                    let expected = ranges
+                        .iter()
+                        .copied()
+                        .reduce(|a, b| (a.0.min(b.0), a.1.max(b.1)));
+                    let columns = &tested[x as usize * stride + z as usize / 4];
+                    assert_eq!(columns.cells(z as usize % 4), expected, "{px} {pz}");
                     filled += usize::from(!ranges.is_empty());
                 }
             }
         }
         assert!(filled > 10_000, "only {filled} columns");
-        let mut tested = [NO_CELLS; 16];
+        let mut tested = [NO_CELLS; 4];
         let outside = [[9.0, 0.0, 1.0, 1.0]];
+        let isa = Isa::detect();
         assert_eq!(
-            tested_columns(&outside, [0, 0], [3, 3], 4, [0, 9], &mut tested),
+            tested_columns(isa, &outside, [0, 0], [3, 3], 4, [0, 9], &mut tested),
             None
         );
     }
