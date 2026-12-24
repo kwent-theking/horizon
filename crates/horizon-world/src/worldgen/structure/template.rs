@@ -1,5 +1,8 @@
 //! StructureTemplate: NBT loading, palettes, transforms and bounding boxes.
-use std::sync::{Arc, OnceLock};
+use std::{
+    collections::HashSet,
+    sync::{Arc, OnceLock},
+};
 use {
     super::{Mirror, Rotation, StateTransforms},
     horizon_core::bounding_box::BoundingBox,
@@ -65,8 +68,9 @@ impl BlockRef<'_> {
 enum Blocks {
     Packed {
         blocks: Box<[PackedBlock]>,
-        /// The data of the last `nbt.len()` blocks: block entities sort last.
-        nbt: Box<[Box<Compound>]>,
+        /// The data of the last `nbt.len()` blocks: block entities sort last. Equal data is one
+        /// allocation, also between templates ([`StructureTemplate::share_data`]).
+        nbt: Box<[Arc<Compound>]>,
     },
     Wide(Vec<BlockInfo>),
 }
@@ -89,7 +93,11 @@ impl Blocks {
                 state: b.state,
             })
             .collect();
-        let nbt = list.into_iter().filter_map(|b| b.nbt).collect();
+        let nbt = list
+            .into_iter()
+            .filter_map(|b| b.nbt)
+            .map(|nbt| Arc::new(*nbt))
+            .collect();
         Self::Packed { blocks, nbt }
     }
     fn len(&self) -> usize {
@@ -403,6 +411,22 @@ pub fn save_nbt(
 }
 
 impl StructureTemplate {
+    /// Takes the blocks' data from `known` where it holds the same, and adds the rest to it: a
+    /// village's houses repeat a few jigsaws, chests and beds thousands of times.
+    pub(super) fn share_data(&mut self, known: &mut HashSet<Arc<Compound>>) {
+        for palette in &mut self.palettes {
+            let Blocks::Packed { nbt, .. } = &mut palette.blocks else {
+                continue;
+            };
+            for data in nbt.iter_mut() {
+                if let Some(same) = known.get(&*data) {
+                    *data = same.clone();
+                } else {
+                    known.insert(data.clone());
+                }
+            }
+        }
+    }
     /// A new, never-loaded template: zero size and no palettes.
     pub fn empty() -> Self {
         Self {
@@ -1058,6 +1082,41 @@ mod save_tests {
             streamed.palettes()[0].blocks().nth(5).unwrap().pos,
             [2, 1, 3]
         );
+    }
+
+    /// Equal block data is one allocation for every palette and template, and reads as before.
+    #[test]
+    fn templates_share_equal_block_data() {
+        let (mut first, mut second) = both_ways(&hand_built());
+        let before = format!("{first:?}");
+        let mut known = HashSet::new();
+        first.share_data(&mut known);
+        second.share_data(&mut known);
+        assert_eq!(format!("{first:?}"), before);
+        assert_eq!(format!("{second:?}"), before);
+        assert_eq!(known.len(), 1);
+        for template in [&first, &second] {
+            for palette in template.palettes() {
+                let data = palette.blocks().nth(5).unwrap().nbt.unwrap();
+                assert!(std::ptr::eq(data, &**known.iter().next().unwrap()));
+            }
+        }
+
+        let barrel = BlockInfo {
+            pos: [0; 3],
+            state: BlockStateId(1),
+            nbt: Some(Box::new(
+                [("id".into(), Tag::String("minecraft:barrel".into()))].into(),
+            )),
+        };
+        let (registry, transforms) = (registry(), transforms());
+        let blocks = vec![barrel.clone()];
+        let tag = save_nbt(&registry, &transforms, [1; 3], blocks, &[], DATA_VERSION);
+        let mut other = StructureTemplate::from_nbt(&tag, &registry, &transforms);
+        other.share_data(&mut known);
+        assert_eq!(known.len(), 2);
+        let read = other.palettes()[0].blocks().next().unwrap().to_info();
+        assert_eq!(read, barrel);
     }
 
     #[test]

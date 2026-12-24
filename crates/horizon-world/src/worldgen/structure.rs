@@ -29,12 +29,12 @@ pub mod template;
 pub mod template_file;
 pub mod temple;
 
-use horizon_core::geometry::Direction;
+use horizon_core::{geometry::Direction, nbt::Compound};
 use processor::ProcessorList;
 use std::{
-    collections::{BTreeMap, BTreeSet, HashMap},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     path::{Path, PathBuf},
-    sync::{Arc, OnceLock, RwLock},
+    sync::{Arc, Mutex, OnceLock, RwLock},
 };
 pub mod block_entity_transform;
 
@@ -274,6 +274,8 @@ struct TemplateStore {
     transforms: Arc<StateTransforms>,
     dir: PathBuf,
     loaded: RwLock<HashMap<String, Arc<StructureTemplate>>>,
+    /// The loaded templates' block data, each value once.
+    block_data: Mutex<HashSet<Arc<Compound>>>,
     /// Data packs' template files, which win over the prepared ones.
     pack_templates: BTreeMap<String, horizon_assets::resource_source::Resource>,
 }
@@ -296,6 +298,7 @@ impl TemplateStore {
         // StructureTemplateManager.getOrCreate: missing templates are empty.
         let mut loaded = loaded.unwrap_or_else(StructureTemplate::empty);
         loaded.location = id.into();
+        loaded.share_data(&mut self.block_data.lock().unwrap());
         let loaded = Arc::new(loaded);
         // Two threads may load the same file: every caller gets the first
         // one kept, so templates stay comparable by pointer.
@@ -419,6 +422,7 @@ impl StructureResources {
                 transforms,
                 dir: dir.to_owned(),
                 loaded: RwLock::new(HashMap::new()),
+                block_data: Default::default(),
                 pack_templates: BTreeMap::new(),
             }),
             processor_lists,
@@ -458,6 +462,7 @@ impl StructureResources {
             transforms: self.transforms.clone(),
             dir: self.templates.dir.clone(),
             loaded: RwLock::new(HashMap::new()),
+            block_data: Default::default(),
             pack_templates: resources,
         });
         self
