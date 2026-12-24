@@ -11,7 +11,7 @@ use horizon_core::{
 };
 use {
     super::{
-        LevelAccess, Sim,
+        Behaviours, LevelAccess, Sim,
         classes::Class,
         query::{axis_of, clockwise, counter_clockwise, is_horizontal},
         states::BlockId,
@@ -24,6 +24,41 @@ use {
 const GEYSER_ERUPTION_START: &str = "minecraft:block.potent_sulfur.geyser_eruption";
 /// `SoundEvents.GEYSER_CONTINUOUS_START`.
 const GEYSER_CONTINUOUS_START: &str = "minecraft:block.potent_sulfur.geyser_continuous_eruption";
+
+impl Behaviours {
+    /// `LeavesBlock.getDistanceAt`.
+    pub(crate) fn leaf_distance_at(&self, state: BlockStateId) -> i32 {
+        if self.in_set(state, &self.tags.prevents_nearby_leaf_decay) {
+            0
+        } else if self.table.has(state, self.props.distance) {
+            self.table.int(state, self.props.distance)
+        } else {
+            7
+        }
+    }
+    /// Whether `neighbour` makes the leaves `state` measure their distance again.
+    fn leaf_distance_changes(&self, state: BlockStateId, neighbour: BlockStateId) -> bool {
+        self.table.int(state, self.props.distance) != self.leaf_distance_at(neighbour) + 1
+    }
+    /// For a block whose `updateShape` leaves it as it is and asks the level nothing: whether it
+    /// schedules a tick of the block, after one game tick. `None` if `updateShape` has to run.
+    pub(crate) fn shape_tick(&self, state: BlockStateId, neighbour: BlockStateId) -> Option<bool> {
+        let data = self.data(state);
+        if data.declared_waterlogged {
+            return None;
+        }
+        for class in &data.chain {
+            match class {
+                Class::Air | Class::Block | Class::MangroveLeaves | Class::RotatedPillar => {}
+                Class::Leaves if !self.is_waterlogged(state) => {
+                    return Some(self.leaf_distance_changes(state, neighbour));
+                }
+                _ => return None,
+            }
+        }
+        Some(false)
+    }
+}
 
 impl<L: LevelAccess + ?Sized> Sim<'_, L> {
     /// `BlockState.updateShape(level, ticks, pos, direction, neighbourPos, neighbourState, random)`.
@@ -639,8 +674,7 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
             }
             Class::Leaves => {
                 self.waterlogged_tick(state, pos);
-                let distance = self.leaf_distance_at(nstate) + 1;
-                if table.int(state, p.distance) != distance {
+                if b.leaf_distance_changes(state, nstate) {
                     self.schedule_tick(pos, block, 1);
                 }
                 state
@@ -1207,17 +1241,6 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
             b.facing(state) == direction.opposite()
         } else {
             b.is_block(state, b.named.tripwire)
-        }
-    }
-    /// `LeavesBlock.getDistanceAt`.
-    pub(crate) fn leaf_distance_at(&self, state: BlockStateId) -> i32 {
-        let b = self.b;
-        if b.in_set(state, &b.tags.prevents_nearby_leaf_decay) {
-            0
-        } else if b.table.has(state, b.props.distance) {
-            b.table.int(state, b.props.distance)
-        } else {
-            7
         }
     }
     /// `ConcretePowderBlock.touchesLiquid`.

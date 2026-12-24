@@ -1195,7 +1195,7 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
                 let state = wl(table.set_bool(default, p.persistent, true));
                 let mut distance = 7;
                 for neighbour in self.level.cardinal_blocks(pos) {
-                    distance = distance.min(self.leaf_distance_at(neighbour) + 1);
+                    distance = distance.min(self.b.leaf_distance_at(neighbour) + 1);
                     if distance == 1 {
                         break;
                     }

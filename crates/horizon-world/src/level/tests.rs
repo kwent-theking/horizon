@@ -2006,6 +2006,50 @@ fn a_fence_gate_plays_the_open_and_close_sound_of_its_data() {
 
 #[test]
 #[ignore = "daily"]
+fn a_known_shape_tick_is_what_update_shape_does() {
+    let mut w = world!();
+    let b = w.b();
+    let pos = BlockPos::new(1, 2, 3);
+    let mut neighbours = vec![b.air()];
+    neighbours.extend(["stone", "oak_log", "water", "vine"].map(|name| w.id(name, &[])));
+    neighbours.extend(
+        ["1", "2", "3", "4", "5", "6", "7"].map(|d| w.id("oak_leaves", &[("distance", d)])),
+    );
+    let mut known = [0; 2];
+    for state in (0..b.table.state_count() as u32).map(BlockStateId) {
+        for (&neighbour, direction) in neighbours.iter().zip(Direction::ALL.iter().cycle()) {
+            let Some(tick) = b.shape_tick(state, neighbour) else {
+                continue;
+            };
+            w.ticks.capture = Some(Vec::new());
+            let updated = b.update_shape(
+                &mut w.level,
+                &mut w.ticks,
+                state,
+                pos,
+                *direction,
+                update::rel(pos, *direction),
+                neighbour,
+            );
+            assert_eq!(updated, state);
+            let ticks = w.ticks.capture.take().unwrap();
+            let ticks: Vec<_> = ticks
+                .iter()
+                .map(|t| (t.fluid, t.kind, t.pos, t.delay))
+                .collect();
+            let block = (false, u32::from(b.block(state).0), pos, 1);
+            assert_eq!(
+                ticks,
+                vec![block; usize::from(tick)],
+                "{state:?} {neighbour:?}"
+            );
+            known[usize::from(tick)] += 1;
+        }
+    }
+    assert!(known.iter().all(|&count| count > 1000), "{known:?}");
+}
+#[test]
+#[ignore = "daily"]
 fn crops_grow_and_leaves_decay() {
     let mut w = world!();
     let farmland = w.id("farmland", &[("moisture", "7")]);
