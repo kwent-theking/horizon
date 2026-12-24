@@ -2423,10 +2423,13 @@ impl<R: RandomSource> MaterialSurfaceQueries for SurfaceQueries<'_, '_, R> {
         }
     }
     fn band(&mut self, p: BlockPos) -> Result<BlockStateId, MaterialRuleError> {
-        self.pipeline
-            .surface
-            .band([p.x, p.y, p.z])
-            .ok_or(MaterialRuleError::InvalidBandIndex)
+        let surface = &self.pipeline.surface;
+        let block = [p.x, p.y, p.z];
+        match &mut self.grid {
+            Some(grid) => grid.band(surface, block),
+            None => surface.band(block),
+        }
+        .ok_or(MaterialRuleError::InvalidBandIndex)
     }
     fn bind_noise(&mut self, name: &str) -> Result<Arc<dyn Noise>, DecodeError> {
         self.pipeline

@@ -151,6 +151,7 @@ pub(super) struct SurfaceGrid {
     volume: DensityVolume,
     depth: [f32; 256],
     secondary: Option<[f32; 256]>,
+    clay_offset: Option<[f32; 256]>,
 }
 impl SurfaceGrid {
     pub(super) fn new<P: PositionalRandom>(surface: &MaterialSurface<P>, pos: ChunkPos) -> Self {
@@ -164,6 +165,7 @@ impl SurfaceGrid {
             volume,
             depth: Self::sample(&*surface.surface, volume),
             secondary: None,
+            clay_offset: None,
         }
     }
     fn sample(noise: &dyn Noise, volume: DensityVolume) -> [f32; 256] {
@@ -192,6 +194,19 @@ impl SurfaceGrid {
             .get_or_insert_with(|| Self::sample(&*surface.secondary, self.volume));
         f64::from(grid[((x & 15) * 16 + (z & 15)) as usize])
     }
+    /// [`MaterialSurface::band`]: every block of a column has the same offset.
+    pub(super) fn band<P: PositionalRandom>(
+        &mut self,
+        surface: &MaterialSurface<P>,
+        [x, y, z]: [i32; 3],
+    ) -> Option<BlockStateId> {
+        let grid = self
+            .clay_offset
+            .get_or_insert_with(|| Self::sample(&*surface.clay_offset, self.volume));
+        surface
+            .bands
+            .at_noise(y, grid[((x & 15) * 16 + (z & 15)) as usize])
+    }
 }
 
 #[cfg(test)]
@@ -204,7 +219,7 @@ mod tests {
         let mut random = XoroshiroRandom::new(42);
         let noise = NormalNoise::create_parity(-6, &[1., 1., 0., 0.5, 1.]).unwrap();
         let surface = MaterialSurface {
-            bands: ClayBands([BlockStateId(0); 192]),
+            bands: ClayBands(std::array::from_fn(|i| BlockStateId(i as u32))),
             random: random.fork_positional(),
             clay_offset: Arc::new(noise.create(&mut random).unwrap()),
             surface: Arc::new(noise.create(&mut random).unwrap()),
@@ -223,6 +238,10 @@ mod tests {
                         grid.secondary(&surface, x, z).to_bits(),
                         surface.surface_secondary(x, z).to_bits()
                     );
+                    for y in [-64, -1, 0, 63, 319] {
+                        let block = [x, y, z];
+                        assert_eq!(grid.band(&surface, block), surface.band(block));
+                    }
                 }
             }
         }
