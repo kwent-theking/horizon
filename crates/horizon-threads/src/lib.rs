@@ -820,17 +820,8 @@ pub fn heap_tag(name: &'static str) -> Option<heap_census::Tag> {
     HEAP_CENSUS.then(|| heap_census::tag(name))
 }
 
-/// `mi_option_purge_delay` in mimalloc.h (index 15 in v2 and v3); the bindings
-/// don't name it.
-const PURGE_DELAY: libmimalloc_sys::mi_option_t = 15;
 /// How many milliseconds a free page waits for its next use before it goes back to the OS.
 const KEEP_FREE_PAGE_MS: std::ffi::c_long = 3;
-/// `mi_option_page_commit_on_demand` in mimalloc.h (index 40 in v3): commit a page's memory as its
-/// blocks are touched instead of all of it when the page is made.
-const PAGE_COMMIT_ON_DEMAND: libmimalloc_sys::mi_option_t = 40;
-/// `mi_option_allow_thp` in mimalloc.h (index 43 in v3); unnamed in the bindings too.
-#[cfg(target_os = "linux")]
-const ALLOW_THP: libmimalloc_sys::mi_option_t = 43;
 
 /// Set the allocator up, first thing in `main`: free pages go back to the OS
 /// a few milliseconds later instead of a second. With mimalloc's delay the game
@@ -856,15 +847,17 @@ const ALLOW_THP: libmimalloc_sys::mi_option_t = 43;
 pub fn configure_allocator() {
     // SAFETY: sets integer options, which mimalloc reads at each purge and each new page.
     unsafe {
-        libmimalloc_sys::mi_option_set(PURGE_DELAY, KEEP_FREE_PAGE_MS);
-        libmimalloc_sys::mi_option_set(PAGE_COMMIT_ON_DEMAND, 1);
+        libmimalloc_sys::mi_option_set(libmimalloc_sys::mi_option_purge_delay, KEEP_FREE_PAGE_MS);
+        // By default mimalloc waits four times that delay for its arenas, which hold every page.
+        libmimalloc_sys::mi_option_set(libmimalloc_sys::mi_option_arena_purge_mult, 1);
+        libmimalloc_sys::mi_option_set(libmimalloc_sys::mi_option_page_commit_on_demand, 1);
     }
     #[cfg(target_os = "linux")]
     // SAFETY: an integer option mimalloc reads at each new mapping, and a prctl
     // that only sets this process's flag; the kernel reads it on each page fault,
     // so the arenas mapped before `main` take small pages from now on too.
     unsafe {
-        libmimalloc_sys::mi_option_set(ALLOW_THP, 0);
+        libmimalloc_sys::mi_option_set(libmimalloc_sys::mi_option_allow_thp, 0);
         libc::prctl(libc::PR_SET_THP_DISABLE, 1, 0, 0, 0);
     }
 }

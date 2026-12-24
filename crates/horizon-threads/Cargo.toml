@@ -8,8 +8,8 @@ description = "Scheduling hints for the game's threads and its allocator, and th
 
 [dependencies]
 horizon-guest-stack = { path = "../horizon-guest-stack" }
-mimalloc = { version = "0.1.52", default-features = false }
-libmimalloc-sys = { version = "0.1.49", default-features = false, features = ["extended"] }
+mimalloc = { version = "3.7.3", default-features = false }
+libmimalloc-sys = { version = "3.7.3", default-features = false }
 
 [target.'cfg(any(target_vendor = "apple", target_os = "linux", target_os = "android"))'.dependencies]
 libc = "0.2"

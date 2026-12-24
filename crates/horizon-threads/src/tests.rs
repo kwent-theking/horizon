@@ -375,7 +375,7 @@ fn idling_a_thread_takes() {
 #[test]
 fn configuring_the_allocator_purges_after_milliseconds() {
     // SAFETY: reads and sets one integer option.
-    let get = || unsafe { libmimalloc_sys::mi_option_get(super::PURGE_DELAY) };
+    let get = || unsafe { libmimalloc_sys::mi_option_get(libmimalloc_sys::mi_option_purge_delay) };
     if std::env::var_os("MIMALLOC_PURGE_DELAY").is_none() {
         assert_eq!(get(), 1000);
     }
@@ -390,7 +390,7 @@ fn configuring_the_allocator_purges_after_milliseconds() {
         );
         // SAFETY: reads one integer option.
         assert_eq!(
-            unsafe { libmimalloc_sys::mi_option_get(super::ALLOW_THP) },
+            unsafe { libmimalloc_sys::mi_option_get(libmimalloc_sys::mi_option_allow_thp) },
             0
         );
     }

@@ -18,7 +18,6 @@
     "/crates/horizon-telemetry-server/**",
     "/crates/horizon-threads/**",
     "/crates/horizon-world/**",
-    "/third_party/libmimalloc-sys/**",
     "/Cargo.toml"
   ],
   "healthcheckPath": "/healthz"

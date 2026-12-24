@@ -13,8 +13,7 @@
 //! So the recording allocator names big allocations itself, in a small registry kept only
 //! for allocations of at least [`BIG_AREA`]; the walk matches its areas against that registry
 //! and falls back to the page identity for allocations the registry never saw (a direct
-//! `mi_malloc`, for instance). Each area carries the page pointer (`reserved1`), whose first
-//! field is that fallback identity, with mimalloc's page flags in its bottom three bits.
+//! `mi_malloc`, for instance), which `mi_thread_id_of` gives for the area's blocks.
 //!
 //! A theap's page queues may not be read from another thread (`mi_theap_visit_blocks` is
 //! deprecated for that reason, and a walk from the control thread is what the first build of
@@ -30,7 +29,6 @@
 use std::cell::Cell;
 use std::collections::HashMap;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicUsize, Ordering};
 
 use libmimalloc_sys as mi;
 
@@ -64,7 +62,7 @@ pub struct Area {
 pub struct ThreadRow {
     /// The thread's name, or `unnamed`.
     pub thread: String,
-    /// The mimalloc thread identity (`mi_thread_id`), as the pages name their owner.
+    /// The mimalloc thread identity (`mi_thread_id_of`), as the pages name their owner.
     pub id: usize,
 }
 
@@ -80,16 +78,6 @@ pub struct Report {
     /// tracks on the heap): where a freed-but-not-yet-released big page shows up.
     pub abandoned: Vec<Area>,
 }
-
-/// The first field of mimalloc's `mi_page_t`: the owning thread's mimalloc identity, with the
-/// page flags in its bottom three bits (`types.h:382-383`). Read through the area's `reserved1`.
-#[repr(C)]
-struct PageHead {
-    xthread_id: AtomicUsize,
-}
-
-/// The page flags in the bottom bits of `xthread_id` (`types.h:335-337`).
-const PAGE_FLAG_MASK: usize = 0b111;
 
 /// One big area as the walk found it, before its owner id becomes a name (after the walk).
 struct RawArea {
@@ -164,16 +152,9 @@ unsafe extern "C" fn visit_area(
         if walk.raw.len() >= WALK_CAPACITY {
             return false;
         }
-        // SAFETY: `reserved1` is the `mi_page_t` of the area being visited, and only its
-        // first field is read, atomically as mimalloc itself writes it (`_Atomic`).
-        let id = unsafe {
-            area.reserved1
-                .cast::<PageHead>()
-                .as_ref()
-                .map_or(0, |page| {
-                    page.xthread_id.load(Ordering::Relaxed) & !PAGE_FLAG_MASK
-                })
-        };
+        // SAFETY: `blocks` is in the page being visited; mimalloc looks the page up and reads its
+        // owner atomically.
+        let id = unsafe { mi::mi_thread_id_of(area.blocks) };
         walk.raw.push(RawArea {
             at: area.blocks as usize,
             reserved: area.reserved,
@@ -240,39 +221,16 @@ fn move_big(old_ptr: usize, new_ptr: usize, new_size: usize) {
     }
 }
 
-/// mimalloc's `mi_heap_t`, opaque here.
-#[repr(C)]
-struct Heap {
-    _private: [u8; 0],
-}
-
-unsafe extern "C" {
-    /// The main heap, which owns the process's pages. (v3's `mi_heap_get_backing` is gone;
-    /// `mi_heap_main` is its successor in `mimalloc.h:239`.)
-    fn mi_heap_main() -> *mut Heap;
-    /// Visit all areas and blocks in a heap.
-    fn mi_heap_visit_blocks(
-        heap: *mut Heap,
-        visit_all_blocks: bool,
-        visitor: mi::mi_block_visit_fun,
-        arg: *mut std::ffi::c_void,
-    ) -> bool;
-    /// Visit only the pages the heap holds but no thread's queue does: pages whose thread gave
-    /// them up, and singleton pages, which v3 tracks on the heap (they are abandoned at once,
-    /// `page.c:mi_huge_page_alloc`).
-    fn mi_heap_visit_abandoned_blocks(
-        heap: *mut Heap,
-        visit_all_blocks: bool,
-        visitor: mi::mi_block_visit_fun,
-        arg: *mut std::ffi::c_void,
-    ) -> bool;
-}
-
 /// The calling thread's mimalloc identity, as mimalloc writes it into its pages: the
 /// `_mi_prim_thread_id()` value (a TEB or thread-pointer address, never an OS thread id).
 fn own_thread_id() -> usize {
-    // SAFETY: pure identity read, no arguments and no allocation.
-    unsafe { mi::mi_thread_id() }
+    // SAFETY: the block comes from a page this thread owns, and is freed at once.
+    unsafe {
+        let block = mi::mi_malloc(8);
+        let id = mi::mi_thread_id_of(block);
+        mi::mi_free(block);
+        id
+    }
 }
 
 thread_local! {
@@ -362,9 +320,16 @@ pub fn report() -> Report {
     // assumes no other thread is using the heap (see the module docs); this measuring report
     // is the opt-in exception the feature exists for.
     unsafe {
-        let heap = mi_heap_main();
-        mi_heap_visit_blocks(heap, false, Some(visit_area), (&raw mut walk).cast());
-        mi_heap_visit_abandoned_blocks(heap, false, Some(visit_area), (&raw mut abandoned).cast());
+        let heap = mi::mi_heap_main();
+        mi::mi_heap_visit_blocks(heap, false, Some(visit_area), (&raw mut walk).cast());
+        // Only the pages the heap holds but no thread's queue does: pages whose thread gave them
+        // up, and singleton pages, which v3 tracks on the heap.
+        mi::mi_heap_visit_abandoned_blocks(
+            heap,
+            false,
+            Some(visit_area),
+            (&raw mut abandoned).cast(),
+        );
     }
     let threads = named_snapshot
         .into_iter()
