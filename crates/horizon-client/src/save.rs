@@ -80,7 +80,7 @@ use {
         chunk::{BlockState, block_entity_pos},
         chunk_status::ChunkStatus,
         compression::Compression,
-        heightmap::{Heightmap, HeightmapChunk, HeightmapState, HeightmapType},
+        heightmap::{Heightmap, HeightmapChunk, HeightmapState, HeightmapType, SectionIds},
         region::{ChunkRecord, HeldChunks, RegionFile},
         registry::{BlockRegistry, BlockStateId},
         worldgen::terrain::TerrainBlockStates,
@@ -1528,6 +1528,12 @@ struct HeightmapView<'a> {
     min_y: i32,
     height: i32,
 }
+impl HeightmapView<'_> {
+    fn section(&self, y: i32) -> Option<&Section> {
+        let section = usize::try_from((y - self.column_min_y) >> 4).ok()?;
+        self.sections.get(section).map(|section| &**section)
+    }
+}
 impl HeightmapChunk for HeightmapView<'_> {
     type State = crate::assets::StateFacts;
     fn min_y(&self) -> i32 {
@@ -1546,11 +1552,27 @@ impl HeightmapChunk for HeightmapView<'_> {
     }
     fn block_state(&self, x: i32, y: i32, z: i32) -> Self::State {
         // Chunk.get: no block outside the sections.
-        let state = usize::try_from((y - self.column_min_y) >> 4)
-            .ok()
-            .and_then(|s| self.sections.get(s))
+        let state = self
+            .section(y)
             .map_or(0, |s| s.get(crate::chunk::index(x, y, z)));
         self.tables.heightmaps.heightmap_state(BlockStateId(state))
+    }
+    fn uniform_section(&self, section_y: i32) -> Option<Self::State> {
+        let state = self
+            .section(section_y)
+            .map_or(Some(0), |s| s.blocks.uniform())?;
+        Some(self.tables.heightmaps.heightmap_state(BlockStateId(state)))
+    }
+    fn section_palette_ids<'a>(
+        &'a self,
+        section_y: i32,
+        palette: &mut Vec<Self::State>,
+    ) -> Option<SectionIds<'a>> {
+        let (list, bits, words) = self.section(section_y)?.blocks.stored_ids()?;
+        palette.clear();
+        let states = list.iter().map(|&state| BlockStateId(state));
+        palette.extend(states.map(|state| self.tables.heightmaps.heightmap_state(state)));
+        Some(SectionIds::Packed { bits, words })
     }
 }
 /// Heightmaps kept after world generation (`ChunkStatus.FULL.heightmapsAfter`).

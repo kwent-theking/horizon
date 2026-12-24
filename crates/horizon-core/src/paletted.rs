@@ -777,6 +777,14 @@ impl PalettedContainer {
             _ => None,
         }
     }
+    /// The list palette, and the width and words of the ids stored for it (padded in each word,
+    /// low bits first); `None` for a single-value or global palette and for a warm container.
+    pub fn stored_ids(&self) -> Option<(&[u32], u8, &[u64])> {
+        match &self.palette {
+            Palette::List(list) if self.packed.is_none() => Some((list, self.bits, &self.words)),
+            _ => None,
+        }
+    }
     /// The value when every entry is equal, without the palette having to be
     /// minimal.
     pub fn uniform(&self) -> Option<u32> {
