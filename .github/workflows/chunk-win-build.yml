@@ -13,8 +13,8 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - {name: perf, sha: 7d53e4aea57113b4d2031e3883a3c6cee29ddc08}
-          - {name: master, sha: 1fda67544fdefeb5b9e3bfeb7c63ec4f2f09d954}
+          - {name: perf, sha: c182c0680190571fb3743ffb2dede3abe4618f45}
+          - {name: master, sha: 22457d19a099ce5bc5b03e9b3d520cb3f23f14dd}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
