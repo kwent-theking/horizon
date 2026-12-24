@@ -1,7 +1,7 @@
 //! StructureTemplate: NBT loading, palettes, transforms and bounding boxes.
 use std::sync::{Arc, OnceLock};
 use {
-    super::{Mirror, Rotation, StateTransforms},
+    super::{Mirror, Rotation, StateTransforms, template_blocks::TemplateBlocks},
     horizon_core::bounding_box::BoundingBox,
 };
 use {
@@ -16,12 +16,13 @@ use {
 pub struct BlockInfo {
     pub pos: [i32; 3],
     pub state: BlockStateId,
-    /// Boxed: nearly no block has any, and a template holds thousands of these for the session.
+    /// Boxed: nearly no block has any.
     pub nbt: Option<Box<Compound>>,
 }
 #[derive(Clone, Debug)]
 pub struct JigsawInfo {
-    pub info: BlockInfo,
+    pub pos: [i32; 3],
+    pub state: BlockStateId,
     pub rollable: bool,
     pub name: String,
     pub pool: String,
@@ -31,11 +32,11 @@ pub struct JigsawInfo {
 }
 #[derive(Debug)]
 pub struct Palette {
-    blocks: Vec<BlockInfo>,
+    blocks: TemplateBlocks,
     jigsaws: OnceLock<Vec<JigsawInfo>>,
 }
 impl Palette {
-    pub fn blocks(&self) -> &[BlockInfo] {
+    pub fn blocks(&self) -> &TemplateBlocks {
         &self.blocks
     }
 }
@@ -150,7 +151,7 @@ fn load_palette(
         result.extend(list);
     }
     Palette {
-        blocks: result,
+        blocks: TemplateBlocks::new(result),
         jigsaws: OnceLock::new(),
     }
 }
@@ -584,17 +585,19 @@ impl StructureTemplate {
             return &[];
         };
         palette.jigsaws.get_or_init(|| {
+            let _tag = horizon_threads::heap_tag("worldgen.jigsaws");
+            let empty = Compound::new();
             palette
                 .blocks
                 .iter()
                 .filter_map(|info| {
                     let horizontal = jigsaw_states(info.state)?;
-                    let nbt = info.nbt.clone().unwrap_or_default();
-                    let joint = string(get(&nbt, "joint"));
+                    let nbt = info.nbt.unwrap_or(&empty);
+                    let joint = string(get(nbt, "joint"));
                     let text = |key: &str, default: &str| {
-                        string(get(&nbt, key)).unwrap_or_else(|| default.to_owned())
+                        string(get(nbt, key)).unwrap_or_else(|| default.to_owned())
                     };
-                    let int = |key: &str| match get(&nbt, key) {
+                    let int = |key: &str| match get(nbt, key) {
                         Some(Tag::Int(v)) => *v,
                         _ => 0,
                     };
@@ -609,7 +612,8 @@ impl StructureTemplate {
                         target: text("target", "minecraft:empty"),
                         placement_priority: int("placement_priority"),
                         selection_priority: int("selection_priority"),
-                        info: info.clone(),
+                        pos: info.pos,
+                        state: info.state,
                     })
                 })
                 .collect()
@@ -817,7 +821,7 @@ mod save_tests {
         );
         let read = StructureTemplate::from_nbt(&tag, &registry, &transforms);
         assert_eq!(read.size, [2, 2, 2]);
-        let blocks = read.palettes()[0].blocks();
+        let blocks: Vec<_> = read.palettes()[0].blocks().iter().collect();
         let order: Vec<_> = blocks.iter().map(|b| b.pos).collect();
         // Full blocks by y, x, z; then other blocks; block entities last.
         assert_eq!(order, [[0, 0, 0], [1, 0, 0], [0, 1, 0], [0, 0, 1]]);
@@ -964,9 +968,23 @@ mod save_tests {
         assert_eq!(streamed.palettes()[1].blocks().len(), 6);
         assert_eq!(streamed.entities.len(), 1);
         // Full blocks (those without a state too) first, the block entity last.
-        assert_eq!(tree.palettes()[0].blocks()[5].pos, [2, 1, 3]);
-        assert!(tree.palettes()[0].blocks()[5].nbt.is_some());
-        assert_eq!(streamed.palettes()[0].blocks()[5].pos, [2, 1, 3]);
+        assert_eq!(
+            tree.palettes()[0].blocks().iter().nth(5).unwrap().pos,
+            [2, 1, 3]
+        );
+        assert!(
+            tree.palettes()[0]
+                .blocks()
+                .iter()
+                .nth(5)
+                .unwrap()
+                .nbt
+                .is_some()
+        );
+        assert_eq!(
+            streamed.palettes()[0].blocks().iter().nth(5).unwrap().pos,
+            [2, 1, 3]
+        );
     }
 
     #[test]
@@ -994,7 +1012,10 @@ mod save_tests {
         ]);
         let (_, streamed) = both_ways(&single);
         assert_eq!(streamed.size, [2, 1, 1]);
-        assert_eq!(streamed.palettes()[0].blocks()[0].state, BlockStateId(1));
+        assert_eq!(
+            streamed.palettes()[0].blocks().iter().next().unwrap().state,
+            BlockStateId(1)
+        );
         // No palettes and no size: one palette of air, size zero; a root that
         // is not a compound is the empty root compound, so the same.
         let bare = Tag::compound([("blocks", Tag::List(vec![block]))]);
@@ -1161,7 +1182,7 @@ mod save_tests {
         )
         .unwrap();
         assert_eq!(
-            loaded.palettes()[0].blocks()[0].state,
+            loaded.palettes()[0].blocks().iter().next().unwrap().state,
             registry.default_state("minecraft:short_grass").unwrap()
         );
         assert_eq!(

@@ -26,6 +26,7 @@ pub mod start;
 pub mod start_checks;
 pub mod stronghold;
 pub mod template;
+pub mod template_blocks;
 pub mod temple;
 
 use horizon_core::geometry::Direction;
@@ -284,6 +285,7 @@ impl TemplateStore {
         if let Some(found) = self.loaded.read().unwrap().get(id) {
             return found.clone();
         }
+        let _tag = horizon_threads::heap_tag("worldgen.template");
         let bytes = match self.pack_templates.get(id) {
             Some(resource) => resource.read().ok(),
             None => template_path(&self.dir, id)
