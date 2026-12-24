@@ -177,12 +177,6 @@ impl DensitySampler for CachingDensitySampler {
             buffer.copy_from_slice(&cell.buffer);
             return Ok(());
         }
-        if context.in_parts
-            && let Some(known) = cell.volume
-            && shared_corners::copy_part(&cell.buffer, known, buffer, volume)
-        {
-            return Ok(());
-        }
         let mut cached = std::mem::take(&mut cell.buffer);
         if cached.capacity() == 0 {
             cached = super::take_fitting(&mut context.cache_buffers, volume.size());

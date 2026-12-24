@@ -556,8 +556,6 @@ struct PipelineCore<R: RandomSource> {
     /// What the aquifers of neighbouring chunks ask for again; `None` without
     /// an aquifer.
     shared_aquifer: Option<Arc<SharedAquifer>>,
-    /// The corners of the terrain density's cells that neighbouring chunks share.
-    shared_corners: Arc<horizon_core::density::SharedCorners>,
     /// The terrain density's cell lattice each biome chunk's climate volume
     /// sampled, for the noise fill of this chunk and its -X/-Z neighbours.
     lattice_cache: LatticeCache,
@@ -1014,7 +1012,6 @@ where
             picker,
             biome_cache: BiomeCache::new(),
             shared_aquifer,
-            shared_corners: Arc::default(),
             lattice_cache: LatticeCache::new(),
             biome_work: ChunkWork::new(),
             carver_cache: CarverCache::new(),
@@ -1635,7 +1632,6 @@ where
             }
         }
         context.set_lattice(lattice);
-        context.share_corners(self.shared_corners.clone());
         let mut block_entities = Vec::new();
         let generation = self.generation();
         // The surface rule, compiled by this worker's first chunk.
@@ -2848,7 +2844,6 @@ where
         if let Some(shared) = &self.shared_aquifer {
             shared.clear();
         }
-        self.shared_corners.clear();
         self.lattice_cache.clear();
         self.carver_cache.clear();
     }
