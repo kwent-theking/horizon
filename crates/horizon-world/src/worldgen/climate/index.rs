@@ -4,6 +4,8 @@ use std::{
     cmp::{Ordering, Reverse},
     collections::BTreeMap,
 };
+mod columns;
+pub(super) use columns::ClimateColumn;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Parameter {
@@ -180,7 +182,7 @@ const AXES: [usize; 6] = [4, 2, 0, 1, 3, 5];
 /// Values within `BOUND` are bounded: the distance of a bounded value from a
 /// bounded interval is below 2^30.
 const BOUND: i64 = 1 << 29;
-fn bounded(value: i64) -> bool {
+pub(super) fn bounded(value: i64) -> bool {
     -BOUND < value && value < BOUND
 }
 fn compare_space(a: &[Parameter; 7], b: &[Parameter; 7], axis: usize, absolute: bool) -> Ordering {
@@ -337,6 +339,7 @@ pub struct ClimateIndex<T> {
     links: Vec<(u32, u32)>,
     /// Boxes that hold every entry ([`cover`]), or none.
     cover: Vec<SearchSpace>,
+    layers: columns::Layers,
 }
 impl<T> ClimateIndex<T> {
     pub fn new(entries: Vec<(ParameterPoint, T)>) -> Result<Self, IndexError> {
@@ -383,16 +386,29 @@ impl<T> ClimateIndex<T> {
                 .iter()
                 .all(|parameter| bounded(parameter.min) && bounded(parameter.max))
         });
+        let spaces: Vec<_> = order
+            .iter()
+            .map(|id| SearchSpace::new(&nodes[*id].space))
+            .collect();
         Ok(Self {
             cover: cover(&entries, branching),
+            layers: if bounded {
+                columns::Layers::new(&spaces, &links)
+            } else {
+                columns::Layers::default()
+            },
             entries,
-            spaces: order
-                .iter()
-                .map(|id| SearchSpace::new(&nodes[*id].space))
-                .collect(),
+            spaces,
             bounded,
             links,
         })
+    }
+    /// The value of the entry at the node `leaf`.
+    fn value(&self, leaf: usize) -> &T {
+        let (entry, 0) = self.links[leaf] else {
+            unreachable!("search returns a leaf");
+        };
+        &self.entries[entry as usize].1
     }
     pub fn entries(&self) -> &[(ParameterPoint, T)] {
         &self.entries
@@ -532,10 +548,7 @@ impl<'a, T> ClimateSearch<'a, T> {
             }
         };
         self.last = Some(result);
-        let (entry, 0) = self.index.links[result] else {
-            unreachable!("search returns a leaf");
-        };
-        Ok(&self.index.entries[entry as usize].1)
+        Ok(self.index.value(result))
     }
 }
 
@@ -615,7 +628,7 @@ mod tests {
     }
 
     /// SplitMix64, so the corpus needs no random crate.
-    struct Rng(u64);
+    pub(super) struct Rng(pub(super) u64);
     impl Rng {
         fn next(&mut self) -> u64 {
             self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
@@ -624,10 +637,10 @@ mod tests {
             z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
             z ^ (z >> 31)
         }
-        fn below(&mut self, n: usize) -> usize {
+        pub(super) fn below(&mut self, n: usize) -> usize {
             (self.next() % n as u64) as usize
         }
-        fn range(&mut self, min: i64, max: i64) -> i64 {
+        pub(super) fn range(&mut self, min: i64, max: i64) -> i64 {
             min + (self.next() % (max - min + 1) as u64) as i64
         }
         fn pick(&mut self, values: &[i64]) -> i64 {
@@ -710,7 +723,7 @@ mod tests {
             .collect()
     }
 
-    fn vanilla_list(name: &str) -> Option<Vec<(ParameterPoint, usize)>> {
+    pub(super) fn vanilla_list(name: &str) -> Option<Vec<(ParameterPoint, usize)>> {
         let root = std::env::var_os("HORIZON_TEST_RESOURCES")
             .map(std::path::PathBuf::from)
             .unwrap_or_else(|| {
