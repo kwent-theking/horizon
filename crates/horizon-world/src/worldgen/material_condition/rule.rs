@@ -10,7 +10,7 @@ use horizon_core::{
     position::BlockPos,
     random::{PositionalRandom, RandomSource},
 };
-use std::{borrow::Cow, sync::Arc};
+use std::{borrow::Cow, cmp::Reverse, sync::Arc};
 
 #[derive(Clone, Debug)]
 pub enum MaterialRule {
@@ -541,8 +541,8 @@ pub struct SurfaceVariants {
     /// `surface`): the variant once made, `Some(None)` when it gives no block.
     /// With `floors`, one more per band follows, below all of them.
     rules: Box<[Option<Option<BandRule>>]>,
-    /// The rule's floor `StoneDepth` ranges, those that read the secondary
-    /// surface noise last.
+    /// The rule's distinct floor `StoneDepth` ranges, the greatest offset
+    /// first, but those that read the secondary surface noise last.
     floors: Box<[DepthRange]>,
     /// The run fills the variants' `BandRule::Fill` refer to.
     fills: Vec<SurfaceFill>,
@@ -595,12 +595,11 @@ impl SurfaceVariants {
         rule.inputs(&mut starts, &mut surface, &mut floors);
         starts.sort_unstable();
         starts.dedup();
+        // `below_floors` stops at the first range that still holds.
         floors.sort_unstable_by_key(|r| {
             (
                 r.secondary_depth_range != 0,
-                r.secondary_depth_range,
-                r.add_surface_depth,
-                r.offset,
+                Reverse((r.offset, r.add_surface_depth, r.secondary_depth_range)),
             )
         });
         floors.dedup();
