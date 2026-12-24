@@ -8,9 +8,9 @@ const Z_BITS: u32 = 6;
 /// Bits of a quart coordinate an entry holds: enough for the world border.
 const COORDINATE_BITS: u32 = 24;
 
-/// Surface levels at single quart columns, for neighbouring chunks' fluid
-/// cells: they look up to 48 blocks around themselves and ask for mostly the
-/// same columns.
+/// Surface levels at single quart columns, for neighbouring chunks' aquifers:
+/// each reads the columns up to 16 blocks around its chunk, and its fluid
+/// cells look up to 48 blocks around themselves, mostly at the same columns.
 ///
 /// Direct-mapped and of a fixed 512 KiB: a column replaces the one that had
 /// its entry. An entry is one word holding its column and level, so a reader
@@ -56,6 +56,22 @@ impl SurfaceLevels {
             entry.store(tag | stored as u64, Relaxed);
         }
     }
+    /// The levels of 4x4 columns from `corner`, z innermost, once all are known.
+    pub(super) fn tile(&self, corner: [i32; 2]) -> Option<[i32; 16]> {
+        let mut levels = [0; 16];
+        for (i, level) in levels.iter_mut().enumerate() {
+            *level = self.get(Self::in_tile(corner, i))?;
+        }
+        Some(levels)
+    }
+    pub(super) fn insert_tile(&self, corner: [i32; 2], levels: &[i32; 16]) {
+        for (i, &level) in levels.iter().enumerate() {
+            self.insert(Self::in_tile(corner, i), level);
+        }
+    }
+    fn in_tile([x, z]: [i32; 2], i: usize) -> [i32; 2] {
+        [x.wrapping_add(i as i32 / 4), z.wrapping_add(i as i32 % 4)]
+    }
     pub fn clear(&self) {
         for entry in &self.entries {
             entry.store(0, Relaxed);
@@ -88,6 +104,21 @@ mod tests {
         assert_eq!((levels.get([0, 0]), levels.get([1024, 0])), (None, Some(9)));
         levels.clear();
         assert_eq!(levels.get([1024, 0]), None);
+    }
+
+    #[test]
+    fn a_tile_is_known_once_all_its_columns_are() {
+        let levels = SurfaceLevels::default();
+        let tile = std::array::from_fn(|i| i as i32 * 3 - 20);
+        for (i, &level) in tile.iter().enumerate() {
+            assert_eq!(levels.tile([-8, 4]), None);
+            levels.insert([-8 + i as i32 / 4, 4 + i as i32 % 4], level);
+        }
+        assert_eq!(levels.tile([-8, 4]), Some(tile));
+        levels.insert_tile([0, -4], &tile);
+        assert_eq!(levels.tile([0, -4]), Some(tile));
+        assert_eq!(levels.get([2, -1]), Some(tile[11]));
+        assert_eq!(levels.tile([0, 0]), None);
     }
 
     #[test]

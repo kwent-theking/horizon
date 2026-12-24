@@ -150,19 +150,26 @@ fn shared_surface_levels_change_no_block() {
     for chunk in 0..16 {
         let (bx, bz) = ((chunk % 4 - 2) * 16, (chunk / 4 - 2) * 16);
         let volume = DensityVolume::new([16, 384, 16], [bx, -64, bz], [1; 3]).unwrap();
-        let mut aquifer = || {
-            NoiseBasedAquifer::new(
+        let mut aquifer = |levels| {
+            NoiseBasedAquifer::with_shared_levels(
                 samplers(),
                 GlobalFluidPicker::new(63, water, lava, air),
                 LegacyPositionalRandom::new(7),
                 RegistryAquiferBlockStates::new(&registry).unwrap(),
                 volume,
                 &mut context,
+                levels,
             )
             .unwrap()
         };
-        let mut alone = aquifer();
-        let mut shared = aquifer().with_shared_levels(levels.clone());
+        let mut alone = aquifer(None);
+        let mut shared = aquifer(Some(levels.clone()));
+        assert_eq!(shared.surfaces, alone.surfaces);
+        assert_eq!(shared.air_above_y(), alone.air_above_y());
+        for (key, level) in alone.cached_surfaces() {
+            let at = ChunkPos::unpack(key);
+            assert_eq!(levels.get([at.x >> 2, at.z >> 2]), Some(level));
+        }
         for x in (0..16).step_by(3) {
             for z in (0..16).step_by(3) {
                 for y in (-64..100).rev().step_by(2) {

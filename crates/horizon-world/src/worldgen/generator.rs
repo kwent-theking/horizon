@@ -1592,7 +1592,8 @@ where
         worker.timings.noise += lap(&mut clock);
         let mut aquifer: Box<dyn TerrainAquifer> = match &self.aquifer {
             Some(samplers) => {
-                let aquifer = NoiseBasedAquifer::new(
+                let levels = self.surface_levels.clone().filter(|_| share_levels);
+                let aquifer = NoiseBasedAquifer::with_shared_levels(
                     AquiferSamplers::new(samplers.clone()),
                     self.picker,
                     self.root
@@ -1601,12 +1602,9 @@ where
                     RegistryAquiferBlockStates::new(data.registry).map_err(stage("aquifer"))?,
                     volume,
                     context,
+                    levels,
                 )
                 .map_err(stage("aquifer"))?;
-                let aquifer = match &self.surface_levels {
-                    Some(levels) if share_levels => aquifer.with_shared_levels(levels.clone()),
-                    _ => aquifer,
-                };
                 Box::new(aquifer.for_terrain())
             }
             None => Box::new(DisabledAquifer::new(

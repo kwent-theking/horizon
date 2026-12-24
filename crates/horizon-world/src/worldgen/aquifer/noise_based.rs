@@ -185,6 +185,20 @@ impl<P: FluidPicker, F: PositionalRandom, B: AquiferBlockStates> NoiseBasedAquif
         volume: DensityVolume,
         context: &mut SamplerContext,
     ) -> Result<Self, AquiferError> {
+        Self::with_shared_levels(samplers, picker, random, blocks, volume, context, None)
+    }
+    /// [`Self::new`], sharing its surface levels with other chunks' aquifers.
+    /// Only for one and the same surface sampler, and only when its values
+    /// depend on nothing but the position: no blending, no beardifier.
+    pub fn with_shared_levels(
+        samplers: AquiferSamplers,
+        picker: P,
+        random: F,
+        blocks: B,
+        volume: DensityVolume,
+        context: &mut SamplerContext,
+        shared_levels: Option<Arc<SurfaceLevels>>,
+    ) -> Result<Self, AquiferError> {
         let low = volume.minimum();
         let high = volume.maximum();
         let minimum = [
@@ -240,7 +254,7 @@ impl<P: FluidPicker, F: PositionalRandom, B: AquiferBlockStates> NoiseBasedAquif
             surface_size: [0; 2],
             surfaces: Vec::new(),
             surface_extra: FxHashMap::default(),
-            shared_levels: None,
+            shared_levels,
             // The common sea-to-lava sweep spans about ten 12-block bands.
             // A single-column query has no adjacent columns to reuse them.
             bands: if volume.sizes()[0] == 1 && volume.sizes()[2] == 1 {
@@ -275,14 +289,6 @@ impl<P: FluidPicker, F: PositionalRandom, B: AquiferBlockStates> NoiseBasedAquif
         let skip_grid = max_surface.wrapping_add(12).div_euclid(12).wrapping_add(1);
         result.skip_above_y = skip_grid.wrapping_mul(12).wrapping_add(11).wrapping_sub(1);
         Ok(result)
-    }
-    /// Share the surface levels asked for outside this aquifer's own grid
-    /// with other chunks' aquifers. Only for one and the same surface sampler,
-    /// and only when its values depend on nothing but the position: no
-    /// blending, no beardifier.
-    pub fn with_shared_levels(mut self, levels: Arc<SurfaceLevels>) -> Self {
-        self.shared_levels = Some(levels);
-        self
     }
     /// Read-only diagnostic state; enumeration never populates a cache.
     pub fn cached_cells(&self) -> impl Iterator<Item = (i64, Option<FluidStatus>)> + '_ {
@@ -394,6 +400,20 @@ impl<P: FluidPicker, F: PositionalRandom, B: AquiferBlockStates> NoiseBasedAquif
         if volume.size() > 2_097_152 {
             return Err(AquiferError::InvalidGrid);
         }
+        self.surfaces = match &self.shared_levels {
+            Some(levels) => self.shared_surfaces(context, levels, volume)?,
+            None => self.sample_surfaces(context, volume)?,
+        };
+        self.surface_low = low;
+        self.surface_size = sizes;
+        Ok(self.surfaces.iter().copied().max().unwrap_or(i32::MIN))
+    }
+    /// The surface level of each quart column of `volume`, z innermost.
+    fn sample_surfaces(
+        &self,
+        context: &mut SamplerContext,
+        volume: DensityVolume,
+    ) -> Result<Vec<i32>, AquiferError> {
         let mut buffer = Vec::new();
         buffer
             .try_reserve_exact(volume.size())
@@ -402,25 +422,59 @@ impl<P: FluidPicker, F: PositionalRandom, B: AquiferBlockStates> NoiseBasedAquif
         self.samplers
             .get(AquiferField::SurfaceLevel)
             .sample_volume(context, &mut buffer, volume)?;
-        self.surfaces.clear();
-        self.surfaces
+        let mut levels = Vec::new();
+        levels
             .try_reserve_exact(volume.size())
             .map_err(|_| AquiferError::Allocation)?;
-        self.surface_low = low;
-        self.surface_size = sizes;
-        let mut maximum = i32::MIN;
         // Vanilla reads the buffer at `indexUnchecked(x, 0, z)` in x-outer
         // order; 26.4's flat layout is x-major, so a z-outer sequential read
         // transposes the x/z surface values.
-        for x in 0..sizes[0] {
-            for z in 0..sizes[1] {
-                let index = volume.index([x as usize, 0, z as usize]).expect("in range");
-                let value = (buffer[index] as f64).floor() as i32;
-                self.surfaces.push(value);
-                maximum = maximum.max(value);
+        let [size_x, _, size_z] = volume.sizes();
+        for x in 0..size_x {
+            for z in 0..size_z {
+                let index = volume.index([x, 0, z]).expect("in range");
+                levels.push((buffer[index] as f64).floor() as i32);
             }
         }
-        Ok(maximum)
+        Ok(levels)
+    }
+    /// [`Self::sample_surfaces`], sampling only the 4x4 columns no other
+    /// aquifer has worked out yet.
+    fn shared_surfaces(
+        &self,
+        context: &mut SamplerContext,
+        shared: &SurfaceLevels,
+        volume: DensityVolume,
+    ) -> Result<Vec<i32>, AquiferError> {
+        let [size_x, _, size_z] = volume.sizes();
+        let [low_x, _, low_z] = volume.minimum();
+        let mut levels = vec![0; volume.size()];
+        for tile_x in (0..size_x).step_by(4) {
+            for tile_z in (0..size_z).step_by(4) {
+                let corner = [
+                    low_x.wrapping_add(tile_x as i32 * 4),
+                    low_z.wrapping_add(tile_z as i32 * 4),
+                ];
+                let quart = corner.map(|v| v >> 2);
+                let tile = match shared.tile(quart) {
+                    Some(tile) => tile,
+                    None => {
+                        let columns =
+                            DensityVolume::new([4, 1, 4], [corner[0], 0, corner[1]], [4, 1, 4])?;
+                        let sampled = self.sample_surfaces(context, columns)?;
+                        let tile = sampled.try_into().expect("4x4 columns");
+                        shared.insert_tile(quart, &tile);
+                        tile
+                    }
+                };
+                for x in tile_x..(tile_x + 4).min(size_x) {
+                    let len = (size_z - tile_z).min(4);
+                    let from = (x - tile_x) * 4;
+                    levels[x * size_z + tile_z..][..len].copy_from_slice(&tile[from..from + len]);
+                }
+            }
+        }
+        Ok(levels)
     }
     fn grid_index(&self, position: [i32; 3]) -> Result<usize, AquiferError> {
         let relative: [i32; 3] = std::array::from_fn(|i| position[i].wrapping_sub(self.minimum[i]));
