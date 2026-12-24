@@ -92,7 +92,11 @@ impl SamplerContext {
                 continue;
             };
             // A sampler that fails here fails, or not, when the volume is sampled.
-            let Ok(Some(ranges)) = sampler.layer_ranges(self, lattice) else {
+            let answer = sampler.layer_ranges(self, lattice);
+            if cell == [4, 8, 4] {
+                eprintln!("RANGES {:?} {answer:?}", volume.minimum());
+            }
+            let Ok(Some(ranges)) = answer else {
                 continue;
             };
             let can_be_positive = |range: &Interval| range.is_nai() || range.max() >= NEGATIVE;
