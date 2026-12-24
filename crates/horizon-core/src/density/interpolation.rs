@@ -432,7 +432,9 @@ impl InterpolatedSampler {
                     };
                     let mut values = vec![0.0; lattice.size()];
                     if !self.samples_from_lattice(context, &mut values, lattice)? {
-                        self.input.sample_volume(context, &mut values, lattice)?;
+                        let function = self.identity.filter(|_| self.pointwise_unblended);
+                        let input = &*self.input;
+                        context.sample_chunk_corners(function, input, &mut values, lattice)?;
                     }
                     tiles.corners.push((key, lattice, values));
                 }
@@ -1634,7 +1636,7 @@ impl DensitySampler for InterpolatedSampler {
         let levels = lattice.sizes()[1];
         context.with_buffer(lattice.size(), |context, corners| {
             if !self.samples_from_lattice(context, corners, lattice)? {
-                self.input.sample_volume(context, corners, lattice)?;
+                context.sample_chunk_corners(self.identity, &*self.input, corners, lattice)?;
                 // The blocks of these cells need the same corners.
                 if let Some(sampler) = self.identity {
                     context.lattice.push(LatticeSamples {

@@ -288,7 +288,9 @@ fn overworld(seed: i64) -> (Arc<dyn DensitySampler>, Vec<Arc<dyn DensitySampler>
         cell_size,
     };
     let coarse = unary(blended, UnaryOp::Multiply(0.64));
-    let upscaled = UpscaleSampler::new(coarse.clone(), [axis(4), axis(8), axis(4)]).unwrap();
+    let upscaled = UpscaleSampler::new(coarse.clone(), [axis(4), axis(8), axis(4)])
+        .unwrap()
+        .with_identity(1, SLOPED);
     let density = binary(
         binary(
             unary(Arc::new(upscaled), UnaryOp::Squeeze),
@@ -364,6 +366,47 @@ fn rows_of_certain_air_are_left_out() {
     assert_eq!(water(200), (384 - 272, 35));
     assert_eq!(water(318), (0, 49));
     assert_eq!(water(i32::MAX), (0, 49));
+}
+
+#[test]
+fn chunks_that_share_their_corners_keep_their_terrain() {
+    let (sampler, _) = overworld(13);
+    let terrain = |context: &mut SamplerContext, [x, z]: [i32; 2]| {
+        let volume = DensityVolume::new(CHUNK, [16 * x, -64, 16 * z], [1; 3]).unwrap();
+        let mut values = vec![f32::NAN; volume.size()];
+        context
+            .sample_terrain(&*sampler, &mut values, volume, i32::MIN)
+            .unwrap();
+        values.into_iter().map(f32::to_bits).collect::<Vec<_>>()
+    };
+    let columns = |context: &SamplerContext, id: usize| {
+        let volume = context.caches.as_ref().unwrap()[id].volume.unwrap();
+        let [size_x, _, size_z] = volume.sizes();
+        size_x * size_z
+    };
+    let shared: Arc<SharedCorners> = Arc::default();
+    for (chunk, sampled) in [
+        ([0, 0], 25),
+        ([2, 0], 25),
+        ([1, 0], 15),
+        ([1, 1], 20),
+        ([0, 1], 16),
+        ([2, 1], 16),
+    ] {
+        let mut alone = SamplerContext::cached();
+        let mut sharing = SamplerContext::cached();
+        sharing.share_corners(shared.clone());
+        let same = terrain(&mut sharing, chunk) == terrain(&mut alone, chunk);
+        assert!(same, "{chunk:?}");
+        assert_eq!(columns(&alone, SLOPED), 25);
+        // The levels that a neighbour did not need are sampled last, and whole.
+        assert!(
+            [sampled, 25].contains(&columns(&sharing, SLOPED)),
+            "{chunk:?}"
+        );
+        // The flat noises were sampled for the rows to leave out, and are not sampled again.
+        assert_eq!(columns(&sharing, 61), 25);
+    }
 }
 
 #[test]

@@ -42,7 +42,9 @@ pub use upscale::UpscaleSampler;
 pub(crate) use upscale::upscale_range;
 mod rounding;
 mod selection;
+mod shared_corners;
 pub use rounding::{RoundMode, RoundSampler};
+pub use shared_corners::SharedCorners;
 mod power;
 pub use power::{PowerSampler, compile_constant_exponent};
 mod slice;
@@ -120,6 +122,11 @@ pub struct SamplerContext {
     /// Known lattice samples interpolated samplers may read instead of
     /// sampling their (pointwise) input again.
     lattice: Vec<LatticeSamples>,
+    /// Where chunks leave the interpolation corners that their neighbours need too.
+    shared_corners: Option<Arc<SharedCorners>>,
+    /// The volumes sampled now are parts of one whose graph is pointwise
+    /// (`sample_chunk_corners`): a cache that knows a larger volume keeps it.
+    in_parts: bool,
     /// Inside a mapped leaf (`coordinate_map`): positions are already the mapped ones.
     mapped: bool,
     /// The column `find_top_surface` is probing, so a mod density sampler can fill
@@ -340,6 +347,7 @@ impl SamplerContext {
         }
         self.capture = None;
         self.lattice = Vec::new();
+        self.shared_corners = None;
         self.probe_batch = None;
         self.sample_batch = None;
     }
