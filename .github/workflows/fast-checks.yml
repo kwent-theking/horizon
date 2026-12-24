@@ -1,0 +1,79 @@
+# The steps of tools/pr_ready.py side by side, for quick feedback. A pull request still gets the block of one normal pr_ready run.
+name: 'Fast checks'
+on:
+  push:
+    branches: [ci/fast-checks]
+permissions:
+  contents: read
+jobs:
+  part:
+    if: github.repository == 'kwent-theking/horizon'
+    name: ${{ matrix.name }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {name: python and rules, steps: 'Cargo.lock,Public tree,Repository hygiene,Layers,Health,Addresses,Export lists,Test stand-ins,Scoped,Python,rustfmt', crates: ''}
+          - {name: clippy, steps: 'clippy', crates: ''}
+          - {name: world tests, steps: 'tests', crates: 'horizon-core horizon-world'}
+          - {name: client tests, steps: 'tests,holder,doc', crates: 'horizon-client horizon-client-lib horizon-client-render'}
+          - {name: launcher, steps: 'launcher', crates: ''}
+    env:
+      HEAD_SHA: 72edb77e7e0350734d24011bc669d094b4675041
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_INCREMENTAL: '0'
+      CARGO_BUILD_JOBS: '4'
+      CARGO_TERM_COLOR: never
+      WGPU_BACKEND: dx12
+      CARGO_NET_RETRY: '5'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ env.HEAD_SHA }}
+          fetch-depth: 200
+          persist-credentials: false
+      - name: Resolve the upstream base
+        run: |
+          git remote add upstream https://github.com/horizon-rust/horizon.git
+          git fetch --no-tags --depth=500 --filter=blob:none upstream main:refs/remotes/upstream/main
+          git merge-base HEAD upstream/main
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+        with:
+          python-version: '3.12'
+      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec
+        with:
+          toolchain: stable
+          components: rustfmt, clippy
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq libxkbcommon-x11-dev libwayland-dev libx11-xcb-dev libfontconfig-dev libvulkan-dev libasound2-dev libudev-dev
+          sudo fallocate -l 12G /mnt/extra.swap && sudo chmod 600 /mnt/extra.swap
+          sudo mkswap /mnt/extra.swap >/dev/null && sudo swapon /mnt/extra.swap
+      - name: Run this part of the self-check
+        shell: bash
+        env:
+          PART_STEPS: ${{ matrix.steps }}
+          PART_CRATES: ${{ matrix.crates }}
+        run: |
+          cat > "$RUNNER_TEMP/part.py" <<'PY'
+          import os, sys
+          sys.path.insert(0, os.getcwd())
+          import tools.pr_ready as ready
+          wanted, crates, plan = os.environ["PART_STEPS"].split(","), os.environ["PART_CRATES"].split(), ready.plan
+          def part(*args, **kwargs):
+              steps = plan(*args, **kwargs)
+              for step in steps:
+                  if step.skip is None and not any(step.name.startswith(name) for name in wanted):
+                      step.skip = "runs in another job"
+                  elif step.skip is None and step.name.startswith("tests:") and crates:
+                      step.name = "tests: " + ", ".join(crates)
+                      step.command = "cargo test --locked --no-fail-fast " + " ".join("-p " + c for c in crates) + " --tests"
+              return steps
+          ready.plan = part
+          sys.argv = ["tools/pr_ready.py", "--base", "upstream/main"]
+          sys.exit(ready.main())
+          PY
+          env -u GITHUB_REPOSITORY python3 "$RUNNER_TEMP/part.py"
