@@ -435,3 +435,126 @@ fn limits_hold_for_every_sampled_value() {
     }
     assert!(known > 100_000, "{known} known limits");
 }
+
+/// Shaped like the overworld's densities of ore veins: some rows, where one slow noise is strong
+/// and two others are near zero.
+fn vein() -> Arc<dyn DensitySampler> {
+    let upscaled = |seed, scale| -> Arc<dyn DensitySampler> {
+        let noise = Arc::new(NoiseSampler {
+            noise: Arc::new(PerlinNoise::new(&mut LegacyRandom::new(seed))),
+            xz_scale: scale,
+            y_scale: scale,
+        });
+        let sampler = InterpolatedSampler::new(noise, 4, 8).unwrap();
+        Arc::new(sampler.with_identity(0, seed as usize))
+    };
+    let unary = |input, operation| -> Arc<dyn DensitySampler> {
+        Arc::new(UnarySampler { input, operation })
+    };
+    let choice = |input, range: [f32; 2], inside, outside| -> Arc<dyn DensitySampler> {
+        Arc::new(RangeChoiceSampler {
+            input,
+            min_inclusive: range[0],
+            max_exclusive: range[1],
+            when_in_range: inside,
+            when_out_of_range: outside,
+        })
+    };
+    let nothing: Arc<dyn DensitySampler> = Arc::new(ConstantSampler(-1.0));
+    let strength: Arc<dyn DensitySampler> =
+        Arc::new(CachingDensitySampler::new(0, upscaled(11, 0.01)).unwrap());
+    let ridges = binary(
+        unary(upscaled(12, 0.05), UnaryOp::Abs),
+        unary(upscaled(13, 0.05), UnaryOp::Abs),
+        BinaryOp::Maximum {
+            right_max: f32::INFINITY,
+        },
+    );
+    let mask = choice(
+        strength.clone(),
+        [-0.2, 0.2],
+        nothing.clone(),
+        unary(ridges, UnaryOp::SubtractFrom(0.15)),
+    );
+    let strong = UnaryOp::ConstantRangeChoice {
+        min_inclusive: 0.25,
+        max_exclusive: 1_000_000.0,
+        inside: 0.7,
+        outside: -1.0,
+    };
+    let masked = choice(
+        Arc::new(CachingDensitySampler::new(1, mask).unwrap()),
+        [0.0, 1_000_000.0],
+        unary(strength, strong),
+        nothing.clone(),
+    );
+    let y = GradientSampler::compile(
+        Axis::Y,
+        TilingMode::ClampToEdge,
+        -2048,
+        2048,
+        -2048.0,
+        2048.0,
+    );
+    choice(Arc::new(y), [-60.0, 40.0], masked, nothing)
+}
+
+#[test]
+fn positive_rows_hold_every_positive_value_and_keep_its_bits() {
+    let sampler = vein();
+    let bits = |values: &[f32]| values.iter().map(|v| v.to_bits()).collect::<Vec<_>>();
+    let [mut empty, mut cut, mut positive] = [0; 3];
+    for chunk in 0..48 {
+        let [x, y, z] = [16 * chunk, -64, -48 * chunk];
+        let volume = DensityVolume::new([16, 114, 16], [x, y, z], [1; 3]).unwrap();
+        let height = volume.sizes()[1];
+        let mut whole = vec![0.0; volume.size()];
+        sampler
+            .sample_volume(&mut SamplerContext::cached(), &mut whole, volume)
+            .unwrap();
+        let mut context = SamplerContext::cached();
+        let rows = context.positive_rows(&*sampler, volume);
+        for column in whole.chunks_exact(height) {
+            let mut outside = column[..rows.start].iter().chain(&column[rows.end..]);
+            assert!(outside.all(|&value| value < 0.0), "{chunk} {rows:?}");
+        }
+        if rows.is_empty() {
+            empty += 1;
+            continue;
+        }
+        cut += usize::from(rows.len() < 100);
+        positive += whole.iter().filter(|&&value| value > 0.0).count();
+        let minimum = [x, y + rows.start as i32, z];
+        let part = DensityVolume::new([16, rows.len() as i32, 16], minimum, [1; 3]).unwrap();
+        let mut alone = vec![0.0; part.size()];
+        sampler
+            .sample_volume(&mut context, &mut alone, part)
+            .unwrap();
+        for (column, alone) in whole.chunks_exact(height).zip(alone.chunks(rows.len())) {
+            assert_eq!(bits(&column[rows.clone()]), bits(alone), "{chunk} {rows:?}");
+        }
+    }
+    assert!(
+        empty > 0 && cut > 0 && positive > 0,
+        "{empty} {cut} {positive}"
+    );
+}
+
+#[test]
+fn positive_rows_are_every_row_where_nothing_is_known() {
+    let rows = |sampler: &dyn DensitySampler, minimum| {
+        let volume = DensityVolume::new([16, 114, 16], minimum, [1; 3]).unwrap();
+        SamplerContext::cached().positive_rows(sampler, volume)
+    };
+    let below = |input| binary(input, Arc::new(ConstantSampler(-9.0)), BinaryOp::Add);
+    assert_eq!(rows(&ConstantSampler(-1.0), [0, -64, 0]), 0..0);
+    assert_eq!(rows(&*below(upscaled(1, [4, 8, 4])), [0, -64, 0]), 0..0);
+    assert_eq!(rows(&*below(upscaled(1, [8, 4, 8])), [0, -64, 0]), 0..0);
+    // Values around zero, a noise sampled at each block, cells of another size, NaN, and a
+    // volume that starts inside a cell.
+    assert_eq!(rows(&*upscaled(1, [4, 8, 4]), [0, -64, 0]), 0..114);
+    assert_eq!(rows(&*below(noise(1)), [0, -64, 0]), 0..114);
+    assert_eq!(rows(&*below(upscaled(1, [4, 4, 4])), [0, -64, 0]), 0..114);
+    assert_eq!(rows(&ConstantSampler(f32::NAN), [0, -64, 0]), 0..114);
+    assert_eq!(rows(&ConstantSampler(-1.0), [0, -63, 0]), 0..114);
+}

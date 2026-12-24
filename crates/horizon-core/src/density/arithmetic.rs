@@ -305,6 +305,43 @@ impl UnaryOp {
     pub(super) fn apply(self, value: f32, bulk: bool) -> f32 {
         unary_apply!(self, value, bulk)
     }
+    /// Limits of the results for operands within `a`.
+    fn range_of(self, a: Interval) -> Option<Interval> {
+        use UnaryOp::*;
+        let range = match self {
+            Abs => a.abs(),
+            Square => a.square(),
+            Clamp { min, max } if min.is_finite() && max.is_finite() => a.clamp(min, max).ok()?,
+            ConstantRangeChoice {
+                min_inclusive,
+                max_exclusive,
+                inside,
+                outside,
+            } if inside.is_finite() && outside.is_finite() => {
+                if a.is_nai() {
+                    Interval::NAI
+                } else if a.min() >= min_inclusive && a.max() < max_exclusive {
+                    Interval::exact(inside).ok()?
+                } else if a.max() < min_inclusive || a.min() >= max_exclusive {
+                    Interval::exact(outside).ok()?
+                } else {
+                    Interval::encapsulating_values(inside, outside)
+                }
+            }
+            Squeeze | Negate | Cube | Add(_) | Multiply(_) | SubtractFrom(_) | Minimum(_)
+            | Maximum(_) => {
+                let lo = self.apply(a.min(), true);
+                let hi = self.apply(a.max(), true);
+                if !lo.is_finite() || !hi.is_finite() {
+                    Interval::NAI
+                } else {
+                    Interval::encapsulating_values(lo, hi)
+                }
+            }
+            _ => return None,
+        };
+        Some(range.widened())
+    }
     // Math.clamp validates bounds after the child writes its output.
     fn validate_bounds(self) -> Result<(), SampleError> {
         if let Self::Clamp { min, max } = self
@@ -383,41 +420,19 @@ impl DensitySampler for UnarySampler {
         cell: DensityVolume,
         memo: &mut CellRangeMemo,
     ) -> Option<Interval> {
-        use UnaryOp::*;
-        let a = self.input.cell_range_shared(context, cell, memo)?;
-        let range = match self.operation {
-            Abs => a.abs(),
-            Square => a.square(),
-            Clamp { min, max } if min.is_finite() && max.is_finite() => a.clamp(min, max).ok()?,
-            ConstantRangeChoice {
-                min_inclusive,
-                max_exclusive,
-                inside,
-                outside,
-            } if inside.is_finite() && outside.is_finite() => {
-                if a.is_nai() {
-                    Interval::NAI
-                } else if a.min() >= min_inclusive && a.max() < max_exclusive {
-                    Interval::exact(inside).ok()?
-                } else if a.max() < min_inclusive || a.min() >= max_exclusive {
-                    Interval::exact(outside).ok()?
-                } else {
-                    Interval::encapsulating_values(inside, outside)
-                }
-            }
-            Squeeze | Negate | Cube | Add(_) | Multiply(_) | SubtractFrom(_) | Minimum(_)
-            | Maximum(_) => {
-                let lo = self.operation.apply(a.min(), true);
-                let hi = self.operation.apply(a.max(), true);
-                if !lo.is_finite() || !hi.is_finite() {
-                    Interval::NAI
-                } else {
-                    Interval::encapsulating_values(lo, hi)
-                }
-            }
-            _ => return None,
+        let input = self.input.cell_range_shared(context, cell, memo)?;
+        self.operation.range_of(input)
+    }
+    fn layer_ranges(
+        &self,
+        context: &mut SamplerContext,
+        lattice: DensityVolume,
+    ) -> Result<Option<Vec<Interval>>, SampleError> {
+        let Some(input) = self.input.layer_ranges(context, lattice)? else {
+            return Ok(None);
         };
-        Some(range.widened())
+        let range_of = |range| self.operation.range_of(range);
+        Ok(input.into_iter().map(range_of).collect())
     }
 
     fn pointwise_inputs(&self) -> Option<Vec<&Arc<dyn DensitySampler>>> {
@@ -509,6 +524,20 @@ pub enum BinaryOp {
     Maximum { right_max: f32 },
 }
 impl BinaryOp {
+    /// Limits of the results for operands within `a` and `b`.
+    fn range_of(self, a: Interval, b: Interval) -> Option<Interval> {
+        Some(
+            match self {
+                Self::Add => a.add_range(b),
+                Self::Subtract => a.subtract_range(b),
+                Self::Multiply => a.multiply_range(b),
+                Self::Minimum { .. } => a.minimum(b),
+                Self::Maximum { .. } => a.maximum(b),
+                Self::Divide => return None,
+            }
+            .widened(),
+        )
+    }
     fn apply(self, left: f32, right: f32, bulk: bool) -> f32 {
         match self {
             Self::Add => left + right,
@@ -576,19 +605,23 @@ impl DensitySampler for BinarySampler {
         cell: DensityVolume,
         memo: &mut CellRangeMemo,
     ) -> Option<Interval> {
-        let a = self.left.cell_range_shared(context, cell, memo)?;
-        let b = self.right.cell_range_shared(context, cell, memo)?;
-        Some(
-            match self.operation {
-                BinaryOp::Add => a.add_range(b),
-                BinaryOp::Subtract => a.subtract_range(b),
-                BinaryOp::Multiply => a.multiply_range(b),
-                BinaryOp::Minimum { .. } => a.minimum(b),
-                BinaryOp::Maximum { .. } => a.maximum(b),
-                BinaryOp::Divide => return None,
-            }
-            .widened(),
-        )
+        let left = self.left.cell_range_shared(context, cell, memo)?;
+        let right = self.right.cell_range_shared(context, cell, memo)?;
+        self.operation.range_of(left, right)
+    }
+    fn layer_ranges(
+        &self,
+        context: &mut SamplerContext,
+        lattice: DensityVolume,
+    ) -> Result<Option<Vec<Interval>>, SampleError> {
+        let Some(left) = self.left.layer_ranges(context, lattice)? else {
+            return Ok(None);
+        };
+        let Some(right) = self.right.layer_ranges(context, lattice)? else {
+            return Ok(None);
+        };
+        let range_of = |(left, right)| self.operation.range_of(left, right);
+        Ok(left.into_iter().zip(right).map(range_of).collect())
     }
 
     fn pointwise_inputs(&self) -> Option<Vec<&Arc<dyn DensitySampler>>> {

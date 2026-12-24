@@ -446,10 +446,9 @@ where
     let highest = chunk
         .highest_filled_section_index()
         .map_or(min - 1, |i| min + (i as i32) * 16 + 15);
-    // The ore veins' densities are sampled over this volume, each over its
-    // own vein's rows of it when one of them is first read
-    // (`bind_density_rows`). Above the highest y a vein can place a block at,
-    // no density is asked for. Cutting the volume's top keeps every value
+    // The ore veins' densities are sampled over the rows of this volume where a
+    // vein can place a block (`vein_volume`). Above the highest y one can at
+    // all, no density is asked for. Cutting the volume's top keeps every value
     // below it (interpolation steps up from each cell's bottom).
     let top = highest.min(rule.ore_vein_top());
     let sizes = inputs.noise_volume.sizes();
@@ -457,6 +456,7 @@ where
     let height = top.wrapping_sub(origin[1]).wrapping_add(1).max(1);
     let expected = DensityVolume::new([sizes[0] as i32, height, sizes[2] as i32], origin, [1; 3])
         .map_err(|_| SurfaceError::InvalidVolume)?;
+    let (expected, vein_rows) = vein_volume(rule, inputs.density_context, expected)?;
     let mut sources = MaterialDensitySources::new(
         inputs.surface,
         expected,
@@ -465,6 +465,7 @@ where
     )?;
     std::mem::swap(sources.sampler_context_mut(), inputs.density_context);
     let mut worker = MaterialConditions::<R, _>::new(inputs.generation, inputs.root, sources);
+    worker.limit_ore_veins(vein_rows);
     let result = build_columns(
         chunk,
         rule,
@@ -477,6 +478,31 @@ where
     let (_, mut context) = worker.into_surface().into_parts();
     std::mem::swap(&mut context, inputs.density_context);
     result
+}
+/// The rows of `volume` where an ore vein of `rule` can place a block, and their
+/// lowest and highest y. Without such a row, one row and no y.
+fn vein_volume(
+    rule: &MaterialRule,
+    context: &mut SamplerContext,
+    volume: DensityVolume,
+) -> Result<(DensityVolume, [i32; 2]), SurfaceError> {
+    let rows = rule.ore_vein_rows(context, volume);
+    let [size_x, _, size_z] = volume.sizes();
+    let [x, y, z] = volume.minimum();
+    let low = y.wrapping_add(rows.start as i32);
+    let count = rows.len() as i32;
+    let volume = DensityVolume::new(
+        [size_x as i32, count.max(1), size_z as i32],
+        [x, low, z],
+        [1; 3],
+    )
+    .map_err(|_| SurfaceError::InvalidVolume)?;
+    let limits = if count == 0 {
+        [i32::MAX, i32::MIN]
+    } else {
+        [low, low.wrapping_add(count - 1)]
+    };
+    Ok((volume, limits))
 }
 /// Extension hooks only trigger in eroded_badlands and frozen_ocean/deep_frozen_ocean.
 /// When the caller supplies a possible-biome bitset and numbers biomes, the
@@ -984,12 +1010,13 @@ where
                 column_tops[col_idx] = top;
             }
         }
-        // Material-rule worker over the noise volume up to the highest y an
-        // ore vein can place a block at, sharing the pipeline sampler context
-        // as `build_surface_shared` does.
+        // Material-rule worker over the rows where an ore vein can place a
+        // block, sharing the pipeline sampler context as `build_surface_shared`
+        // does.
         let vein_top = rule.ore_vein_top().clamp(by0, by0 + sy as i32 - 1);
-        let vein_volume = DensityVolume::new([16, vein_top - by0 + 1, 16], [bx0, by0, bz0], [1; 3])
+        let below_top = DensityVolume::new([16, vein_top - by0 + 1, 16], [bx0, by0, bz0], [1; 3])
             .map_err(|_| SurfaceError::InvalidVolume)?;
+        let (vein_volume, vein_rows) = vein_volume(rule, density_context, below_top)?;
         let mut sources = MaterialDensitySources::new(
             surface,
             vein_volume,
@@ -998,6 +1025,7 @@ where
         )?;
         std::mem::swap(sources.sampler_context_mut(), density_context);
         let mut worker = MaterialConditions::<R, _>::new(generation, root, sources);
+        worker.limit_ore_veins(vein_rows);
         let (mut variants, cached_slot) = worker.prepare_shared_surface(rule, shared)?;
         let gen_min_y = chunk.min_y();
         let gen_max_y = gen_min_y.wrapping_add(chunk.height()).wrapping_sub(1);

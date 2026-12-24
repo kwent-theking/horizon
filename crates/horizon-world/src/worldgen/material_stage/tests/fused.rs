@@ -5,7 +5,12 @@ use crate::worldgen::{
     anchor::VerticalAnchor, aquifer::AquiferError, material_condition::MaterialCondition,
 };
 use horizon_core::{
-    density::{InterpolatedSampler, SampleError},
+    density::{
+        BinaryOp, BinarySampler, ConstantSampler, GradientSampler, InterpolatedSampler,
+        NoiseSampler, RangeChoiceSampler, SampleError, TilingMode,
+    },
+    geometry::Axis,
+    noise::PerlinNoise,
     random::LegacyRandom,
 };
 use std::collections::BTreeSet;
@@ -240,6 +245,34 @@ fn overworld_like(salt: u32, cut: bool) -> MaterialRule {
             cut,
         })
     };
+    with_vein([vein(salt), vein(salt + 1), Arc::new(Wave(salt + 2))], cut)
+}
+/// A vein where a slow noise is high, made of samplers that know their limits.
+fn rare_vein(seed: i64, cut: bool) -> MaterialRule {
+    let slow = |seed, offset| -> Arc<dyn DensitySampler> {
+        let noise = Arc::new(NoiseSampler {
+            noise: Arc::new(PerlinNoise::new(&mut LegacyRandom::new(seed))),
+            xz_scale: 0.02,
+            y_scale: 0.02,
+        });
+        Arc::new(BinarySampler {
+            left: Arc::new(InterpolatedSampler::new(noise, 4, 8).unwrap()),
+            right: Arc::new(ConstantSampler(offset)),
+            operation: BinaryOp::Add,
+        })
+    };
+    let y = GradientSampler::compile(Axis::Y, TilingMode::ClampToEdge, -99, 99, -99.0, 99.0);
+    let density = Arc::new(RangeChoiceSampler {
+        input: Arc::new(y),
+        min_inclusive: VEIN_Y[0] as f32,
+        max_exclusive: VEIN_Y[1] as f32 + 1.0,
+        when_in_range: slow(seed, -0.25),
+        when_out_of_range: Arc::new(ConstantSampler(-1.0)),
+    });
+    with_vein([density, slow(seed + 1, 0.5), Arc::new(Wave(2))], cut)
+}
+fn with_vein(densities: [Arc<dyn DensitySampler>; 3], cut: bool) -> MaterialRule {
+    let [density, richness, filler_gap] = densities;
     MaterialRule::Sequence(vec![
         condition(
             gradient("minecraft:floor", -64, -59),
@@ -250,9 +283,9 @@ fn overworld_like(salt: u32, cut: bool) -> MaterialRule {
             raw_ore: MYCELIUM,
             filler: GRASS,
             raw_ore_chance: 0.3,
-            density: vein(salt),
-            richness: vein(salt + 1),
-            filler_gap: Arc::new(Wave(salt + 2)),
+            density,
+            richness,
+            filler_gap,
             // The reference reads the density at every y.
             positive_y: if cut { VEIN_Y } else { [i32::MIN, i32::MAX] },
             two_d: [false; 3],
@@ -524,6 +557,23 @@ fn fused_terrain_matches_a_per_block_walk_over_the_whole_volume() {
             assert_same(&fused, &expected);
         }
     }
+}
+
+/// The veins' densities are sampled over the rows where they can be positive, in
+/// some chunks none.
+#[test]
+fn fused_terrain_matches_a_per_block_walk_where_few_rows_hold_a_vein() {
+    let registry = registry();
+    let mut ores = Vec::new();
+    for seed in 0..12 {
+        let case = Case::new(seed * 64, "minecraft:plains", &registry);
+        let expected = case.per_block(rare_vein(i64::from(seed), false));
+        let fused = case.fused(&rare_vein(i64::from(seed), true), &mut None);
+        ores.push(count(&expected, ORE));
+        assert_same(&fused, &expected);
+    }
+    assert!(ores.contains(&0), "{ores:?}");
+    assert!(ores.iter().any(|&count| count > 0), "{ores:?}");
 }
 
 /// Rules whose floor depths read the surface depth and the secondary noise,
