@@ -886,7 +886,7 @@ impl StructureState {
         saved_piece_id(piece)?;
         PoolPiece::from_saved(&tag_json(piece), resources, bindings)
             .ok()
-            .map(Piece::Pool)
+            .map(Piece::from)
     }
     /// A saved piece, as `StructureStart.loadStaticStart` loads it: a jigsaw
     /// piece from `PoolPiece::from_saved`, a template piece from
@@ -1163,7 +1163,7 @@ impl StructureState {
             .position(|s| s.name == structure)
             .ok_or_else(|| format!("unknown structure {structure}"))?;
         let pieces = (pieces.iter())
-            .map(|p| PoolPiece::from_saved(p, &self.resources, &self.bindings).map(Piece::Pool))
+            .map(|p| PoolPiece::from_saved(p, &self.resources, &self.bindings).map(Piece::from))
             .collect::<Result<Vec<_>, _>>()
             .map_err(|e| format!("{structure} at {chunk:?}: {e}"))?;
         if pieces.is_empty() {
@@ -1662,7 +1662,7 @@ pub(super) fn read_saved_start(
         }
         PoolPiece::from_saved(&tag_json(piece), resources, bindings)
             .ok()
-            .map(Piece::Pool)
+            .map(Piece::from)
     };
     if matches!(&def.kind, StructureKind::Monument(_)) {
         // `OceanMonumentStructure.regeneratePiecesAfterLoad` throws the saved rooms away,
@@ -2234,7 +2234,7 @@ mod tests {
             dest_projection: Projection::Rigid,
         });
         let mut pieces = Vec::with_capacity(64);
-        pieces.push(Piece::Pool(PoolPiece {
+        pieces.push(Piece::from(PoolPiece {
             element: Arc::new(PoolElement::Feature {
                 feature: "test:tree".into(),
                 projection: Projection::Rigid,
@@ -2286,7 +2286,7 @@ mod tests {
             .into_iter()
             .enumerate()
             .map(|(i, rotation)| {
-                Piece::Pool(PoolPiece {
+                Piece::from(PoolPiece {
                     element: Arc::new(PoolElement::Feature {
                         feature: "test:tree".into(),
                         projection: Projection::TerrainMatching,
