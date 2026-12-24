@@ -1056,7 +1056,6 @@ fn filter_blocks(
     .unwrap_or(0) as usize;
     template.palettes()[palette]
         .blocks()
-        .iter()
         .filter(|b| {
             let name = resources
                 .registry

@@ -1048,6 +1048,9 @@ pub struct PlayerHealth {
     pub indicated_dir: Option<f32>,
     pub dead: bool,
     pub sync_velocity: bool,
+    /// A damage hook wrote the velocity since a server player's turn began (`apply_hit_writes`):
+    /// that write is what the turn travels with and tells the client.
+    pub velocity_written: bool,
     pub game_time: i64,
     pub tick_count: i32,
     /// A death-protection item (totem) is in either hand.
@@ -1112,6 +1115,7 @@ impl PlayerHealth {
             indicated_dir: None,
             dead: false,
             sync_velocity: false,
+            velocity_written: false,
             game_time: 0,
             tick_count: 0,
             totem_ready: false,
@@ -1180,6 +1184,12 @@ impl PlayerHealth {
     /// health starts the hurt animation; `damageCooldownTime` (20 on a drop,
     /// 10 on a gain) is what lets `Hud.extractPlayerHealth` blink the hearts.
     pub fn flash_health_change(&mut self, health: f32) {
+        self.flash_health_change_for(health, 10);
+    }
+    /// [`Self::flash_health_change`] with a drop's `hurtTime` and `hurtDuration` of
+    /// `hurt_time` ticks (`client_local_hurt`). At 0 or less no flash or tilt is left, as
+    /// for a player never hurt.
+    pub fn flash_health_change_for(&mut self, health: f32, hurt_time: i32) {
         let damage = self.health() - health;
         if damage <= 0.0 {
             if damage < 0.0 {
@@ -1188,7 +1198,10 @@ impl PlayerHealth {
         } else {
             self.hurt.last_hurt = damage;
             self.hurt.cooldown = 20;
-            self.animate_hurt();
+            let hurt_time = hurt_time.max(0);
+            self.hurt.hurt_duration = hurt_time;
+            self.hurt.hurt_time = hurt_time;
+            self.hurt_animation_time = hurt_time;
         }
     }
 }
@@ -1611,7 +1624,7 @@ impl PlayerMotion {
             self.wake_pending = true;
         }
         // The two halves of a hit may run on levels of their own: take each one's writes.
-        self.apply_hit_writes(level.take_hit_writes());
+        self.apply_hit_writes(level);
         Ok(result)
     }
     /// Whether `set_health(value, false)` would change nothing: the health already holds exactly `value`

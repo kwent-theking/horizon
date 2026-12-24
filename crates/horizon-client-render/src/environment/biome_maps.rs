@@ -1,18 +1,31 @@
 //! The biomes' attribute maps, once for every environment that has equal ones: each dimension
 //! reads the same biome files, and only packs make them differ.
-use horizon_core::shared_table::SharedTables;
 use horizon_world::environment_attributes::AttributeMap;
-use std::{collections::HashMap, sync::Arc};
+use std::{
+    collections::HashMap,
+    sync::{Arc, Mutex, PoisonError, Weak},
+};
 
 type BiomeMaps = HashMap<String, AttributeMap>;
-static MAPS: SharedTables<BiomeMaps> = SharedTables::new();
+/// The maps in use. This keeps none of them alive.
+static LIVE: Mutex<Vec<Weak<BiomeMaps>>> = Mutex::new(Vec::new());
 
+/// The maps in use that equal `maps`, else `maps` itself.
 pub(super) fn share(maps: BiomeMaps) -> Arc<BiomeMaps> {
-    MAPS.share(maps, |a, b| {
-        a.len() == b.len()
-            && a.iter()
-                .all(|(id, map)| b.get(id).is_some_and(|other| map.same_entries(other)))
-    })
+    let same = |kept: &Arc<BiomeMaps>| {
+        kept.len() == maps.len()
+            && kept
+                .iter()
+                .all(|(id, map)| maps.get(id).is_some_and(|other| map.same_entries(other)))
+    };
+    let mut live = LIVE.lock().unwrap_or_else(PoisonError::into_inner);
+    live.retain(|kept| kept.strong_count() > 0);
+    if let Some(kept) = live.iter().filter_map(Weak::upgrade).find(same) {
+        return kept;
+    }
+    let maps = Arc::new(maps);
+    live.push(Arc::downgrade(&maps));
+    maps
 }
 
 #[cfg(test)]

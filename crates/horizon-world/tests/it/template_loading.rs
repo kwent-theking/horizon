@@ -104,7 +104,7 @@ fn templates_read_numeric_fields_like_vanilla() {
         assert_eq!(template.size, [4, 6, 8]);
         let blocks = template.palettes()[0].blocks();
         assert_eq!(blocks.len(), 6);
-        for block in blocks.iter() {
+        for block in blocks {
             assert_eq!(block.pos, [-2, 1, -1]);
             assert_eq!(block.state, BlockStateId(1));
         }

@@ -30,24 +30,12 @@ use horizon_world::{
 use std::{io, path::Path, sync::Arc};
 
 pub fn load<'r>(root: &Path, registry: &'r BlockRegistry) -> Result<BlockCollisionRegistry<'r>> {
-    Ok(BlockCollisionRegistry::new(Arc::new(read(
-        root, registry,
-    )?))?)
-}
-/// [`load`], with the world generator's table where it has the same contents.
-pub fn load_shared(
-    root: &Path,
-    registry: &'static BlockRegistry,
-) -> Result<BlockCollisionRegistry<'static>> {
-    Ok(BlockCollisionRegistry::new(read(root, registry)?.shared())?)
-}
-fn read<'r>(root: &Path, registry: &'r BlockRegistry) -> Result<CachedCollisionRegistry<'r>> {
     let file = BlockTableFile::open(&root.join("cached-collision.nbt"), registry)?;
     let cached = CachedCollisionRegistry::from_table(file.table("collision")?)?;
     if !cached.has_canonical_identities() {
         return Err("scene collisions require canonical shape identities".into());
     }
-    Ok(cached)
+    Ok(BlockCollisionRegistry::new(Arc::new(cached))?)
 }
 
 /// What powder snow's and liquids' contextual collisions ask of the colliding
