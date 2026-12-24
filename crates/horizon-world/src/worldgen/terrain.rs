@@ -1,7 +1,8 @@
 //! Noise-stage chunk filling. Material rules, structures and chunk lifecycle are
 //! separate stages; this module does not produce a complete generated chunk.
-use super::aquifer::{
-    AquiferBlockStates, AquiferError, DisabledAquifer, FluidPicker, NoiseBasedAquifer,
+use super::{
+    aquifer::{AquiferBlockStates, AquiferError, DisabledAquifer, FluidPicker, NoiseBasedAquifer},
+    block_columns::BlockColumns,
 };
 use crate::{
     chunk::BlockSection,
@@ -946,6 +947,21 @@ impl<'r, B: TerrainBlockStates> TerrainChunk<'r, B> {
         }
         Ok(added)
     }
+    /// Writes the blocks collected in `columns` to this chunk, which holds only air until then.
+    pub(super) fn set_columns(&mut self, columns: &BlockColumns) -> Result<(), TerrainError> {
+        let blocks = &mut self.blocks;
+        let mut cells = [0; 4096];
+        for (index, section) in blocks.sections.iter_mut().enumerate() {
+            let Some(places) = columns.section(index, &mut cells) else {
+                continue;
+            };
+            section.set_cells(&cells, places, columns.states())?;
+            let properties = &blocks.properties;
+            blocks.non_air[index] =
+                section.count(|state| !properties.heightmap_state(state).is_air());
+        }
+        Ok(())
+    }
     pub fn update_heightmap(
         &mut self,
         kind: HeightmapType,
@@ -1359,7 +1375,7 @@ fn fill_noise_inner<B: TerrainBlockStates>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::worldgen::aquifer::FluidPicker;
+    use crate::worldgen::{aquifer::FluidPicker, block_columns::BlockWriter};
     use horizon_core::density::ConstantSampler;
     use horizon_core::nbt::Tag;
 
@@ -1420,6 +1436,26 @@ mod tests {
                     ("minecraft:stone", Tag::Int(2)),
                     ("minecraft:water", Tag::Int(3)),
                 ]),
+            ),
+        ]))
+        .unwrap()
+    }
+
+    /// Air, void air, and other blocks up to `states`.
+    fn numbered_registry(states: i32) -> BlockRegistry {
+        let name = |id| match id {
+            0 => "minecraft:air".to_owned(),
+            1 => "minecraft:void_air".to_owned(),
+            _ => format!("minecraft:b{id}"),
+        };
+        let state = |id| Tag::compound([("id", Tag::String(name(id).as_str().into()))]);
+        let default = |id| (name(id).as_str().into(), Tag::Int(id));
+        BlockRegistry::from_nbt(&Tag::compound([
+            ("DataVersion", Tag::Int(crate::DATA_VERSION)),
+            ("states", Tag::List((0..states).map(state).collect())),
+            (
+                "defaults",
+                Tag::Compound((0..states).map(default).collect()),
             ),
         ]))
         .unwrap()
@@ -1526,6 +1562,93 @@ mod tests {
         let stone = BlockStateId(2);
         let past_the_top = runs.replace_run([0, -17, 0], 2, stone, stone);
         assert!(past_the_top.is_err());
+    }
+
+    /// A chunk built through a `BlockWriter` holds the blocks and non-air counts single writes
+    /// leave: with sections of one state, of a few, and of more than 4-bit indices tell apart,
+    /// with more states than the columns have room for, and in a chunk that is not fresh.
+    #[test]
+    fn block_writer_matches_single_writes() {
+        let registry = numbered_registry(100);
+        let chunk = || TerrainChunk::new(ChunkPos::new(-3, 5), -64, 96, &registry, Properties);
+        let mut seed = 0x2545_f491_4f6c_dd1d_u64;
+        let mut next = move |bound: i32| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            ((seed >> 32) % bound as u64) as i32
+        };
+        let mut widths = Vec::new();
+        for (states, longest, fresh) in [
+            (3, 60, true),
+            (12, 20, true),
+            (60, 6, true),
+            (100, 6, true),
+            (12, 20, false),
+        ] {
+            let (mut written, mut single) = (chunk().unwrap(), chunk().unwrap());
+            let mut writer = BlockWriter::new(&mut written, fresh);
+            for column in 0..256 {
+                let [x, z] = [-48 + (column >> 4), 80 + (column & 15)];
+                let mut top = -20 + next(20);
+                while top >= -64 {
+                    // The lowest section holds one state, and no run reaches into it.
+                    let (state, floor) = match top {
+                        ..-48 => (2, -64),
+                        _ => (next(states), -48),
+                    };
+                    let state = BlockStateId(state as u32);
+                    let len = (1 + next(longest)).min(top - floor + 1);
+                    let rows = top - len + 1..=top;
+                    if fresh && state.0 > 1 {
+                        writer.fill(x, top, z, len, state).unwrap();
+                    } else {
+                        for y in rows.clone() {
+                            writer.set(x, y, z, state).unwrap();
+                        }
+                    }
+                    for y in rows {
+                        single.set_block_raw(x, y, z, state).unwrap();
+                    }
+                    top -= len;
+                }
+                // As the icebergs of a frozen ocean: over the blocks of a finished column.
+                for _ in 0..4 {
+                    let y = next(80) - 48;
+                    let section = single.section((y + 64) as usize / 16).unwrap();
+                    let old = section.state(local_index(x, y, z));
+                    // A chunk reads any air as its default in a section of nothing else.
+                    let read = [writer.block(x, y, z), old].map(|state| state.0.max(1));
+                    assert_eq!(read[0], read[1], "{states} states, {x} {y} {z}");
+                    let state = BlockStateId(next(states) as u32);
+                    writer.set(x, y, z, state).unwrap();
+                    single.set_block_raw(x, y, z, state).unwrap();
+                }
+            }
+            writer.finish().unwrap();
+            assert_eq!(written.blocks.non_air, single.blocks.non_air);
+            for index in 0..6 {
+                let (section, expected) = (
+                    written.section(index).unwrap(),
+                    single.section(index).unwrap(),
+                );
+                for i in 0..4096 {
+                    assert_eq!(
+                        section.state(i),
+                        expected.state(i),
+                        "{states} states, {index} {i}"
+                    );
+                }
+                widths.push(section.bits());
+            }
+        }
+        for bits in [0, 4, 6, 7] {
+            assert!(widths.contains(&bits), "{bits} bits");
+        }
+        let mut outside = chunk().unwrap();
+        let mut writer = BlockWriter::new(&mut outside, true);
+        assert!(writer.fill(0, -62, 0, 4, BlockStateId(2)).is_err());
+        assert!(writer.set(0, 32, 0, BlockStateId(2)).is_err());
     }
 
     /// `packed_section` holds the states `section_states` reads: in an untouched section, one

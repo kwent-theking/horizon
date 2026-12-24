@@ -13,6 +13,7 @@ pub mod biome_weather;
 pub mod blending;
 pub mod block_blob;
 pub mod block_column;
+mod block_columns;
 pub mod block_feature;
 pub mod block_pile;
 pub mod block_predicate;

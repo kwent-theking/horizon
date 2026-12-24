@@ -759,6 +759,22 @@ fn id_in(
     *last = id;
     Some(id)
 }
+/// Writes `slot` over the zeros in `slots` wherever `cells` holds `place`, and returns how often
+/// it does. Counts in bytes, for the compiler to work on many blocks at once.
+fn write_slot(cells: &[u8; 4096], place: u8, slot: u8, slots: &mut [u8; 4096]) -> u16 {
+    let mut count = 0;
+    let blocks = cells.as_chunks::<128>().0.iter();
+    for (cells, slots) in blocks.zip(slots.as_chunks_mut::<128>().0) {
+        let mut hits = 0u8;
+        for (&cell, out) in cells.iter().zip(slots) {
+            let hit = u8::from(cell == place);
+            hits += hit;
+            *out |= hit.wrapping_neg() & slot;
+        }
+        count += u16::from(hits);
+    }
+    count
+}
 #[cold]
 /// `CompoundTag.getIntOr(name, 0)`: the tag as Java's `Tag.asInt` reads it,
 /// which is any integer tag, or 0.
@@ -992,6 +1008,15 @@ impl<'r> BlockSection<'r> {
             .iter()
             .zip(&self.counts)
             .any(|(&state, &count)| count != 0 && predicate(state))
+    }
+    /// How many blocks have a state that `predicate` accepts.
+    pub(crate) fn count(&self, mut predicate: impl FnMut(BlockStateId) -> bool) -> u16 {
+        self.palette
+            .iter()
+            .zip(&self.counts)
+            .filter(|&(&state, &count)| count != 0 && predicate(state))
+            .map(|(_, count)| count)
+            .sum()
     }
     pub fn bits(&self) -> u8 {
         self.storage.as_ref().map_or(0, |s| s.bits())
@@ -1251,6 +1276,52 @@ impl<'r> BlockSection<'r> {
             self.storage = None;
         }
         Ok(added)
+    }
+    /// Replaces every block. `cells` holds the place in `states` of each one's state; `places`
+    /// lists all of these, in the order the palette gets the states.
+    pub(crate) fn set_cells(
+        &mut self,
+        cells: &[u8; 4096],
+        places: &[u8],
+        states: &[BlockStateId],
+    ) -> io::Result<()> {
+        let mut slots = [0; 4096];
+        let mut palette = Vec::with_capacity(places.len());
+        let mut counts = Vec::with_capacity(places.len());
+        let mut free = Vec::new();
+        for (slot, &place) in (0..).zip(places) {
+            let state = states[usize::from(place)];
+            if state.0 as usize >= self.registry.len() {
+                return Err(invalid("state ID outside registry"));
+            }
+            let count = write_slot(cells, place, slot, &mut slots);
+            if count == 0 {
+                free.push(u32::from(slot));
+            }
+            palette.push(state);
+            counts.push(count);
+        }
+        if let Some(only) = counts.iter().position(|&count| count == 4096) {
+            palette = vec![palette[only]];
+            counts = vec![4096];
+            free.clear();
+        }
+        let storage = match bits_for_palette(palette.len(), 4) {
+            0 => None,
+            4 => {
+                let mut words = [0; 256];
+                horizon_simd::nibble::pack_nibbles_from_u8_rows(&slots, 0, &mut words);
+                Some(PackedStorage::from_words(4, 4096, words.to_vec()))
+            }
+            bits => Some(PackedStorage::pack_from(bits, &slots.map(u32::from))),
+        };
+        let storage = storage.transpose().map_err(|e| invalid(e.to_string()))?;
+        self.storage = storage.map(Box::new);
+        self.palette = palette;
+        self.counts = counts;
+        self.last = 0;
+        self.free = (!free.is_empty()).then(|| Box::new(free));
+        Ok(())
     }
     pub fn compact(&mut self) -> io::Result<()> {
         let Some(storage) = &self.storage else {

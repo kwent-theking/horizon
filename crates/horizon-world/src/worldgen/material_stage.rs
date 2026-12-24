@@ -2,6 +2,7 @@
 use super::{
     DecodeError,
     anchor::WorldGenerationContext,
+    block_columns::{self, BlockWriter},
     carving::CarvingBlocks,
     material_condition::{
         BandRule, CompiledSurfaceRule, MaterialConditions, MaterialDensitySources, MaterialRule,
@@ -29,6 +30,7 @@ thread_local! {
 }
 
 pub(crate) fn release_scratch() {
+    block_columns::release_scratch();
     let _ = COLUMN_CACHE.try_with(|slot| {
         if let Ok(mut guard) = slot.try_borrow_mut() {
             *guard = ColumnCache::default();
@@ -838,8 +840,8 @@ thread_local! {
 /// column (`ChunkTerrainBuilder$1`): reads see the chunk, writes stop at the
 /// generation bounds and at carved cells, and fluid writes are marked for
 /// post-processing.
-struct FrozenColumn<'a, 'r, B: TerrainBlockStates, F: FnMut([i32; 3]) -> bool> {
-    chunk: &'a mut TerrainChunk<'r, B>,
+struct FrozenColumn<'a, 'c, 'r, B: TerrainBlockStates, F: FnMut([i32; 3]) -> bool> {
+    writer: &'a mut BlockWriter<'c, 'r, B>,
     x: i32,
     z: i32,
     lx: i32,
@@ -850,11 +852,11 @@ struct FrozenColumn<'a, 'r, B: TerrainBlockStates, F: FnMut([i32; 3]) -> bool> {
     filter: &'a mut F,
 }
 impl<B: TerrainBlockStates, F: FnMut([i32; 3]) -> bool> MaterialColumn
-    for FrozenColumn<'_, '_, B, F>
+    for FrozenColumn<'_, '_, '_, B, F>
 {
     type Error = SurfaceError;
     fn block(&mut self, y: i32) -> Result<BlockStateId, SurfaceError> {
-        Ok(self.chunk.block(self.x, y, self.z))
+        Ok(self.writer.block(self.x, y, self.z))
     }
     fn set_block(&mut self, y: i32, state: BlockStateId) -> Result<(), SurfaceError> {
         if y < self.gen_min_y || y > self.gen_max_y {
@@ -865,17 +867,17 @@ impl<B: TerrainBlockStates, F: FnMut([i32; 3]) -> bool> MaterialColumn
         if carved {
             return Ok(());
         }
-        self.chunk.set_block_raw(self.x, y, self.z, state)?;
-        if self.chunk.block_properties(state).has_fluid() {
-            self.chunk.mark_postprocessing(self.x, y, self.z);
+        self.writer.set(self.x, y, self.z, state)?;
+        if self.writer.chunk.block_properties(state).has_fluid() {
+            self.writer.chunk.mark_postprocessing(self.x, y, self.z);
         }
         Ok(())
     }
     fn is_air(&self, state: BlockStateId) -> bool {
-        self.chunk.block_properties(state).is_air()
+        self.writer.chunk.block_properties(state).is_air()
     }
     fn same_block(&self, left: BlockStateId, right: BlockStateId) -> bool {
-        self.chunk.same_block(left, right)
+        self.writer.chunk.same_block(left, right)
     }
     fn top_block_y(&mut self, min_y: i32, max_y: i32) -> Result<i32, SurfaceError> {
         for y in (min_y..=max_y).rev() {
@@ -1040,10 +1042,11 @@ where
             }
         }
         let check_extensions = extensions_possible(&worker);
-        // fill_solid_run counts replacements of the default air state. On
-        // existing terrain (including other air states), keep raw writes.
+        // A run may only replace the default air state. On existing terrain
+        // (including other air states), keep single writes.
         let fresh = (0..chunk.height() as usize / 16)
             .all(|i| chunk.section(i).and_then(|s| s.uniform_state()) == Some(air));
+        let mut writer = BlockWriter::new(chunk, fresh);
         let mut cells = vec![NoiseCellView::Air; sy];
         // Read only for fluid cells, and written with each of them.
         let mut fluid_updates = vec![false; sy];
@@ -1115,7 +1118,7 @@ where
                     if biome.as_deref() == Some("minecraft:eroded_badlands") {
                         top_index = {
                             let is_water =
-                                |state: BlockStateId| chunk.same_block(state, water_block);
+                                |state: BlockStateId| writer.chunk.same_block(state, water_block);
                             extensions.eroded_badlands_column(
                                 &mut cells, by0, top_index, bx, bz, &is_water,
                             )
@@ -1165,27 +1168,27 @@ where
                                 // fluid only needs its blocks and update marks.
                                 if fresh
                                     && column_runs.is_empty()
-                                    && !chunk.block_properties(state).is_air()
+                                    && !writer.chunk.block_properties(state).is_air()
                                 {
                                     let low = cells[..iu]
                                         .iter()
                                         .rposition(|&cell| cell != NoiseCellView::Fluid(state))
                                         .map_or(0, |below| below + 1);
                                     let len = (iu - low + 1) as i32;
-                                    chunk.fill_solid_run(bx, y, bz, len, state)?;
+                                    writer.fill(bx, y, bz, len, state)?;
                                     for marked in (low..=iu).rev() {
                                         if fluid_updates[marked] {
                                             let y = by0.wrapping_add(marked as i32);
-                                            chunk.mark_postprocessing(bx, y, bz);
+                                            writer.chunk.mark_postprocessing(bx, y, bz);
                                         }
                                     }
                                     next = low as i32 - 1;
                                     continue;
                                 }
                                 if in_bounds {
-                                    chunk.set_block_raw(bx, y, bz, state)?;
+                                    writer.set(bx, y, bz, state)?;
                                     if fluid_updates[iu] {
-                                        chunk.mark_postprocessing(bx, y, bz);
+                                        writer.chunk.mark_postprocessing(bx, y, bz);
                                     }
                                 }
                                 found_surface &= carved_at(y, &mut filter);
@@ -1260,7 +1263,7 @@ where
                                                 .chain(fill.gradient.map(|(_, block)| block))
                                             {
                                                 blocks.is_uncarvable(state)?;
-                                                let props = chunk.block_properties(state);
+                                                let props = writer.chunk.block_properties(state);
                                                 opaque &= !props.is_air() && !props.has_fluid();
                                             }
                                             if opaque {
@@ -1270,9 +1273,7 @@ where
                                                     top,
                                                     len,
                                                     |y, len, state| {
-                                                        chunk
-                                                            .fill_solid_run(bx, y, bz, len, state)
-                                                            .map(drop)
+                                                        writer.fill(bx, y, bz, len, state)
                                                     },
                                                 )?;
                                                 let more = len - 1;
@@ -1314,9 +1315,9 @@ where
                                         }
                                         Some(state) => {
                                             found_surface |= above == 1;
-                                            chunk.set_block_raw(bx, y, bz, state)?;
+                                            writer.set(bx, y, bz, state)?;
                                             if aquifer.should_schedule_fluid_update() {
-                                                chunk.mark_postprocessing(bx, y, bz);
+                                                writer.chunk.mark_postprocessing(bx, y, bz);
                                             }
                                             continue;
                                         }
@@ -1336,9 +1337,9 @@ where
                                     found_surface = false;
                                 }
                                 if let Some(state) = rule_result {
-                                    chunk.set_block_raw(bx, y, bz, state)?;
-                                    if chunk.block_properties(state).has_fluid() {
-                                        chunk.mark_postprocessing(bx, y, bz);
+                                    writer.set(bx, y, bz, state)?;
+                                    if writer.chunk.block_properties(state).has_fluid() {
+                                        writer.chunk.mark_postprocessing(bx, y, bz);
                                     }
                                 }
                             }
@@ -1352,7 +1353,7 @@ where
                     {
                         let minimum = worker.minimum_surface_level()?;
                         let mut column = FrozenColumn {
-                            chunk,
+                            writer: &mut writer,
                             x: bx,
                             z: bz,
                             lx: xi as i32,
@@ -1376,6 +1377,7 @@ where
                     }
                 }
             }
+            writer.finish()?;
             Ok(())
         })();
         worker.finish_shared_surface(shared, variants, cached_slot);
