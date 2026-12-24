@@ -1628,7 +1628,18 @@ where
             }
         }
         context.set_lattice(lattice);
-        context.share_corners(self.shared_corners.clone());
+        let share = {
+            static KNOB: std::sync::OnceLock<i32> = std::sync::OnceLock::new();
+            *KNOB.get_or_init(|| {
+                std::env::var("HORIZON_TEST_CORNERS")
+                    .ok()
+                    .and_then(|value| value.parse().ok())
+                    .unwrap_or(1)
+            })
+        };
+        if share != 0 {
+            context.share_corners(self.shared_corners.clone());
+        }
         let mut block_entities = Vec::new();
         let generation = self.generation();
         // The surface rule, compiled by this worker's first chunk.

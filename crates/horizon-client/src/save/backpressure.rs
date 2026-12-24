@@ -11,8 +11,17 @@ impl SaveDir {
         biomes: &Arc<Biomes>,
     ) -> Result<Arc<Encoding>> {
         biomes.ensure_saveable()?;
-        if !chunks.is_empty() && self.active_chunk_writes() >= MAX_ASYNC_CHUNK_WRITES {
-            self.wait_for_chunk_writes_below(MAX_ASYNC_CHUNK_WRITES)?;
+        let most = {
+            static KNOB: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+            *KNOB.get_or_init(|| {
+                std::env::var("HORIZON_TEST_WRITES")
+                    .ok()
+                    .and_then(|value| value.parse().ok())
+                    .unwrap_or(MAX_ASYNC_CHUNK_WRITES)
+            })
+        };
+        if !chunks.is_empty() && self.active_chunk_writes() >= most {
+            self.wait_for_chunk_writes_below(most)?;
         }
         Ok(Arc::new(Encoding {
             registry,

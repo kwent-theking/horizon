@@ -133,7 +133,16 @@ impl Pregen {
     pub fn band(&self) -> Option<Band> {
         let &(x0, x1) = self.strips.get(self.strip)?;
         let (_, last) = self.rows()?;
-        let rows = (BAND_CHUNKS + (x1 - x0)) / (x1 - x0 + 1);
+        let band_chunks = {
+            static KNOB: std::sync::OnceLock<i32> = std::sync::OnceLock::new();
+            *KNOB.get_or_init(|| {
+                std::env::var("HORIZON_TEST_BAND")
+                    .ok()
+                    .and_then(|value| value.parse().ok())
+                    .unwrap_or(BAND_CHUNKS)
+            })
+        };
+        let rows = (band_chunks + (x1 - x0)) / (x1 - x0 + 1);
         Some(Band {
             x0,
             x1,

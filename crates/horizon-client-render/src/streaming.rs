@@ -5269,9 +5269,21 @@ impl Band {
     /// The band's chunks go after the players' (lower runs first), row by
     /// row, as the task wants them lit.
     fn priority(&self, x: i32, z: i32) -> i64 {
-        AFTER_PLAYERS
-            + (i64::from(z - self.z0 + 8).max(0) << 20)
-            + i64::from(x - self.x0 + 8).max(0)
+        let pairs = {
+            static KNOB: std::sync::OnceLock<i64> = std::sync::OnceLock::new();
+            *KNOB.get_or_init(|| {
+                std::env::var("HORIZON_TEST_PAIRS")
+                    .ok()
+                    .and_then(|value| value.parse().ok())
+                    .unwrap_or(0)
+            })
+        };
+        let x = i64::from(x - self.x0 + 8).max(0);
+        let x = match pairs {
+            0 => x,
+            _ => x & !31 | (x & 1) << 4 | (x & 31) >> 1,
+        };
+        AFTER_PLAYERS + (i64::from(z - self.z0 + 8).max(0) << 20) + x
     }
 }
 
