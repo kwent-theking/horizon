@@ -39,7 +39,7 @@ ChunkAccess.setBlockEntityNbt	port	crates/horizon-world/src/worldgen/generator_d
 ChunkAccess.findBlockLightSources	port	crates/horizon-client-render/src/light.rs::light_chunk	light emitters are seeded from the palette in one pass over the region
 ChunkAccess.findBlocks	inline	crates/horizon-client-render/src/light.rs::light_chunk	gap: minor: only the light-emitter predicate; no generic predicate and consumer
 ChunkAccess.collectBiomesInPalette	port	crates/horizon-world/src/worldgen/biome_chunk.rs::BiomeRegion::present_in_chunk	one chunk at a time, sorted; the caller gathers the region
-ChunkAccess.carverBiome	port	crates/horizon-world/src/worldgen/generator.rs::Pipeline::carver_biome	-
+ChunkAccess.carverBiome	port	crates/horizon-world/src/worldgen/generator.rs::Pipeline::carver_origin	-
 ChunkAccess.fillBiomesFromNoise	port	crates/horizon-world/src/worldgen/biome_chunk.rs::BiomeChunk::fill	-
 ChunkAccess.getOrCreateOffsetList	inline	crates/horizon-world/src/worldgen/terrain.rs::TerrainChunk::mark_postprocessing	lists exist for every section up front
 ChunkGenerator.createBiomes	skip:java	-	async wrapper around doCreateBiomes (CompletableFuture)

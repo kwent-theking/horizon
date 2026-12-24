@@ -32,7 +32,7 @@ NoiseBasedChunkGenerator.iterateNoiseColumn	port	crates/horizon-world/src/worldg
 NoiseBasedChunkGenerator.buildSurface	port	crates/horizon-world/src/worldgen/material_stage.rs::build_surface
 NoiseBasedChunkGenerator.generateCarvers	port	crates/horizon-world/src/worldgen/carver/generation.rs::generate_carving_mask	the mask is applied by apply_carving_mask; no old-chunk filter
 NoiseBasedChunkGenerator.applyCarvingMask	port	crates/horizon-world/src/worldgen/carving.rs::apply_carving_mask
-NoiseBasedChunkGenerator.getBiomeGenerationSettingsForCarver	port	crates/horizon-world/src/worldgen/generator.rs::Pipeline::carver_biome	biome at the source chunk's minimum quart, then its carvers
+NoiseBasedChunkGenerator.getBiomeGenerationSettingsForCarver	port	crates/horizon-world/src/worldgen/generator.rs::Pipeline::carver_origin	biome at the source chunk's minimum quart, then its carvers
 NoiseBasedChunkGenerator.buildTerrain	port	crates/horizon-world/src/worldgen/generator.rs::Pipeline::generate_with_context	fill, surface, carvers in order
 NoiseBasedChunkGenerator.doFill	port	crates/horizon-world/src/worldgen/terrain.rs::fill_noise
 NoiseBasedChunkGenerator.debugPreliminarySurfaceLevel	skip:debug		DEBUG_AQUIFERS slime and honey markers
