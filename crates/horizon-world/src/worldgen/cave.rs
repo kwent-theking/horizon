@@ -634,14 +634,21 @@ impl GeodeFeature {
             .default_state("minecraft:air")
             .ok_or(FeatureExecutionError::InvalidState)?;
         let (lo, hi) = (self.min_gen_offset, self.max_gen_offset);
+        // The noise is most of a geode's work: a row of X at a time.
+        let xs: Vec<f64> = (lo..=hi)
+            .map(|dx| f64::from(origin[0].wrapping_add(dx)))
+            .collect();
+        let (mut ys, mut zs) = (vec![0.0; xs.len()], vec![0.0; xs.len()]);
+        let mut noises = vec![0.0_f32; xs.len()];
         // BlockPos.betweenClosed iterates x fastest, then y, then z.
         for dz in lo..=hi {
+            zs.fill(f64::from(origin[2].wrapping_add(dz)));
             for dy in lo..=hi {
-                for dx in lo..=hi {
+                ys.fill(f64::from(origin[1].wrapping_add(dy)));
+                noise.sample_points(&xs, &ys, &zs, &mut noises);
+                for (dx, &value) in (lo..=hi).zip(&noises) {
                     let p = tb::offset(origin, dx, dy, dz);
-                    let noise_offset =
-                        f64::from(noise.get3(f64::from(p[0]), f64::from(p[1]), f64::from(p[2])))
-                            * self.noise_multiplier;
+                    let noise_offset = f64::from(value) * self.noise_multiplier;
                     let mut shell = 0.0;
                     for (point, offset) in &points {
                         shell +=
