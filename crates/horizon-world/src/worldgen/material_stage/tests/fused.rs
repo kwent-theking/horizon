@@ -152,14 +152,33 @@ struct Columns {
 }
 impl Columns {
     fn new(salt: u32, biome: &'static str) -> Self {
-        let id = u32::from(biome == "minecraft:eroded_badlands");
+        let possible = match biome {
+            PATCHES => 0b1101,
+            "minecraft:eroded_badlands" => 0b10,
+            _ => 0b1,
+        };
         Self {
             salt,
             biome,
-            possible: [1 << id],
+            possible: [possible],
+        }
+    }
+    /// The biome of a block of `PATCHES`, and how far below it that cell is one
+    /// biome: most cells are, some differ by block and some cannot tell.
+    fn patch(&self, p: BlockPos) -> (u32, Option<i32>) {
+        let below = p.y.wrapping_sub(2) & 3;
+        let cell = [p.x >> 2, p.y - below, p.z >> 2];
+        let kind = hash(self.salt + 2, cell);
+        let id = |at| [0, 2, 3][((hash(self.salt + 3, at) + 1.0) * 1.5) as usize];
+        if kind < -0.6 {
+            (id([p.x, p.y, p.z]), Some(0))
+        } else {
+            (id(cell), (kind < 0.8).then_some(below))
         }
     }
 }
+/// `Columns` whose biome changes along a column.
+const PATCHES: &str = "patches";
 impl MaterialSurfaceQueries for Columns {
     fn possible_biome_ids(&self) -> Option<&[u64]> {
         Some(&self.possible)
@@ -168,11 +187,20 @@ impl MaterialSurfaceQueries for Columns {
         Some(match name {
             "minecraft:plains" => Some(0),
             "minecraft:eroded_badlands" => Some(1),
+            "minecraft:desert" => Some(2),
+            "minecraft:swamp" => Some(3),
             _ => None,
         })
     }
     fn biome(&mut self, _: BlockPos) -> Result<Option<Arc<str>>, MaterialRuleError> {
         Ok(Some(Arc::from(self.biome)))
+    }
+    fn biome_id(&mut self, p: BlockPos) -> Result<Option<u32>, MaterialRuleError> {
+        Ok(Some(self.patch(p).0))
+    }
+    fn biome_run(&mut self, p: BlockPos) -> Option<(u32, i32)> {
+        let (id, below) = self.patch(p);
+        Some((id, p.y - below?))
     }
     fn surface_depth(&mut self, x: i32, z: i32) -> i32 {
         (6.0 * hash(self.salt, [x, 0, z])) as i32
@@ -529,6 +557,57 @@ fn fused_terrain_matches_a_per_block_walk_around_the_end_of_floor_depths() {
         let mut shared = None;
         for seed in 0..4 {
             let case = Case::new(seed * 64, "minecraft:plains", &registry);
+            let expected = case.per_block(rule.clone());
+            for state in [GRASS, DIRT, MYCELIUM] {
+                assert_ne!(count(&expected, state), 0, "{seed} {state:?}");
+            }
+            assert_same(&case.fused(&rule, &mut shared), &expected);
+        }
+    }
+}
+
+/// Rules that ask for the block's biome within the surface, under a gradient and
+/// for the last block, over columns whose biome changes every few blocks.
+#[test]
+fn fused_terrain_matches_a_per_block_walk_where_the_biome_changes_along_a_column() {
+    let biome = |name: &str| MaterialCondition::Biome(vec![name.into()]);
+    let not = |condition| MaterialCondition::Not(Box::new(condition));
+    let water = MaterialCondition::Water {
+        offset: 0,
+        surface_depth_multiplier: 0,
+        add_stone_depth: false,
+    };
+    let surface = MaterialRule::Sequence(vec![
+        condition(
+            biome("minecraft:desert"),
+            condition(stone_depth(0, true, 6), MaterialRule::Block(MYCELIUM)),
+        ),
+        condition(
+            stone_depth(0, false, 0),
+            condition(
+                not(biome("minecraft:swamp")),
+                condition(water, MaterialRule::Block(GRASS)),
+            ),
+        ),
+        condition(stone_depth(0, true, 0), MaterialRule::Block(DIRT)),
+    ]);
+    let with_surface = MaterialRule::Sequence(vec![
+        condition(
+            gradient("minecraft:floor", -64, -59),
+            MaterialRule::Block(ORE),
+        ),
+        condition(MaterialCondition::AbovePreliminarySurface, surface.clone()),
+        condition(
+            biome("minecraft:swamp"),
+            condition(gradient("minecraft:deep", 0, 8), MaterialRule::Block(DIRT)),
+        ),
+        condition(not(biome("minecraft:plains")), MaterialRule::Block(STONE)),
+    ]);
+    let registry = registry();
+    for rule in [with_surface, surface] {
+        let mut shared = None;
+        for seed in 0..4 {
+            let case = Case::new(seed * 64, PATCHES, &registry);
             let expected = case.per_block(rule.clone());
             for state in [GRASS, DIRT, MYCELIUM] {
                 assert_ne!(count(&expected, state), 0, "{seed} {state:?}");

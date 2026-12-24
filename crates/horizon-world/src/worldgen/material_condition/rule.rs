@@ -289,6 +289,14 @@ impl<R: RandomSource> CompiledRule<R> {
             }),
         }
     }
+    /// Whether some condition of it is decided by knowing the block's biome.
+    fn asks_biome(&self) -> bool {
+        match self {
+            Self::Condition { condition, rule } => condition.asks_biome() || rule.asks_biome(),
+            Self::Sequence(children) => children.iter().any(Self::asks_biome),
+            Self::Empty | Self::Block(_) | Self::OreVein { .. } | Self::Bandlands => false,
+        }
+    }
     /// The first y of each band in which this rule specialises differently
     /// from the band below, unordered, whether the preliminary surface is
     /// asked for, and the distinct floor `StoneDepth` ranges.
@@ -523,16 +531,21 @@ impl MaterialRule {
 /// most blocks of a column, deep stone, then evaluate only the few rules that
 /// can apply there. Above the preliminary surface each band has one more
 /// variant for blocks deeper into their solid run than every floor `StoneDepth`
-/// condition reaches. Each variant is made when first asked for.
+/// condition reaches. A variant that still asks for the block's biome has one
+/// more for each biome met (`MaterialSurfaceQueries::biome_run`), without those
+/// questions. Each variant is made when first asked for.
 pub struct SurfaceVariants {
     /// The rule the variants specialise.
     base: usize,
     /// The first y of each band after the first, ascending.
     starts: Box<[i32]>,
     /// Per band (two per band, below then above the surface, when
-    /// `surface`): the variant once made, `Some(None)` when it gives no block.
-    /// With `floors`, one more per band follows, below all of them.
-    rules: Box<[Option<Option<BandRule>>]>,
+    /// `surface`): the variant once made. With `floors`, one more per band
+    /// follows, below all of them. The last is `base` itself.
+    rules: Box<[Option<Variant>]>,
+    /// For each biome met: `rules` where every block has that biome,
+    /// `Some(None)` when that gives no block.
+    biomes: Vec<(u32, Box<[Option<Option<BandRule>>]>)>,
     /// The rule's floor `StoneDepth` ranges, those that read the secondary
     /// surface noise last.
     floors: Box<[DepthRange]>,
@@ -542,6 +555,14 @@ pub struct SurfaceVariants {
     /// (AST nodes plus owned biome-mask / biome-name storage).
     retained_units: usize,
     pub surface: bool,
+}
+/// One of a `SurfaceVariants`' rules.
+#[derive(Clone, Copy)]
+struct Variant {
+    /// `None` when it gives no block.
+    rule: Option<BandRule>,
+    /// `CompiledRule::asks_biome`.
+    asks_biome: bool,
 }
 /// One band's specialised rule, as `build_surface_shared` applies it.
 #[derive(Clone, Copy, Debug)]
@@ -590,9 +611,15 @@ impl SurfaceVariants {
         floors.sort_by_key(|range| range.secondary_depth_range != 0);
         let starts = starts.into_boxed_slice();
         let sides = if surface { 2 } else { 1 } + usize::from(!floors.is_empty());
+        let mut rules = vec![None; (starts.len() + 1) * sides];
+        rules.push(Some(Variant {
+            rule: Some(BandRule::Rule(base)),
+            asks_biome: rule.asks_biome(),
+        }));
         Self {
             base,
-            rules: vec![None; (starts.len() + 1) * sides].into_boxed_slice(),
+            rules: rules.into_boxed_slice(),
+            biomes: Vec::new(),
             floors: floors.into_boxed_slice(),
             fills: Vec::new(),
             starts,
@@ -606,7 +633,7 @@ impl SurfaceVariants {
     fn retained_cost(&self, key_words: usize) -> usize {
         self.retained_units
             .saturating_add(self.starts.len())
-            .saturating_add(self.rules.len())
+            .saturating_add(self.rules.len() * (1 + self.biomes.len()))
             .saturating_add(self.floors.len())
             .saturating_add(self.fills.len())
             .saturating_add(key_words)
@@ -654,29 +681,59 @@ where
         band: usize,
         above: bool,
     ) -> Option<BandRule> {
-        let slot = if variants.surface {
+        self.band_variant(variants, band, above, false).1.rule
+    }
+    /// `surface_variant`, or with `below_floors` the band's variant below every
+    /// floor range (`Self::below_floors`), and its slot in `variants.rules`.
+    #[inline]
+    fn band_variant(
+        &mut self,
+        variants: &mut SurfaceVariants,
+        band: usize,
+        above: bool,
+        below_floors: bool,
+    ) -> (usize, Variant) {
+        let slot = if below_floors {
+            let sides = if variants.surface { 2 } else { 1 };
+            (variants.starts.len() + 1) * sides + band
+        } else if variants.surface {
             band * 2 + usize::from(above)
         } else {
             band
         };
-        if let Some(rule) = variants.rules[slot] {
-            return rule;
-        }
-        self.make_surface_variant(variants, band, above, false, slot)
+        let variant = match variants.rules[slot] {
+            Some(variant) => variant,
+            None => self.make_surface_variant(variants, band, above, below_floors, slot),
+        };
+        (slot, variant)
     }
-    /// The variant for `band` below every floor range (`below_floors`), above
-    /// the preliminary surface where the rule asks for it.
-    fn below_floors_variant(
+    /// `rule`, the variant of `slot`, where every block has `biome`.
+    fn biome_variant(
         &mut self,
         variants: &mut SurfaceVariants,
-        band: usize,
+        slot: usize,
+        rule: BandRule,
+        biome: u32,
     ) -> Option<BandRule> {
-        let sides = if variants.surface { 2 } else { 1 };
-        let slot = (variants.starts.len() + 1) * sides + band;
-        if let Some(rule) = variants.rules[slot] {
+        let known = variants.biomes.iter().position(|(id, _)| *id == biome);
+        let known = known.unwrap_or_else(|| {
+            let rules = vec![None; variants.rules.len()].into_boxed_slice();
+            variants.biomes.push((biome, rules));
+            variants.biomes.len() - 1
+        });
+        if let Some(rule) = variants.biomes[known].1[slot] {
             return rule;
         }
-        self.make_surface_variant(variants, band, true, true, slot)
+        let rule = self.rules[rule.rule()].specialize(Facts {
+            low: i32::MIN,
+            high: i32::MAX,
+            above_surface: None,
+            below_floors: false,
+            biome: Some(biome),
+        });
+        let rule = self.keep_variant(variants, rule);
+        variants.biomes[known].1[slot] = Some(rule);
+        rule
     }
     /// Whether the rule has floor `StoneDepth` conditions and none of them
     /// holds `stone_above` blocks into a solid run of the current column. Then
@@ -696,33 +753,43 @@ where
         above: bool,
         below_floors: bool,
         slot: usize,
-    ) -> Option<BandRule> {
+    ) -> Variant {
         let [low, high] = variants.band_bounds(band);
         let facts = Facts {
             low,
             high,
             above_surface: variants.surface.then_some(above),
             below_floors,
+            biome: None,
         };
-        let rule = match self.rules[variants.base].specialize(facts) {
-            CompiledRule::Empty => None,
-            rule => {
-                variants.retained_units =
-                    variants.retained_units.saturating_add(rule.retained_cost());
-                let index = self.rules.len();
-                let fill = rule.fill().map(|fill| {
-                    variants.fills.push(fill);
-                    variants.fills.len() - 1
-                });
-                self.rules.push(rule);
-                Some(match fill {
-                    Some(fill) => BandRule::Fill(index, fill),
-                    None => BandRule::Rule(index),
-                })
-            }
+        let rule = self.rules[variants.base].specialize(facts);
+        let variant = Variant {
+            asks_biome: rule.asks_biome(),
+            rule: self.keep_variant(variants, rule),
         };
-        variants.rules[slot] = Some(rule);
-        rule
+        variants.rules[slot] = Some(variant);
+        variant
+    }
+    /// Adds a variant's rule to this worker's, unless it gives no block.
+    fn keep_variant(
+        &mut self,
+        variants: &mut SurfaceVariants,
+        rule: CompiledRule<R>,
+    ) -> Option<BandRule> {
+        if matches!(rule, CompiledRule::Empty) {
+            return None;
+        }
+        variants.retained_units = variants.retained_units.saturating_add(rule.retained_cost());
+        let index = self.rules.len();
+        let fill = rule.fill().map(|fill| {
+            variants.fills.push(fill);
+            variants.fills.len() - 1
+        });
+        self.rules.push(rule);
+        Some(match fill {
+            Some(fill) => BandRule::Fill(index, fill),
+            None => BandRule::Rule(index),
+        })
     }
     /// A descending column can use this rule down to the returned inclusive
     /// Y. Keep the general rule until it actually asks for the preliminary
@@ -735,21 +802,29 @@ where
         y: i32,
         below_floors: bool,
     ) -> (i32, Option<BandRule>) {
-        if variants.surface && self.context.minimum_revision != self.context.column_revision {
-            return (y, Some(BandRule::Rule(variants.base)));
+        let (low, slot, variant) =
+            if variants.surface && self.context.minimum_revision != self.context.column_revision {
+                let base = variants.rules.len() - 1;
+                (y, base, variants.rules[base].expect("made with the bands"))
+            } else {
+                let band = variants.band(y);
+                let mut low = variants.band_bounds(band)[0];
+                let above = variants.surface && y >= self.context.minimum;
+                if above {
+                    low = low.max(self.context.minimum);
+                }
+                let below_floors = below_floors && (above || !variants.surface);
+                let (slot, variant) = self.band_variant(variants, band, above, below_floors);
+                (low, slot, variant)
+            };
+        if let (Some(rule), true) = (variant.rule, variant.asks_biome) {
+            let position = BlockPos::new(self.context.position.x, y, self.context.position.z);
+            if let Some((biome, from)) = self.context.surface.biome_run(position) {
+                let rule = self.biome_variant(variants, slot, rule, biome);
+                return (low.max(from), rule);
+            }
         }
-        let band = variants.band(y);
-        let mut low = variants.band_bounds(band)[0];
-        let above = variants.surface && y >= self.context.minimum;
-        if above {
-            low = low.max(self.context.minimum);
-        }
-        let rule = if below_floors && (above || !variants.surface) {
-            self.below_floors_variant(variants, band)
-        } else {
-            self.surface_variant(variants, band, above)
-        };
-        (low, rule)
+        (low, variant.rule)
     }
     /// Whether every ore vein of `fill` places nothing at `position`: each
     /// begins with a density test, and a density that is not positive returns

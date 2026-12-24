@@ -2304,6 +2304,16 @@ impl UniformSurfaceBiomes {
             SurfaceCell::Unknown | SurfaceCell::Lookup => None,
         }
     }
+    /// `get`, and the lowest y down to which the column has the same biome: the
+    /// end of a uniform cell, or the block itself.
+    fn run(&mut self, region: &impl BiomeGrid, p: BlockPos) -> Option<(BiomeId, i32)> {
+        let id = self.get(region, p)?;
+        let below = match self.last.1 {
+            SurfaceCell::Uniform(_) => p.y.wrapping_sub(2) & 3,
+            _ => 0,
+        };
+        Some((id, p.y.wrapping_sub(below)))
+    }
     fn cell(&mut self, region: &impl BiomeGrid, base: [i32; 3]) -> SurfaceCell {
         let d: [i32; 3] = std::array::from_fn(|i| base[i].wrapping_sub(self.origin[i]));
         if !(0..5).contains(&d[0]) || !(0..self.height).contains(&d[1]) || !(0..5).contains(&d[2]) {
@@ -2413,6 +2423,13 @@ impl<R: RandomSource> MaterialSurfaceQueries for SurfaceQueries<'_, '_, R> {
         Ok(self
             .biome_id(p)?
             .map(|id| self.pipeline.data.biome_names[id as usize].clone()))
+    }
+    fn biome_run(&mut self, p: BlockPos) -> Option<(u32, i32)> {
+        let Biomes::Region(region) = &self.biome else {
+            return None;
+        };
+        let (id, low) = self.uniform_biomes.as_deref_mut()?.run(*region, p)?;
+        Some((id.0, low))
     }
     fn biome_index(&self, name: &str) -> Option<Option<u32>> {
         Some(self.pipeline.data.biome_id(name).map(|id| id.0))
@@ -4937,6 +4954,14 @@ mod tests {
                                 let p = BlockPos::new(pos.x * 16 + x, y, pos.z * 16 + z);
                                 let shortcut = cache.get(&region, p);
                                 hits += usize::from(shortcut.is_some());
+                                let run = cache.run(&region, p);
+                                assert_eq!(run.map(|(id, _)| id), shortcut);
+                                if let Some((id, low)) = run {
+                                    for y in low..=y {
+                                        let p = BlockPos::new(p.x, y, p.z);
+                                        assert_eq!(region.biome(p).copied(), Ok(id));
+                                    }
+                                }
                                 let actual = shortcut.map_or_else(|| region.biome(p).copied(), Ok);
                                 assert_eq!(actual, region.biome(p).copied());
                             }

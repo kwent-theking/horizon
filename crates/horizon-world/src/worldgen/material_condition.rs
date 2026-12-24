@@ -87,6 +87,12 @@ pub trait MaterialSurfaceQueries {
     fn biome_id(&mut self, _position: BlockPos) -> Result<Option<u32>, MaterialRuleError> {
         Err(MaterialRuleError::MissingBiomeProvider)
     }
+    /// What `biome_id` gives for the block at `position`, and the lowest y
+    /// down to which it gives the same in that column. `None` where only
+    /// `biome_id` itself can tell.
+    fn biome_run(&mut self, _position: BlockPos) -> Option<(u32, i32)> {
+        None
+    }
     /// `Some` when `biome_id` answers: the index of the biome `name` (`None`
     /// inside when no biome has that name).
     fn biome_index(&self, _name: &str) -> Option<Option<u32>> {
@@ -156,6 +162,9 @@ impl<T: MaterialSurfaceQueries + ?Sized> MaterialSurfaceQueries for &mut T {
     }
     fn biome_id(&mut self, position: BlockPos) -> Result<Option<u32>, MaterialRuleError> {
         (**self).biome_id(position)
+    }
+    fn biome_run(&mut self, position: BlockPos) -> Option<(u32, i32)> {
+        (**self).biome_run(position)
     }
     fn biome_index(&self, name: &str) -> Option<Option<u32>> {
         (**self).biome_index(name)
@@ -422,6 +431,13 @@ pub struct Facts {
     pub high: i32,
     pub above_surface: Option<bool>,
     pub below_floors: bool,
+    /// The biome of every one of them, when it is known to be one.
+    pub biome: Option<u32>,
+}
+/// Whether a biome bitset holds `id`.
+fn has_biome(bits: &[u64], id: u32) -> bool {
+    bits.get(id as usize / 64)
+        .is_some_and(|word| word >> (id % 64) & 1 == 1)
 }
 impl<R: RandomSource> Clone for Kind<R>
 where
@@ -524,6 +540,7 @@ impl<R: RandomSource> Compiled<R> {
     fn decided(&self, facts: Facts) -> Option<bool> {
         match &self.kind {
             Kind::Constant(value) => Some(*value),
+            Kind::BiomeIds(bits) => facts.biome.map(|id| has_biome(bits, id)),
             Kind::Simple(MaterialCondition::AbovePreliminarySurface) => facts.above_surface,
             Kind::Simple(MaterialCondition::StoneDepth { ceiling: false, .. })
                 if facts.below_floors =>
@@ -541,6 +558,14 @@ impl<R: RandomSource> Compiled<R> {
             }
             Kind::Not(child) => child.decided(facts).map(|value| !value),
             _ => None,
+        }
+    }
+    /// Whether knowing the block's biome (`Facts::biome`) decides it.
+    fn asks_biome(&self) -> bool {
+        match &self.kind {
+            Kind::BiomeIds(_) => true,
+            Kind::Not(child) => child.asks_biome(),
+            _ => false,
         }
     }
     /// The first y of each band its vertical gradients decide differently
@@ -773,11 +798,10 @@ impl<R: RandomSource> Compiled<R> {
                     .ok_or(MaterialRuleError::MissingBiome)?
                     .as_ref(),
             ),
-            Kind::BiomeIds(bits) => {
-                let id = context.biome_id()?.ok_or(MaterialRuleError::MissingBiome)?;
-                bits.get(id as usize / 64)
-                    .is_some_and(|word| word >> (id % 64) & 1 == 1)
-            }
+            Kind::BiomeIds(bits) => has_biome(
+                bits,
+                context.biome_id()?.ok_or(MaterialRuleError::MissingBiome)?,
+            ),
             Kind::Simple(MaterialCondition::Hole) => context.depth <= 0,
             Kind::Simple(MaterialCondition::Steep) => {
                 context.gradient[0] <= -4 || context.gradient[1] >= 4

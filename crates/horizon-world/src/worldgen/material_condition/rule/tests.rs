@@ -503,3 +503,90 @@ fn shared_surface_variants_budget_charges_dense_masks_and_cache_key() {
         "normal 2-word biome cache key must be retained"
     );
 }
+
+/// Biomes in layers of four blocks, plains then desert, counting `biome_id`.
+struct LayeredSurface {
+    asked: usize,
+}
+impl LayeredSurface {
+    fn at(y: i32) -> u32 {
+        ((y >> 2) & 1) as u32
+    }
+}
+impl MaterialSurfaceQueries for LayeredSurface {
+    fn possible_biome_ids(&self) -> Option<&[u64]> {
+        Some(&[0b11])
+    }
+    fn biome_index(&self, name: &str) -> Option<Option<u32>> {
+        Some(match name {
+            "minecraft:plains" => Some(0),
+            "minecraft:desert" => Some(1),
+            _ => None,
+        })
+    }
+    fn biome_id(&mut self, p: BlockPos) -> Result<Option<u32>, MaterialRuleError> {
+        self.asked += 1;
+        Ok(Some(Self::at(p.y)))
+    }
+    fn biome_run(&mut self, p: BlockPos) -> Option<(u32, i32)> {
+        Some((Self::at(p.y), p.y & !3))
+    }
+    fn surface_depth(&mut self, _: i32, _: i32) -> i32 {
+        3
+    }
+    fn surface_secondary(&mut self, _: i32, _: i32) -> f64 {
+        0.0
+    }
+}
+
+#[test]
+fn a_descending_band_knows_the_biome_of_its_blocks() {
+    let block = |id| MaterialRule::Block(BlockStateId(id));
+    let when = |if_true, then_run| MaterialRule::Condition {
+        if_true,
+        then_run: Box::new(then_run),
+    };
+    let desert = MaterialCondition::Biome(vec!["minecraft:desert".into()]);
+    let gradient = MaterialCondition::VerticalGradient {
+        random_name: "minecraft:deep".into(),
+        true_at_and_below: VerticalAnchor::Absolute(10),
+        false_at_and_above: VerticalAnchor::Absolute(30),
+    };
+    let rule = MaterialRule::Sequence(vec![
+        when(desert.clone(), when(gradient, block(1))),
+        when(MaterialCondition::Not(Box::new(desert)), block(2)),
+    ]);
+    let worker = || {
+        MaterialConditions::<LegacyRandom, _>::new(
+            WorldGenerationContext::new(0, 64, 32),
+            LegacyRandom::new(5).fork_positional(),
+            LayeredSurface { asked: 0 },
+        )
+    };
+    let (mut banded, mut whole) = (worker(), worker());
+    let mut shared = None;
+    let (mut variants, _) = banded.prepare_shared_surface(&rule, &mut shared).unwrap();
+    let rule = whole.add_rule(rule).unwrap();
+    let mut seen = std::collections::BTreeSet::new();
+    for x in 0..8 {
+        banded.update_xz(x, 0, 0, 0);
+        whole.update_xz(x, 0, 0, 0);
+        for y in (0..64).rev() {
+            let position = BlockPos::new(x, y, 0);
+            let (low, band) = banded.descending_band(&mut variants, y, false);
+            assert!(low <= y && low >= y & !3);
+            banded.update_y(64 - y, y + 1, i32::MIN, y);
+            whole.update_y(64 - y, y + 1, i32::MIN, y);
+            let block = band.and_then(|band| banded.try_apply(band.rule(), position).unwrap());
+            assert_eq!(block, whole.try_apply(rule, position).unwrap(), "{x} {y}");
+            seen.insert(block);
+        }
+    }
+    assert_eq!(
+        seen,
+        [None, Some(BlockStateId(1)), Some(BlockStateId(2))].into()
+    );
+    assert_eq!(variants.biomes.len(), 2);
+    assert_eq!(banded.into_surface().asked, 0);
+    assert_ne!(whole.into_surface().asked, 0);
+}
