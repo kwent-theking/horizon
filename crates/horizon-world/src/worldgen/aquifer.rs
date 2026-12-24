@@ -1,5 +1,6 @@
 //! Global fluid selection and the 26.3 aquifer terrain paths.
 mod config;
+mod fluid_cells;
 mod noise_based;
 mod surface_levels;
 use crate::registry::BlockStateId;
@@ -7,8 +8,20 @@ pub use config::{AquiferConfig, AquiferField, AquiferSamplers};
 pub use noise_based::{
     AquiferBlockStates, AquiferError, NoiseBasedAquifer, RegistryAquiferBlockStates,
 };
-pub use surface_levels::SurfaceLevels;
+use {fluid_cells::FluidCells, surface_levels::SurfaceLevels};
 
+/// What the aquifers of neighbouring chunks find out for one another.
+#[derive(Default)]
+pub struct SharedAquifer {
+    levels: SurfaceLevels,
+    cells: FluidCells,
+}
+impl SharedAquifer {
+    pub fn clear(&self) {
+        self.levels.clear();
+        self.cells.clear();
+    }
+}
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct FluidStatus {
     pub level: i32,

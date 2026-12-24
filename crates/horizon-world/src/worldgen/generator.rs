@@ -12,7 +12,7 @@ use super::{
     anchor::WorldGenerationContext,
     aquifer::{
         AquiferConfig, AquiferField, AquiferSamplers, DisabledAquifer, GlobalFluidPicker,
-        NoiseBasedAquifer, RegistryAquiferBlockStates, SurfaceLevels,
+        NoiseBasedAquifer, RegistryAquiferBlockStates, SharedAquifer,
     },
     biome::BiomeId,
     biome_chunk::{BiomeChunk, BiomeRegionError, BlockBiomeChunk, bake_block_biomes},
@@ -553,9 +553,9 @@ struct PipelineCore<R: RandomSource> {
     picker: GlobalFluidPicker,
     zoom: BiomeZoom,
     biome_cache: BiomeCache,
-    /// Surface levels the aquifers of neighbouring chunks ask for again;
-    /// `None` without an aquifer.
-    surface_levels: Option<Arc<SurfaceLevels>>,
+    /// What the aquifers of neighbouring chunks ask for again; `None` without
+    /// an aquifer.
+    shared_aquifer: Option<Arc<SharedAquifer>>,
     /// The terrain density's cell lattice each biome chunk's climate volume
     /// sampled, for the noise fill of this chunk and its -X/-Z neighbours.
     lattice_cache: LatticeCache,
@@ -992,7 +992,7 @@ where
             default("minecraft:lava")?,
             default("minecraft:air")?,
         );
-        let surface_levels = aquifer.is_some().then(Arc::default);
+        let shared_aquifer = aquifer.is_some().then(Arc::default);
         let core = PipelineCore {
             coordinate_map,
             zoom: BiomeZoom::new(obfuscate_seed(seed)),
@@ -1011,7 +1011,7 @@ where
             extensions,
             picker,
             biome_cache: BiomeCache::new(),
-            surface_levels,
+            shared_aquifer,
             lattice_cache: LatticeCache::new(),
             biome_work: ChunkWork::new(),
             carver_cache: CarverCache::new(),
@@ -1559,7 +1559,7 @@ where
             .and_then(|s| s.beardifier(&references, &across, pos));
         // A structure's or an old chunk's surroundings change the levels, and
         // a mod's density function may do as it likes.
-        let share_levels = beard.is_none()
+        let share_aquifer = beard.is_none()
             && blender.is_empty()
             && super::mod_density_functions::mod_density_function_types().is_empty();
         if beard.is_some() || !blender.is_empty() {
@@ -1592,8 +1592,8 @@ where
         worker.timings.noise += lap(&mut clock);
         let mut aquifer: Box<dyn TerrainAquifer> = match &self.aquifer {
             Some(samplers) => {
-                let levels = self.surface_levels.clone().filter(|_| share_levels);
-                let aquifer = NoiseBasedAquifer::with_shared_levels(
+                let shared = self.shared_aquifer.clone().filter(|_| share_aquifer);
+                let aquifer = NoiseBasedAquifer::with_shared(
                     AquiferSamplers::new(samplers.clone()),
                     self.picker,
                     self.root
@@ -1602,7 +1602,7 @@ where
                     RegistryAquiferBlockStates::new(data.registry).map_err(stage("aquifer"))?,
                     volume,
                     context,
-                    levels,
+                    shared,
                 )
                 .map_err(stage("aquifer"))?;
                 Box::new(aquifer.for_terrain())
@@ -2801,8 +2801,8 @@ where
     }
     fn release_caches(&self) {
         self.biome_cache.clear();
-        if let Some(levels) = &self.surface_levels {
-            levels.clear();
+        if let Some(shared) = &self.shared_aquifer {
+            shared.clear();
         }
         self.lattice_cache.clear();
         self.carver_cache.clear();

@@ -1,5 +1,7 @@
 //! Stateful 26.4 underground fluid and pressure selection.
-use super::{AquiferField, AquiferSamplers, FluidPicker, FluidStatus, SurfaceLevels};
+use super::{
+    AquiferField, AquiferSamplers, FluidPicker, FluidStatus, SharedAquifer, SurfaceLevels,
+};
 use crate::registry::{BlockRegistry, BlockStateId};
 use horizon_core::{
     density::{SampleError, SamplerContext},
@@ -160,7 +162,7 @@ pub struct NoiseBasedAquifer<P, F, B> {
     surface_size: [i32; 2],
     surfaces: Vec<i32>,
     surface_extra: FxHashMap<i64, i32>,
-    shared_levels: Option<Arc<SurfaceLevels>>,
+    shared: Option<Arc<SharedAquifer>>,
     /// The anchor `cells` holds, once all 12 of its cells are in the grid.
     anchor: Option<[i32; 3]>,
     /// The column `cells.horizontal` was computed for.
@@ -185,19 +187,20 @@ impl<P: FluidPicker, F: PositionalRandom, B: AquiferBlockStates> NoiseBasedAquif
         volume: DensityVolume,
         context: &mut SamplerContext,
     ) -> Result<Self, AquiferError> {
-        Self::with_shared_levels(samplers, picker, random, blocks, volume, context, None)
+        Self::with_shared(samplers, picker, random, blocks, volume, context, None)
     }
-    /// [`Self::new`], sharing its surface levels with other chunks' aquifers.
-    /// Only for one and the same surface sampler, and only when its values
-    /// depend on nothing but the position: no blending, no beardifier.
-    pub fn with_shared_levels(
+    /// [`Self::new`], sharing its surface levels and fluid cells with other
+    /// chunks' aquifers. Only for one and the same samplers, picker, random
+    /// and blocks, only when the samplers' values depend on nothing but the
+    /// position (no blending, no beardifier), and only for blocks in `volume`.
+    pub fn with_shared(
         samplers: AquiferSamplers,
         picker: P,
         random: F,
         blocks: B,
         volume: DensityVolume,
         context: &mut SamplerContext,
-        shared_levels: Option<Arc<SurfaceLevels>>,
+        shared: Option<Arc<SharedAquifer>>,
     ) -> Result<Self, AquiferError> {
         let low = volume.minimum();
         let high = volume.maximum();
@@ -254,7 +257,7 @@ impl<P: FluidPicker, F: PositionalRandom, B: AquiferBlockStates> NoiseBasedAquif
             surface_size: [0; 2],
             surfaces: Vec::new(),
             surface_extra: FxHashMap::default(),
-            shared_levels,
+            shared,
             // The common sea-to-lava sweep spans about ten 12-block bands.
             // A single-column query has no adjacent columns to reuse them.
             bands: if volume.sizes()[0] == 1 && volume.sizes()[2] == 1 {
@@ -367,7 +370,7 @@ impl<P: FluidPicker, F: PositionalRandom, B: AquiferBlockStates> NoiseBasedAquif
         if let Some(level) = self.surface_extra.get(&key) {
             return Ok(*level);
         }
-        let shared = self.shared_levels.as_ref();
+        let shared = self.shared.as_ref().map(|shared| &shared.levels);
         let level = match shared.and_then(|levels| levels.get([qx, qz])) {
             Some(level) => level,
             None => {
@@ -400,8 +403,8 @@ impl<P: FluidPicker, F: PositionalRandom, B: AquiferBlockStates> NoiseBasedAquif
         if volume.size() > 2_097_152 {
             return Err(AquiferError::InvalidGrid);
         }
-        self.surfaces = match &self.shared_levels {
-            Some(levels) => self.shared_surfaces(context, levels, volume)?,
+        self.surfaces = match &self.shared {
+            Some(shared) => self.shared_surfaces(context, &shared.levels, volume)?,
             None => self.sample_surfaces(context, volume)?,
         };
         self.surface_low = low;
@@ -615,10 +618,36 @@ impl<P: FluidPicker, F: PositionalRandom, B: AquiferBlockStates> NoiseBasedAquif
         context: &mut SamplerContext,
         index: usize,
     ) -> Result<FluidStatus, AquiferError> {
-        let [x, y, z] = self.points[index];
-        let status = self.compute_fluid(context, [x, y, z])?;
+        let cell = self.cell(index);
+        let fluids = [
+            self.picker.compute([0, i32::MAX, 0]).state,
+            self.blocks.lava(),
+        ];
+        let shared = self.shared.as_ref().map(|shared| &shared.cells);
+        let status = match shared.and_then(|cells| cells.get(cell)) {
+            Some((level, lava)) => FluidStatus {
+                level,
+                state: fluids[usize::from(lava)],
+            },
+            None => {
+                let status = self.compute_fluid(context, self.points[index])?;
+                if let Some(shared) = &self.shared
+                    && let Some(fluid) = fluids.iter().position(|&fluid| fluid == status.state)
+                {
+                    shared.cells.insert(cell, status.level, fluid == 1);
+                }
+                status
+            }
+        };
         self.statuses[index] = Some(status);
         Ok(status)
+    }
+    /// The cell of the grid whose caches are at `index`.
+    fn cell(&self, index: usize) -> [i32; 3] {
+        let index = index as i32;
+        let row = index / self.size_x;
+        let relative = [index % self.size_x, row / self.size_z, row % self.size_z];
+        std::array::from_fn(|i| self.minimum[i].wrapping_add(relative[i]))
     }
     fn compute_fluid(
         &mut self,

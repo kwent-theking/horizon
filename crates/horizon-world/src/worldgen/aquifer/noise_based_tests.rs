@@ -133,42 +133,43 @@ fn closest_tie_breaking_and_overflow_matches_vanilla_across_all_isas() {
     }
 }
 
-/// Neighbouring chunks that share their surface levels decide every block as
-/// chunks that work them out alone.
+/// Neighbouring chunks that share their surface levels and fluid cells decide
+/// every block as chunks that work them out alone.
 #[test]
-fn shared_surface_levels_change_no_block() {
+fn a_shared_aquifer_changes_no_block() {
     let registry = registry(&STATES);
     let [air, water, lava] = ["air", "water", "lava"].map(|name| {
         registry
             .default_state(&format!("minecraft:{name}"))
             .unwrap()
     });
-    let levels = Arc::new(SurfaceLevels::default());
+    let all = Arc::new(SharedAquifer::default());
     let mut context = SamplerContext::cached();
     let mut columns = std::collections::HashSet::new();
-    let mut asked = 0;
+    let mut cells = std::collections::HashSet::new();
+    let (mut asked_columns, mut asked_cells) = (0, 0);
     for chunk in 0..16 {
         let (bx, bz) = ((chunk % 4 - 2) * 16, (chunk / 4 - 2) * 16);
         let volume = DensityVolume::new([16, 384, 16], [bx, -64, bz], [1; 3]).unwrap();
-        let mut aquifer = |levels| {
-            NoiseBasedAquifer::with_shared_levels(
+        let mut aquifer = |shared| {
+            NoiseBasedAquifer::with_shared(
                 samplers(),
                 GlobalFluidPicker::new(63, water, lava, air),
                 LegacyPositionalRandom::new(7),
                 RegistryAquiferBlockStates::new(&registry).unwrap(),
                 volume,
                 &mut context,
-                levels,
+                shared,
             )
             .unwrap()
         };
         let mut alone = aquifer(None);
-        let mut shared = aquifer(Some(levels.clone()));
+        let mut shared = aquifer(Some(all.clone()));
         assert_eq!(shared.surfaces, alone.surfaces);
         assert_eq!(shared.air_above_y(), alone.air_above_y());
         for (key, level) in alone.cached_surfaces() {
             let at = ChunkPos::unpack(key);
-            assert_eq!(levels.get([at.x >> 2, at.z >> 2]), Some(level));
+            assert_eq!(all.levels.get([at.x >> 2, at.z >> 2]), Some(level));
         }
         for x in (0..16).step_by(3) {
             for z in (0..16).step_by(3) {
@@ -184,14 +185,22 @@ fn shared_surface_levels_change_no_block() {
             }
         }
         assert!(shared.cached_cells().eq(alone.cached_cells()));
-        assert_eq!(shared.surface_extra, alone.surface_extra);
         for (&key, &level) in &alone.surface_extra {
             let at = ChunkPos::unpack(key);
-            let kept = levels.get([at.x >> 2, at.z >> 2]);
+            let kept = all.levels.get([at.x >> 2, at.z >> 2]);
             assert_eq!(kept, Some(level));
-            asked += usize::from(!columns.insert(key));
+            asked_columns += usize::from(!columns.insert(key));
+        }
+        for (index, (location, status)) in alone.cached_cells().enumerate() {
+            let Some(FluidStatus { level, state }) = status else {
+                continue;
+            };
+            let kept = all.cells.get(alone.cell(index));
+            assert_eq!(kept, Some((level, state == lava)));
+            asked_cells += usize::from(!cells.insert(location));
         }
     }
-    // Later chunks did ask for columns of earlier ones.
-    assert!(asked > 100, "{asked}");
+    // Later chunks did ask for columns and cells of earlier ones.
+    assert!(asked_columns > 100, "{asked_columns}");
+    assert!(asked_cells > 100, "{asked_cells}");
 }
