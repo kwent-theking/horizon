@@ -1,0 +1,56 @@
+# The dedicated server for Windows of one commit: normal, for CPUs with AVX2, with one link step over all crates (fat LTO).
+name: 'Windows server builds'
+on:
+  push:
+    branches: [ci/win-builds]
+permissions:
+  contents: read
+jobs:
+  server:
+    if: github.repository == 'kwent-theking/horizon'
+    runs-on: windows-latest
+    timeout-minutes: 170
+    strategy:
+      fail-fast: false
+      matrix:
+        sha: ['0b1bd8ba690299751c157802f37072cc2cecc00a']
+        kind: [normal, v3, fat]
+    env:
+      HORIZON_GAME_BUILD_ID: ${{ matrix.sha }}
+      CARGO_INCREMENTAL: '0'
+      CARGO_PROFILE_RELEASE_DEBUG: '0'
+      CARGO_BUILD_JOBS: '4'
+      CARGO_NET_RETRY: '5'
+      KIND: ${{ matrix.kind }}
+    steps:
+      - name: Download the pinned source
+        shell: pwsh
+        run: |
+          $archive = Join-Path $env:RUNNER_TEMP 'source.tar.gz'
+          curl.exe -fsSL --retry 4 --retry-all-errors -o $archive "https://codeload.github.com/kwent-theking/horizon/tar.gz/$env:HORIZON_GAME_BUILD_ID"
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          New-Item -ItemType Directory source | Out-Null
+          tar.exe -xzf $archive -C source --strip-components=1
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec
+        with:
+          toolchain: '1.100.1'
+      - name: Build
+        shell: bash
+        run: |
+          flags='-C target-feature=+crt-static'
+          case "$KIND" in v3*) flags="$flags -C target-cpu=x86-64-v3" ;; esac
+          case "$KIND" in *pgo)
+            curl -fsSL --retry 4 "https://raw.githubusercontent.com/kwent-theking/horizon/ed15d58f0c650741789c3e1c2c031388e25c4a4c/server.profdata.gz" | gzip -dc > "$RUNNER_TEMP/server.profdata"
+            flags="$flags -C profile-use=$(cygpath -m "$RUNNER_TEMP")/server.profdata" ;;
+          esac
+          export RUSTFLAGS="$flags"; echo "$RUSTFLAGS"
+          lto='profile.release.lto="thin"'; case "$KIND" in fat*) lto='profile.release.lto="fat"' ;; esac
+          cd source && cargo build --release --locked --config 'profile.release.codegen-units=16' --config "$lto" --target x86_64-pc-windows-msvc -p horizon-game --no-default-features --bin horizon-client
+          mkdir ../out && cp target/x86_64-pc-windows-msvc/release/horizon-client.exe ../out/
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: server-${{ matrix.kind }}-${{ matrix.sha }}
+          retention-days: 14
+          if-no-files-found: error
+          path: out/
