@@ -62,6 +62,12 @@ pub fn for_pool_with(battery: bool, pool: Pool) -> usize {
     sizing(battery, cores, pool)
 }
 
+/// The size [`Pool::Jobs`] takes on a dedicated server: every core but one, efficiency cores
+/// too. No frame waits there, and the server thread runs ahead of the workers.
+pub fn server_jobs() -> usize {
+    sizing(false, crate::worker_count(), Pool::Jobs)
+}
+
 /// [`for_pool_with`] under this process's Battery Mode ([`battery`]).
 pub fn for_pool(pool: Pool) -> usize {
     for_pool_with(battery(), pool)
@@ -69,7 +75,7 @@ pub fn for_pool(pool: Pool) -> usize {
 
 #[cfg(test)]
 mod tests {
-    use super::{Pool, battery, set_battery, sizing};
+    use super::{Pool, battery, server_jobs, set_battery, sizing};
 
     /// Every pool, in the order the table below lists them.
     const ALL: [Pool; 6] = [
@@ -138,5 +144,13 @@ mod tests {
             sizing(false, crate::usable_cores(), Pool::Jobs),
             crate::default_workers()
         );
+    }
+
+    /// A dedicated server's workers leave one core, whichever cores the machine has.
+    #[test]
+    fn a_servers_workers_leave_one_core() {
+        let cores = crate::worker_count();
+        assert_eq!(server_jobs(), cores.saturating_sub(1).max(1));
+        assert!(server_jobs() >= crate::default_workers());
     }
 }
