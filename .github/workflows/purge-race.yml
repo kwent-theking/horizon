@@ -1,0 +1,100 @@
+name: purge race
+on:
+  push:
+    branches: ['ci/purge-race']
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: windows-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: old, dep: 'path = "../vendored", features = ["extended"]', ref: fa82937007f1f659efb029866ea298e62a30817b }
+          - { name: fix, dep: 'path = "../vendored", features = ["extended"]', ref: b317ee3d6be318ebc218fce8270ac74500cecda3 }
+          - { name: new, dep: 'version = "=3.7.3"', ref: '' }
+    steps:
+      - shell: bash
+        run: |
+          if [ -n '${{ matrix.ref }}' ]; then curl -fsSL --retry 4 -o s.tgz https://codeload.github.com/kwent-theking/horizon/tar.gz/${{ matrix.ref }}; mkdir -p vendored; tar -xzf s.tgz --strip-components=3 -C vendored horizon-${{ matrix.ref }}/third_party/libmimalloc-sys; fi
+          mkdir -p race-${{ matrix.name }}/src && cd race-${{ matrix.name }}
+          cat > Cargo.toml <<'T'
+          [package]
+          name = "race-${{ matrix.name }}"
+          version = "0.0.0"
+          edition = "2024"
+          [dependencies]
+          libmimalloc-sys = { ${{ matrix.dep }}, default-features = false }
+          [workspace]
+          T
+          cat > src/main.rs <<'R'
+          //! race THREADS SECONDS: threads that take, touch and free blocks while a sampler watches how long mimalloc gives nothing back.
+          use libmimalloc_sys as mi;
+          use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
+          use std::time::{Duration, Instant};
+          static STOP: AtomicBool = AtomicBool::new(false);
+          static FREED: AtomicU64 = AtomicU64::new(0);
+          fn number(json: &str, key: &str) -> f64 {
+              let at = json.find(key).unwrap() + key.len();
+              json[at..].trim_start().chars().take_while(|c| c.is_ascii_digit()).collect::<String>().parse().unwrap_or(0.0)
+          }
+          fn read(buf: &mut [u8]) -> (f64, f64) {
+              let json = unsafe {
+                  mi::mi_stats_get_json(buf.len(), buf.as_mut_ptr().cast());
+                  std::ffi::CStr::from_ptr(buf.as_ptr().cast()).to_str().unwrap()
+              };
+              let committed = &json[json.find("\"committed\":").unwrap()..];
+              (number(json, "\"purged\":") / 1e6, number(committed, "\"current\":") / 1e6)
+          }
+          fn main() {
+              let mut args = std::env::args().skip(1).map(|a| a.parse::<u64>().unwrap());
+              let (threads, seconds) = (args.next().unwrap(), args.next().unwrap());
+              unsafe {
+                  mi::mi_option_set(15, 3);
+                  mi::mi_option_set(24, 1);
+                  mi::mi_option_set(40, 1);
+              }
+              let workers: Vec<_> = (0..threads).map(|t| std::thread::spawn(move || {
+                  let mut seed = 0x9e37_79b9_7f4a_7c15u64.wrapping_mul(t + 1);
+                  let mut held = vec![(std::ptr::null_mut::<u8>(), 0usize); 48];
+                  while !STOP.load(Relaxed) {
+                      seed ^= seed << 13; seed ^= seed >> 7; seed ^= seed << 17;
+                      let slot = &mut held[(seed >> 32) as usize % 48];
+                      if !slot.0.is_null() { unsafe { mi::mi_free(slot.0.cast()) }; FREED.fetch_add(slot.1 as u64, Relaxed); }
+                      let size = (16 << 10) << (seed % 5);
+                      let block: *mut u8 = unsafe { mi::mi_malloc(size) }.cast();
+                      for at in (0..size).step_by(64) { unsafe { block.add(at).write_volatile(seed as u8) }; }
+                      *slot = (block, size);
+                  }
+              })).collect();
+              let mut buf = vec![0u8; 1 << 18];
+              std::thread::sleep(Duration::from_millis(500));
+              let start = Instant::now();
+              let (mut purged, mut peak) = (read(&mut buf).0, 0.0f64);
+              let (mut since, mut freed) = (Instant::now(), FREED.load(Relaxed));
+              let (mut gaps, mut stalled, mut longest) = (0, 0.0f64, 0.0f64);
+              let first = (purged, freed);
+              let mut end = |gap: Duration| { let ms = gap.as_secs_f64() * 1e3; if ms > 60.0 { gaps += 1; stalled += ms; } longest = longest.max(ms); };
+              while start.elapsed() < Duration::from_secs(seconds) {
+                  std::thread::sleep(Duration::from_millis(2));
+                  let (p, c) = read(&mut buf);
+                  peak = peak.max(c);
+                  if p != purged { end(since.elapsed()); purged = p; since = Instant::now(); freed = FREED.load(Relaxed); }
+              }
+              end(since.elapsed());
+              let _ = freed;
+              STOP.store(true, Relaxed);
+              for w in workers { w.join().unwrap(); }
+              println!("{} threads {threads} s {seconds} freed GB {:.1} given back GB {:.1} pauses over 60 ms {gaps} total ms {stalled:.0} longest ms {longest:.0} peak committed MB {peak:.0}",
+                  std::env::args().next().unwrap().rsplit(['/', '\\']).next().unwrap(), (FREED.load(Relaxed) - first.1) as f64 / 1e9, (purged - first.0)/ 1e3);
+          }
+          R
+          cargo build --release 2>&1 | tail -3
+          cp target/release/race-${{ matrix.name }}.exe ../
+          for i in 1 2 3; do ../race-${{ matrix.name }}.exe 4 6; done
+      - uses: actions/upload-artifact@v4
+        with:
+          name: race-${{ matrix.name }}
+          path: race-${{ matrix.name }}.exe
