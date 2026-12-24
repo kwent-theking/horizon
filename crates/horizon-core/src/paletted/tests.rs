@@ -281,6 +281,78 @@ fn pack_nbt_budget_cap_and_retry_after_drop() {
     assert_eq!(budget.used(), 0);
 }
 
+/// `resident_is_saved_form` of a palette of distinct values, reading one index after the other.
+fn is_saved_form_by_index(container: &PalettedContainer, len: u32) -> bool {
+    let entries = container.strategy.entries();
+    let per = 64 / usize::from(container.bits);
+    let mut next = 0;
+    for i in 0..entries {
+        let id = read(&container.words, container.bits, i);
+        if id > next {
+            return false;
+        }
+        next += u32::from(id == next);
+    }
+    let padded = container.words.iter().enumerate().all(|(n, word)| {
+        let used = per.min(entries - n * per) * usize::from(container.bits);
+        used == 64 || word >> used == 0
+    });
+    padded && next == len
+}
+
+#[test]
+fn saved_form_detection_agrees_with_reading_every_index() {
+    let mut state = 0x6A09_E667_F3BC_C908;
+    let mut saved = 0;
+    for round in 0..1_200 {
+        let len = [2, 3, 15, 16, 17, 32, 33, 100, 129, 256][round % 10];
+        // First uses come in order, most of them early or most of them late.
+        let gap = [2, 4096 / u64::from(len)][round / 10 % 2];
+        let mut next = 0;
+        let ids: Vec<u32> = (0..4096)
+            .map(|_| {
+                if next == 0 || (next < len && rng(&mut state).is_multiple_of(gap)) {
+                    next += 1;
+                    next - 1
+                } else {
+                    (rng(&mut state) % u64::from(next)) as u32
+                }
+            })
+            .collect();
+        let bits = ceil_log2(len as usize).max(4);
+        let words = pack_words_slice(bits, &ids);
+        let palette = (100..100 + len).collect();
+        let mut container = PalettedContainer::from_packed(BLOCKS, palette, Some(&words)).unwrap();
+        let at = (rng(&mut state) % 4096) as usize;
+        match round / 20 % 4 {
+            // An index somewhere, in order or not.
+            1 => {
+                let id = (rng(&mut state) % u64::from(len)) as u32;
+                write(&mut container.words, bits, at, id);
+            }
+            // The index after the last one used, past the palette or not.
+            2 => {
+                let id = next.min(mask(bits) as u32);
+                write(&mut container.words, bits, at, id);
+            }
+            // A bit past the last index of a word.
+            3 => container.words[at % words.len()] |= 1 << 63,
+            _ => {}
+        }
+        let expected = is_saved_form_by_index(&container, len);
+        assert_eq!(
+            container.resident_is_saved_form(),
+            expected,
+            "round {round}: {len} values"
+        );
+        saved += usize::from(expected);
+    }
+    assert!(
+        (300..900).contains(&saved),
+        "{saved} of 1200 are saved forms"
+    );
+}
+
 #[test]
 fn duplicate_palette_values_are_not_the_saved_form() {
     let name = |id| Tag::Int(id as i32);

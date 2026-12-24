@@ -1718,6 +1718,9 @@ impl PalettedContainer {
         }
         let per = 64 / usize::from(self.bits);
         let slot_mask = (1u64 << self.bits) - 1;
+        // One in the low bit of each field of a word, and the field's top bit.
+        let ones = (0..per).fold(0u64, |a, field| a | 1 << (field * usize::from(self.bits)));
+        let top = ones << (self.bits - 1);
         let mut next = 0u64;
         for (n, &word) in self.words.iter().enumerate() {
             let count = per.min(entries - n * per);
@@ -1726,6 +1729,15 @@ impl PalettedContainer {
                 && word >> (count * usize::from(self.bits)) != 0
             {
                 return false;
+            }
+            // Only an index from `next` on is a first use or out of order. The bias overflows
+            // the field of one.
+            if next > slot_mask {
+                continue;
+            }
+            let bias = ones * (slot_mask + 1 - next.max(1));
+            if next > 0 && carry_out(word, bias, word.wrapping_add(bias)) & top == 0 {
+                continue;
             }
             let mut rest = word;
             for _ in 0..count {
