@@ -7,6 +7,7 @@ mod debug;
 mod index;
 pub use codec::{decode_parameter, decode_parameter_point};
 pub use debug::{biome_builder_facts, biome_builder_line};
+use index::ClimateColumn;
 pub use index::{ClimateIndex, ClimateSearch, IndexError, Parameter, ParameterPoint};
 
 /// Vanilla multiplies in float precision before the saturating Java long cast.
@@ -114,6 +115,7 @@ impl ClimateSampler {
             quart_minimum,
             volume,
             fields,
+            columns: Vec::new(),
         })
     }
 }
@@ -122,8 +124,46 @@ pub struct ClimateVolume {
     quart_minimum: [i32; 3],
     volume: DensityVolume,
     fields: [Vec<f32>; 6],
+    /// What the lookups of each column share, by X, then Z; empty until [`Self::search_columns`].
+    columns: Vec<ClimateColumn>,
 }
+/// Depth among the six fields: the one that changes with height in the vanilla routers.
+const DEPTH: usize = 4;
 impl ClimateVolume {
+    /// Searches `index` once for each column of the volume, whose lookups in it are then short
+    /// ([`Self::column`]). Does nothing where another climate than depth changes with height.
+    pub(crate) fn search_columns<T>(&mut self, index: &ClimateIndex<T>) {
+        let [size_x, size_y, size_z] = self.volume.sizes();
+        let mut columns = Vec::with_capacity(size_x * size_z);
+        for start in (0..size_x * size_z).map(|column| column * size_y) {
+            let level = |field: &[f32]| {
+                let bottom = field[start].to_bits();
+                let changes = |all, value: &f32| all | (value.to_bits() ^ bottom);
+                field[start..start + size_y].iter().fold(0, changes) == 0
+            };
+            let mut fields = self.fields.iter().enumerate();
+            if !fields.all(|(axis, field)| axis == DEPTH || level(field)) {
+                return;
+            }
+            let target = TargetPoint::from_values(std::array::from_fn(|i| self.fields[i][start]));
+            let Some(column) = index.column(target, columns.last()) else {
+                return;
+            };
+            columns.push(column);
+        }
+        self.columns = columns;
+    }
+    /// The searched column of a quart and the depth there. None for a quart that needs a search of
+    /// its own.
+    #[inline]
+    pub(crate) fn column(&self, quart: [i32; 3]) -> Option<(&ClimateColumn, i64)> {
+        let [x, y, z] =
+            std::array::from_fn(|i| quart[i].wrapping_sub(self.quart_minimum[i]) as usize);
+        let index = self.volume.index([x, y, z])?;
+        let column = self.columns.get(z + x * self.volume.sizes()[2])?;
+        let depth = quantize(self.fields[DEPTH][index]);
+        index::bounded(depth).then_some((column, depth))
+    }
     /// Return the six field buffers to `storage` for reuse by the next volume.
     pub(crate) fn recycle(self, storage: &mut [Vec<f32>; 6]) {
         *storage = self.fields;

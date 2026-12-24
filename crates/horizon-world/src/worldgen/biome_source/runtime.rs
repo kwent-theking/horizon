@@ -261,9 +261,12 @@ impl<'a> BiomeSourceResolver<'a> {
         storage: &mut [Vec<f32>; 6],
     ) -> Result<Option<ClimateVolume>, BiomeSourceError> {
         match self {
-            Self::MultiNoise(source) => Ok(Some(
-                source.prepare_volume_with_buffers(context, minimum, extents, storage)?,
-            )),
+            Self::MultiNoise(source) => {
+                let mut volume =
+                    source.prepare_volume_with_buffers(context, minimum, extents, storage)?;
+                source.search_columns(&mut volume);
+                Ok(Some(volume))
+            }
             Self::Regions(source) => Ok(Some(
                 source.prepare_volume_with_buffers(context, minimum, extents, storage)?,
             )),

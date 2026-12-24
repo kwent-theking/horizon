@@ -230,12 +230,19 @@ impl<'a> BiomeResolver<'a> {
             .climate
             .sample_volume_with_buffers(context, minimum, extents, storage)?)
     }
+    /// Searches each column of a volume that only this resolver looks up biomes in.
+    pub(crate) fn search_columns(&self, volume: &mut ClimateVolume) {
+        volume.search_columns(self.search.index());
+    }
     /// Query order shares the same previous-leaf state as scalar resolution.
     pub fn sample_prepared(
         &mut self,
         volume: &ClimateVolume,
         quart: [i32; 3],
     ) -> Result<&'a str, BiomeError> {
+        if let Some((column, depth)) = volume.column(quart) {
+            return Ok(self.search.find_in_column(column, depth).as_str());
+        }
         let target = volume.target(quart).ok_or(BiomeError::OutsideVolume)?;
         Ok(self.search.find(target)?.as_str())
     }
