@@ -149,6 +149,8 @@ struct Columns {
     salt: u32,
     biome: &'static str,
     possible: [u64; 1],
+    /// Where the temperature query fails.
+    fails_at: Option<BlockPos>,
 }
 impl Columns {
     fn new(salt: u32, biome: &'static str) -> Self {
@@ -157,6 +159,7 @@ impl Columns {
             salt,
             biome,
             possible: [1 << id],
+            fails_at: None,
         }
     }
 }
@@ -173,6 +176,20 @@ impl MaterialSurfaceQueries for Columns {
     }
     fn biome(&mut self, _: BlockPos) -> Result<Option<Arc<str>>, MaterialRuleError> {
         Ok(Some(Arc::from(self.biome)))
+    }
+    fn biomes_always_answer(&self) -> bool {
+        self.fails_at.is_none()
+    }
+    fn cold_enough_to_snow(
+        &mut self,
+        _: &str,
+        position: BlockPos,
+        _: i32,
+    ) -> Result<bool, MaterialRuleError> {
+        if self.fails_at == Some(position) {
+            return Err(MaterialRuleError::BiomeQueryFailed);
+        }
+        Ok(true)
     }
     fn surface_depth(&mut self, x: i32, z: i32) -> i32 {
         (6.0 * hash(self.salt, [x, 0, z])) as i32
@@ -305,6 +322,14 @@ impl<'a> Case<'a> {
         rule: &MaterialRule,
         shared: &mut Option<CompiledSurfaceRule<LegacyRandom>>,
     ) -> TerrainChunk<'a, Properties> {
+        self.fused_with(rule, shared, self.columns()).unwrap()
+    }
+    fn fused_with(
+        &self,
+        rule: &MaterialRule,
+        shared: &mut Option<CompiledSurfaceRule<LegacyRandom>>,
+        surface: Columns,
+    ) -> Result<TerrainChunk<'a, Properties>, SurfaceError> {
         let mut chunk = chunk(self.registry, MIN_Y - 1);
         let mut mask = CarvingMask::new(MIN_Y, MIN_Y + HEIGHT - 1).unwrap();
         for &[x, y, z] in &self.carved {
@@ -318,7 +343,7 @@ impl<'a> Case<'a> {
                 generation: Self::generation(),
                 noise_volume: Self::volume(),
                 root: self.root(),
-                surface: self.columns(),
+                surface,
                 preliminary_surface: self.preliminary(),
                 density_context: &mut SamplerContext::default(),
             },
@@ -329,9 +354,8 @@ impl<'a> Case<'a> {
             &mask,
             &self.blocks,
             |p| self.filter(p),
-        )
-        .unwrap();
-        chunk
+        )?;
+        Ok(chunk)
     }
 
     /// One column's cells, their pending updates and its top index.
@@ -362,6 +386,21 @@ impl<'a> Case<'a> {
         (cells, updates, top)
     }
 
+    /// The second block of the topmost solid run of a column nothing carves.
+    fn second_of_a_run(&self) -> BlockPos {
+        (0..256)
+            .map(|column| (column >> 4, column & 15))
+            .filter(|&(x, z)| !self.carved.iter().any(|&[cx, _, cz]| (cx, cz) == (x, z)))
+            .find_map(|(x, z)| {
+                let (cells, _, _) = self.cells(x, z);
+                let first = (cells.iter()).rposition(|&cell| cell == NoiseCellView::Solid)?;
+                let second = first.checked_sub(1)?;
+                (cells[second] == NoiseCellView::Solid)
+                    .then(|| BlockPos::new(x, MIN_Y + second as i32, z))
+            })
+            .unwrap()
+    }
+
     fn per_block(&self, rule: MaterialRule) -> TerrainChunk<'a, Properties> {
         let mut chunk = chunk(self.registry, MIN_Y - 1);
         let sources = MaterialDensitySources::new(
@@ -371,6 +410,8 @@ impl<'a> Case<'a> {
             SamplerContext::default(),
         )
         .unwrap();
+        // `fused` covers the variants below every floor depth.
+        assert!(sources.biomes_always_answer());
         let mut worker =
             MaterialConditions::<LegacyRandom, _>::new(Self::generation(), self.root(), sources);
         let rule = worker.add_rule(rule).unwrap();
@@ -536,4 +577,31 @@ fn fused_terrain_matches_a_per_block_walk_around_the_end_of_floor_depths() {
             assert_same(&case.fused(&rule, &mut shared), &expected);
         }
     }
+}
+
+/// A temperature condition around a floor depth cannot change a block below that
+/// depth, but where its query can fail the error still ends the chunk.
+#[test]
+fn a_query_that_fails_below_every_floor_depth_ends_fused_terrain() {
+    let rule = MaterialRule::Sequence(vec![
+        condition(
+            MaterialCondition::Temperature,
+            condition(stone_depth(0, false, 0), MaterialRule::Block(GRASS)),
+        ),
+        MaterialRule::Block(STONE),
+    ]);
+    let registry = registry();
+    let case = Case::new(0, "minecraft:plains", &registry);
+    let expected = case.per_block(rule.clone());
+    assert_ne!(count(&expected, GRASS), 0);
+    assert_same(&case.fused(&rule, &mut None), &expected);
+
+    let failing = Columns {
+        fails_at: Some(case.second_of_a_run()),
+        ..case.columns()
+    };
+    assert!(matches!(
+        case.fused_with(&rule, &mut None, failing),
+        Err(SurfaceError::Rule(MaterialRuleError::BiomeQueryFailed))
+    ));
 }

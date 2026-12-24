@@ -1031,9 +1031,9 @@ where
                     // pending-update flag.
                     let filled = (col_top + 1) as usize;
                     let bottom = index(xi, 0, zi);
-                    // `note_skipped` only clears a flag that is read right
-                    // after a substance, so one call after the column's last
-                    // skipped cells leaves what a call per cell left.
+                    // `note_skipped` only clears a pending flag, so one call
+                    // after each run of skipped cells leaves the aquifer what
+                    // a call per cell left it.
                     let mut skipped = false;
                     for (i, (&value, cell)) in density[bottom..bottom + filled]
                         .iter()
@@ -1051,7 +1051,9 @@ where
                             skipped = true;
                             continue;
                         }
-                        skipped = false;
+                        if std::mem::take(&mut skipped) {
+                            aquifer.note_skipped();
+                        }
                         *cell = match aquifer.compute_substance(
                             worker.sampler_context_mut(),
                             [bx, y, bz],

@@ -2427,6 +2427,10 @@ impl<R: RandomSource> MaterialSurfaceQueries for SurfaceQueries<'_, '_, R> {
     fn biome_index(&self, name: &str) -> Option<Option<u32>> {
         Some(self.pipeline.data.biome_id(name).map(|id| id.0))
     }
+    /// The region holds every quart the zoom reaches from the chunk's blocks.
+    fn biomes_always_answer(&self) -> bool {
+        matches!(self.biome, Biomes::Region(_))
+    }
     fn biome_id(&mut self, p: BlockPos) -> Result<Option<u32>, MaterialRuleError> {
         let data = &self.pipeline.data;
         let id = match &mut self.biome {

@@ -220,6 +220,60 @@ fn shared_surface_variants_drop_entries_exceeding_size_budget() {
     );
 }
 
+#[test]
+fn floor_ranges_are_kept_once_each_with_the_secondary_ones_last() {
+    let floor = |offset, add_surface_depth, secondary_depth_range| MaterialRule::Condition {
+        if_true: MaterialCondition::StoneDepth {
+            offset,
+            add_surface_depth,
+            secondary_depth_range,
+            ceiling: false,
+        },
+        then_run: Box::new(MaterialRule::Block(BlockStateId(1))),
+    };
+    let mut worker = MaterialConditions::<LegacyRandom, _>::new(
+        WorldGenerationContext::new(0, 64, 32),
+        LegacyRandom::new(7).fork_positional(),
+        BitsetSurface {
+            possible_ids: vec![0b1],
+            biome_name: "minecraft:plains",
+            biome_id: 0,
+        },
+    );
+    let rule = worker
+        .add_rule(MaterialRule::Sequence(vec![
+            floor(0, false, 0),
+            floor(3, false, 6),
+            floor(2, true, 0),
+            floor(0, false, 0),
+            floor(1, true, 6),
+            floor(3, false, 6),
+            floor(0, true, 0),
+            floor(2, true, 0),
+        ]))
+        .unwrap();
+    let variants = worker.surface_variants(rule).unwrap();
+    let kept: Vec<_> = (variants.floors.iter())
+        .map(|range| {
+            (
+                range.offset,
+                range.add_surface_depth,
+                range.secondary_depth_range,
+            )
+        })
+        .collect();
+    assert_eq!(
+        kept,
+        [
+            (2, true, 0),
+            (0, true, 0),
+            (0, false, 0),
+            (3, false, 6),
+            (1, true, 6),
+        ]
+    );
+}
+
 struct SparseBitsetSurface {
     possible_ids: Vec<u64>,
     far_biome_id: u32,

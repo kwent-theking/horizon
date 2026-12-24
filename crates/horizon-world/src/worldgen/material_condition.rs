@@ -92,6 +92,13 @@ pub trait MaterialSurfaceQueries {
     fn biome_index(&self, _name: &str) -> Option<Option<u32>> {
         None
     }
+    /// Whether the biome and temperature queries answer for every block of the
+    /// chunk being built. Only then may a rule variant leave out a biome or
+    /// temperature condition that cannot change the block: elsewhere its error
+    /// must still end the chunk.
+    fn biomes_always_answer(&self) -> bool {
+        false
+    }
     fn melts_frozen_ocean(
         &mut self,
         _biome: &str,
@@ -159,6 +166,9 @@ impl<T: MaterialSurfaceQueries + ?Sized> MaterialSurfaceQueries for &mut T {
     }
     fn biome_index(&self, name: &str) -> Option<Option<u32>> {
         (**self).biome_index(name)
+    }
+    fn biomes_always_answer(&self) -> bool {
+        (**self).biomes_always_answer()
     }
     fn cold_enough_to_snow(
         &mut self,
@@ -364,7 +374,7 @@ impl<S: MaterialSurfaceQueries> Context<S> {
     }
 }
 /// How deep into a solid run a `StoneDepth` condition holds: up to `limit`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 struct DepthRange {
     offset: i32,
     add_surface_depth: bool,
@@ -545,7 +555,7 @@ impl<R: RandomSource> Compiled<R> {
     }
     /// The first y of each band its vertical gradients decide differently
     /// from the band below, whether the preliminary surface is asked for, and
-    /// the ranges of its floor `StoneDepth` conditions.
+    /// the range of each of its floor `StoneDepth` conditions.
     fn inputs(&self, starts: &mut Vec<i32>, surface: &mut bool, floors: &mut Vec<DepthRange>) {
         match &self.kind {
             // True at and below `low`, random between, false at and above
@@ -557,16 +567,11 @@ impl<R: RandomSource> Compiled<R> {
                 add_surface_depth,
                 secondary_depth_range,
                 ceiling: false,
-            }) => {
-                let range = DepthRange {
-                    offset: *offset,
-                    add_surface_depth: *add_surface_depth,
-                    secondary_depth_range: *secondary_depth_range,
-                };
-                if !floors.contains(&range) {
-                    floors.push(range);
-                }
-            }
+            }) => floors.push(DepthRange {
+                offset: *offset,
+                add_surface_depth: *add_surface_depth,
+                secondary_depth_range: *secondary_depth_range,
+            }),
             Kind::Not(child) => child.inputs(starts, surface, floors),
             _ => {}
         }

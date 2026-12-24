@@ -94,6 +94,9 @@ impl<P: PositionalRandom, S: MaterialSurfaceQueries> MaterialSurfaceQueries
     fn biome_index(&self, name: &str) -> Option<Option<u32>> {
         self.surface.biome_index(name)
     }
+    fn biomes_always_answer(&self) -> bool {
+        self.surface.biomes_always_answer()
+    }
     fn melts_frozen_ocean(
         &mut self,
         biome: &str,

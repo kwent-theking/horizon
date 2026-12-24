@@ -10,7 +10,7 @@ use horizon_core::{
     position::BlockPos,
     random::{PositionalRandom, RandomSource},
 };
-use std::{borrow::Cow, sync::Arc};
+use std::{borrow::Cow, cmp::Reverse, sync::Arc};
 
 #[derive(Clone, Debug)]
 pub enum MaterialRule {
@@ -291,7 +291,7 @@ impl<R: RandomSource> CompiledRule<R> {
     }
     /// The first y of each band in which this rule specialises differently
     /// from the band below, unordered, whether the preliminary surface is
-    /// asked for, and the distinct floor `StoneDepth` ranges.
+    /// asked for, and the range of each floor `StoneDepth` condition.
     fn inputs(&self, starts: &mut Vec<i32>, surface: &mut bool, floors: &mut Vec<DepthRange>) {
         match self {
             Self::Condition { condition, rule } => {
@@ -533,8 +533,8 @@ pub struct SurfaceVariants {
     /// `surface`): the variant once made, `Some(None)` when it gives no block.
     /// With `floors`, one more per band follows, below all of them.
     rules: Box<[Option<Option<BandRule>>]>,
-    /// The rule's floor `StoneDepth` ranges, those that read the secondary
-    /// surface noise last.
+    /// The rule's distinct floor `StoneDepth` ranges, the greatest offset
+    /// first, but those that read the secondary surface noise last.
     floors: Box<[DepthRange]>,
     /// The run fills the variants' `BandRule::Fill` refer to.
     fills: Vec<SurfaceFill>,
@@ -587,7 +587,8 @@ impl SurfaceVariants {
         rule.inputs(&mut starts, &mut surface, &mut floors);
         starts.sort_unstable();
         starts.dedup();
-        floors.sort_by_key(|range| range.secondary_depth_range != 0);
+        floors.sort_unstable_by_key(|range| (range.secondary_depth_range != 0, Reverse(*range)));
+        floors.dedup();
         let starts = starts.into_boxed_slice();
         let sides = if surface { 2 } else { 1 } + usize::from(!floors.is_empty());
         Self {
@@ -680,9 +681,11 @@ where
     }
     /// Whether the rule has floor `StoneDepth` conditions and none of them
     /// holds `stone_above` blocks into a solid run of the current column. Then
-    /// none holds further down the run either.
+    /// none holds further down the run either. Never so where a biome query
+    /// can fail: the shorter rule may leave out the condition that asks it.
     pub(crate) fn below_floors(&mut self, variants: &SurfaceVariants, stone_above: i32) -> bool {
         !variants.floors.is_empty()
+            && self.context.surface.biomes_always_answer()
             && variants
                 .floors
                 .iter()
