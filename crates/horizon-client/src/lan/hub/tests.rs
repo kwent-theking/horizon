@@ -750,7 +750,7 @@ fn modprofile_guest_tree_survives_refresh_with_permissions() {
     for level in 0..=4 {
         let mut sync = SyncData::empty();
         sync.commands = Some(crate::lan::commands::CommandTree {
-            root: serde_json::json!({"type":"root","children":{}}),
+            root: serde_json::json!({"type":"root","children":{}}).into(),
         });
         let (mut hub, rx) = hub_with_sync(sync);
         hub.guests.update(0, |guest| guest.permission = level);
@@ -810,7 +810,7 @@ fn modprofile_guest_tree_survives_refresh_with_permissions() {
 fn registered_bool_rule_reaches_guest_commands() {
     let mut sync = SyncData::empty();
     sync.commands = Some(crate::lan::commands::CommandTree {
-        root: serde_json::json!({"type":"root","children":{"gamerule":{"type":"literal","permissions":{"permission":{"level":"gamemasters"}}}}}),
+        root: serde_json::json!({"type":"root","children":{"gamerule":{"type":"literal","permissions":{"permission":{"level":"gamemasters"}}}}}).into(),
     });
     sync.builtin.registries.insert(
         "minecraft:command_argument_type".into(),
@@ -873,7 +873,8 @@ fn guest_rule_tree_comes_from_session_registry() {
         root: serde_json::json!({"type":"root", "children": {
             "gamerule": {"type":"literal", "permissions":{"permission":{"level":"gamemasters"}},
                 "children":{"stale_rule":{"type":"literal"}}}
-        }}),
+        }})
+        .into(),
     });
     sync.builtin.registries.insert(
         "minecraft:command_argument_type".into(),
