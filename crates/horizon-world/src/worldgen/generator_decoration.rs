@@ -530,6 +530,7 @@ impl Decoration {
             shape_ticks: std::cell::RefCell::new(crate::level::Ticks::new(0)),
             last_tag: None,
             floor_bounds: [None; 9],
+            common_features: CommonFeatures::default(),
             shape_capture: std::cell::RefCell::new(Vec::new()),
             full,
         };
@@ -708,9 +709,7 @@ impl World<'_> {
         let slot = (dz * 3 + dx) as usize * sections + section;
         if self.uniform_biomes[slot] == UNKNOWN_BIOME {
             let chunk = ChunkPos::new(cx, cz);
-            let ready = self.region.chunk(cx, cz).is_ok_and(|c| {
-                c.highest_generated_status() >= crate::chunk_status::ChunkStatus::Biomes
-            });
+            let ready = self.has_biomes(cx, cz);
             let values = self
                 .biomes
                 .chunk(chunk)
@@ -725,6 +724,12 @@ impl World<'_> {
             MIXED_BIOMES => None,
             id => Some(BiomeId(id)),
         }
+    }
+    /// Whether chunk `cx`, `cz` is far enough generated to ask for its biomes.
+    fn has_biomes(&self, cx: i32, cz: i32) -> bool {
+        self.region
+            .chunk(cx, cz)
+            .is_ok_and(|c| c.highest_generated_status() >= crate::chunk_status::ChunkStatus::Biomes)
     }
     /// The region chunk slot of chunk `cx`, `cz` (as `uniform_section`).
     fn chunk_slot(&self, cx: i32, cz: i32) -> Option<usize> {
@@ -783,6 +788,19 @@ impl World<'_> {
             }
         }
         Some(found)
+    }
+    /// Whether the biome at `position` has `feature` in its generation settings.
+    fn biome_has_feature(
+        &mut self,
+        position: [i32; 3],
+        feature: FeatureIdentity,
+    ) -> Result<bool, PlacementQueryError> {
+        let biome = self.biome_identity(position)?;
+        let bits = &self.decoration.biome_features[biome.0 as usize];
+        let word = feature.0 as usize / 64;
+        Ok(bits
+            .get(word)
+            .is_some_and(|w| w >> (feature.0 % 64) & 1 != 0))
     }
 }
 /// Advances a feature's random stream with no block storage; every write is
@@ -856,8 +874,44 @@ struct World<'a> {
     /// OCEAN_FLOOR_WG first-available height in it exceeds, once asked.
     /// Heightmaps change only through this world's writes, which raise it.
     floor_bounds: [Option<i32>; 9],
+    common_features: CommonFeatures,
     /// Reusable capture storage for shape updates in this decoration region.
     shape_capture: std::cell::RefCell<Vec<crate::level::ticks::CapturedTick>>,
+}
+/// The placed features every biome of the region's nine chunks has: a biome
+/// check for one of them holds without looking up the biome.
+struct CommonFeatures {
+    /// The region chunks whose biomes `bits` covers, a bit per slot.
+    chunks: u16,
+    /// A bit per `FeatureIdentity`; later ones are never common.
+    bits: [u64; 8],
+}
+impl Default for CommonFeatures {
+    fn default() -> Self {
+        Self {
+            chunks: 0,
+            bits: [u64::MAX; 8],
+        }
+    }
+}
+impl CommonFeatures {
+    /// Adds region chunk `slot`, whose biomes have the features `biomes`.
+    fn add<'a>(&mut self, slot: usize, biomes: impl Iterator<Item = &'a [u64]>) {
+        for features in biomes {
+            for (word, bits) in self.bits.iter_mut().enumerate() {
+                *bits &= features.get(word).copied().unwrap_or(0);
+            }
+        }
+        self.chunks |= 1 << slot;
+    }
+    /// Whether all nine chunks are added and every biome in them has `feature`.
+    fn contains(&self, feature: FeatureIdentity) -> bool {
+        self.chunks == 0x1ff
+            && self
+                .bits
+                .get(feature.0 as usize / 64)
+                .is_some_and(|bits| bits >> (feature.0 % 64) & 1 != 0)
+    }
 }
 /// Read-only `LevelAccess` view of the decoration region for
 /// `BlockState.updateShape` (writes go through `World::set_block`).
@@ -1049,6 +1103,14 @@ impl DecorationWorld for World<'_> {
                 out.push(BiomeId(word as u32 * 64 + bits.trailing_zeros()));
                 bits &= bits - 1;
             }
+        }
+        if let Some(slot) = self.chunk_slot(chunk.x, chunk.z)
+            && self.has_biomes(chunk.x, chunk.z)
+        {
+            let features = &self.decoration.biome_features;
+            let of_biome =
+                |id: &BiomeId| features.get(id.0 as usize).map_or(&[][..], Vec::as_slice);
+            self.common_features.add(slot, out.iter().map(of_biome));
         }
         Ok(out)
     }
@@ -1783,12 +1845,20 @@ impl PlacementContext for World<'_> {
         position: [i32; 3],
         feature: FeatureIdentity,
     ) -> Result<bool, PlacementQueryError> {
-        let biome = self.biome_identity(position)?;
-        let bits = &self.decoration.biome_features[biome.0 as usize];
-        let word = feature.0 as usize / 64;
-        Ok(bits
-            .get(word)
-            .is_some_and(|w| w >> (feature.0 % 64) & 1 != 0))
+        // The zoom picks a quart within two blocks of the position.
+        let [x, _, z] = position;
+        let near = |by: i32| {
+            self.chunk_slot(x.wrapping_add(by) >> 4, z.wrapping_add(by) >> 4)
+                .is_some()
+        };
+        if self.common_features.contains(feature) && near(-2) && near(2) {
+            debug_assert!(
+                self.biome_has_feature(position, feature)
+                    .is_ok_and(|has| has)
+            );
+            return Ok(true);
+        }
+        self.biome_has_feature(position, feature)
     }
     fn block_state(&mut self, position: [i32; 3]) -> Result<BlockStateId, PlacementQueryError> {
         self.region.block_state(position)
@@ -1935,8 +2005,8 @@ pub(crate) fn cannot_snow_fast(settings: BiomeTemperatureSettings, y: i32, sea_l
 #[cfg(test)]
 mod tests {
     use super::{
-        BiomeTemperature, BiomeTemperatureSettings, BlockPos, TemperatureModifier,
-        cannot_freeze_fast, cannot_snow_fast, loot_table_nbt,
+        BiomeTemperature, BiomeTemperatureSettings, BlockPos, CommonFeatures, FeatureIdentity,
+        TemperatureModifier, cannot_freeze_fast, cannot_snow_fast, loot_table_nbt,
     };
     use crate::registry::BlockRegistry;
     use horizon_core::random::{LegacyRandom, RandomSource};
@@ -1973,6 +2043,29 @@ mod tests {
 
     fn state(name: &str) -> crate::registry::BlockStateId {
         registry().default_state(name).unwrap()
+    }
+
+    /// A feature is common once all nine chunks are listed and none of their
+    /// biomes lacks it, be its bit unset or past the end of the biome's bits.
+    #[test]
+    fn common_features_are_those_every_biome_of_the_nine_chunks_has() {
+        let forest: [u64; 3] = [0b1011, 1 << 5, 1];
+        let plains: [u64; 2] = [0b0111, 1 << 5];
+        let mut common = CommonFeatures::default();
+        for slot in 0..9 {
+            assert!(!common.contains(FeatureIdentity(0)), "{slot} chunks");
+            let biomes: &[&[u64]] = match slot {
+                4 => &[&forest, &plains],
+                _ => &[&forest],
+            };
+            common.add(slot, biomes.iter().copied());
+        }
+        let found: Vec<u32> = (0..1000)
+            .filter(|&feature| common.contains(FeatureIdentity(feature)))
+            .collect();
+        assert_eq!(found, [0, 1, 64 + 5]);
+        common.add(0, std::iter::once(&[][..]));
+        assert!(!common.contains(FeatureIdentity(0)));
     }
 
     /// `RandomizableContainer.setBlockEntityLootTable` hands the table to the block
