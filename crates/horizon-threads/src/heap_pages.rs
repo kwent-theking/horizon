@@ -57,22 +57,6 @@ struct Page {
     block: usize,
 }
 
-/// mimalloc's `mi_heap_t`, opaque here.
-#[repr(C)]
-struct Heap {
-    _private: [u8; 0],
-}
-
-unsafe extern "C" {
-    fn mi_heap_main() -> *mut Heap;
-    fn mi_heap_visit_blocks(
-        heap: *mut Heap,
-        visit_all_blocks: bool,
-        visitor: mi::mi_block_visit_fun,
-        arg: *mut std::ffi::c_void,
-    ) -> bool;
-}
-
 unsafe extern "C" fn visit_page(
     _heap: *const mi::mi_heap_t,
     area: *const mi::mi_heap_area_t,
@@ -139,8 +123,8 @@ pub fn report() -> Report {
     let mut pages: Vec<Page> = Vec::with_capacity(WALK_CAPACITY);
     // SAFETY: walks the main heap's pages with a visitor that pushes within the capacity.
     unsafe {
-        mi_heap_visit_blocks(
-            mi_heap_main(),
+        mi::mi_heap_visit_blocks(
+            mi::mi_heap_main(),
             false,
             Some(visit_page),
             (&raw mut pages).cast(),
