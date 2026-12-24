@@ -2298,3 +2298,122 @@ fn a_masked_choice_samples_each_branch_only_where_it_is_chosen() {
     // Both branches were the first cell's branch somewhere.
     assert_eq!(starts_inside, [true; 2]);
 }
+
+/// A sampler asked for some Ys may leave the others as they were, so what a pooled buffer still
+/// held there must not choose a branch: an unread one can fail, and most ignore their mask.
+#[test]
+fn leftover_values_do_not_sample_a_branch_no_needed_y_reads() {
+    /// One value, written only where it is asked for.
+    #[derive(Debug)]
+    struct Selector(f32);
+    impl DensitySampler for Selector {
+        fn sample_value(&self, _: &mut SamplerContext, _: [i32; 3]) -> Result<f32, SampleError> {
+            Ok(self.0)
+        }
+        fn sample_needed(
+            &self,
+            _: &mut SamplerContext,
+            buffer: &mut [f32],
+            volume: DensityVolume,
+            needed: &[u64],
+        ) -> Result<(), SampleError> {
+            let size_y = volume.sizes()[1];
+            for (index, value) in buffer.iter_mut().enumerate() {
+                if (needed[index / size_y] >> (index % size_y)) & 1 == 1 {
+                    *value = self.0;
+                }
+            }
+            Ok(())
+        }
+    }
+    #[derive(Debug)]
+    struct Fails;
+    impl DensitySampler for Fails {
+        fn sample_value(&self, _: &mut SamplerContext, _: [i32; 3]) -> Result<f32, SampleError> {
+            Err(SampleError::ZeroGradientPeriod)
+        }
+    }
+    let selector = |value: f32| -> Arc<dyn DensitySampler> { Arc::new(Selector(value)) };
+    let fails = || -> Arc<dyn DensitySampler> { Arc::new(Fails) };
+    let read: Arc<dyn DensitySampler> = Arc::new(GradientSampler::new(
+        Axis::Y,
+        TilingMode::ClampToEdge,
+        0,
+        8,
+        -1.0,
+        1.0,
+    ));
+    let range = |value, when_in_range, when_out_of_range| -> Arc<dyn DensitySampler> {
+        Arc::new(RangeChoiceSampler {
+            input: selector(value),
+            min_inclusive: 0.0,
+            max_exclusive: 1.0,
+            when_in_range,
+            when_out_of_range,
+        })
+    };
+    let lerp = |value, first, second| -> Arc<dyn DensitySampler> {
+        Arc::new(LerpSampler {
+            alpha: selector(value),
+            first: DensityValue::Sampler(first),
+            second: DensityValue::Sampler(second),
+        })
+    };
+    let interval = |value, below, above| -> Arc<dyn DensitySampler> {
+        Arc::new(
+            IntervalSelectSampler::new(selector(value), vec![1.0], vec![below, above]).unwrap(),
+        )
+    };
+
+    let volume = DensityVolume::new([2, 8, 2], [0; 3], [1; 3]).unwrap();
+    // Not the first cell, and one column not at all.
+    let needed = [0b1010_0000, 0, 0b10, 0b1000_0100];
+    let pooled = |leftover: f32| {
+        let mut context = SamplerContext::cached();
+        context.scratch = vec![vec![leftover; volume.size()]; 8];
+        (context, vec![leftover; volume.size()])
+    };
+    let mut expected = vec![0.0; volume.size()];
+    read.sample_volume(&mut SamplerContext::default(), &mut expected, volume)
+        .unwrap();
+    // Each with the value its buffers still hold, which selects the branch that fails.
+    for (case, sampler, leftover) in [
+        ("in range", range(0.5, read.clone(), fails()), 2.0),
+        ("out of range", range(2.0, fails(), read.clone()), 0.5),
+        ("alpha 0", lerp(0.0, read.clone(), fails()), 1.0),
+        ("alpha 1", lerp(1.0, fails(), read.clone()), 0.0),
+        ("below", interval(0.5, read.clone(), fails()), 2.0),
+        ("above", interval(2.0, fails(), read.clone()), 0.5),
+    ] {
+        let (mut context, mut actual) = pooled(leftover);
+        let sampled = sampler.sample_needed(&mut context, &mut actual, volume, &needed);
+        assert_eq!(sampled, Ok(()), "{case}");
+        for (index, (actual, expected)) in actual.iter().zip(&expected).enumerate() {
+            if (needed[index / 8] >> (index % 8)) & 1 == 1 {
+                assert_eq!(actual.to_bits(), expected.to_bits(), "{case} at {index}");
+            }
+        }
+        let (mut context, mut actual) = pooled(leftover);
+        let sampled = sampler.sample_needed(&mut context, &mut actual, volume, &[0; 4]);
+        assert_eq!(sampled, Ok(()), "{case} with nothing asked for");
+    }
+
+    // The whole volume still samples both ends of a lerp.
+    let (mut context, mut actual) = pooled(0.0);
+    assert_eq!(
+        lerp(0.0, read.clone(), fails()).sample_volume(&mut context, &mut actual, volume),
+        Err(SampleError::ZeroGradientPeriod)
+    );
+    // A mask without a word for every column asks for every value.
+    let sum = BinarySampler {
+        left: Arc::new(ConstantSampler(0.0)),
+        right: read,
+        operation: BinaryOp::Add,
+    };
+    let (mut context, mut actual) = pooled(f32::NAN);
+    sum.sample_volume(&mut context, &mut expected, volume)
+        .unwrap();
+    sum.sample_needed(&mut context, &mut actual, volume, &[0; 3])
+        .unwrap();
+    assert_same_bits(&actual, &expected, format_args!("short mask"));
+}

@@ -447,7 +447,7 @@ impl DensitySampler for RangeChoiceSampler {
     }
 }
 impl RangeChoiceSampler {
-    /// The volume, or with `needed` only the Ys it sets.
+    /// The volume, or with `needed` (a [`usable_mask`]) only the Ys it sets.
     fn sample_choice(
         &self,
         context: &mut SamplerContext,
@@ -458,25 +458,26 @@ impl RangeChoiceSampler {
         check_exact_buffer(buffer, volume)?;
         context.with_buffer(volume.size(), |context, input| {
             sample_with(&*self.input, context, input, volume, needed)?;
+            if let Some(needed) = needed {
+                return self.sample_chosen(context, buffer, input, volume, needed);
+            }
             // The first cell selects the branch that writes directly into the result.
             // A uniform selector never evaluates the other branch. A caller that reads the whole
-            // volume gets the first branch over the whole volume, like vanilla; one that asks
-            // for some Ys gets each branch only where it is chosen.
+            // volume gets the first branch over the whole volume, like vanilla.
             let inside = self.contains(input[0]);
             let (first, other) = if inside {
                 (&self.when_in_range, &self.when_out_of_range)
             } else {
                 (&self.when_out_of_range, &self.when_in_range)
             };
-            let other_value = other.uniform_value(context, volume);
-            if let (Some(value), None) = (other_value, needed) {
-                sample_with(&**first, context, buffer, volume, None)?;
+            if let Some(value) = other.uniform_value(context, volume) {
+                first.sample_volume(context, buffer, volume)?;
                 self.choose_constant(buffer, input, value, !inside);
                 return Ok(());
             }
             let mixed = self.any_selects(input, !inside);
             let mask = if mixed {
-                self.needed_by(input, volume, needed, !inside)
+                self.needed_by(input, volume, None, !inside)
             } else {
                 None
             };
@@ -494,17 +495,8 @@ impl RangeChoiceSampler {
                 self.choose_constant(buffer, input, value, inside);
                 return Ok(());
             }
-            let first_mask = match (needed, &mask) {
-                (Some(needed), Some(_)) => self.needed_by(input, volume, Some(needed), inside),
-                _ => None,
-            };
-            let first_needed = first_mask.as_deref().or(needed);
-            sample_with(&**first, context, buffer, volume, first_needed)?;
+            first.sample_volume(context, buffer, volume)?;
             if !mixed {
-                return Ok(());
-            }
-            if let Some(value) = other_value {
-                self.choose_constant(buffer, input, value, !inside);
                 return Ok(());
             }
             context.with_buffer(volume.size(), |context, scratch| {
@@ -519,6 +511,45 @@ impl RangeChoiceSampler {
                 }
                 Ok(())
             })
+        })
+    }
+
+    /// The Ys `needed` sets, each branch only where `input` chooses it there. `input` can hold
+    /// anything at the other Ys, so they do not count: a branch chosen at none of the Ys asked
+    /// for is not sampled.
+    fn sample_chosen(
+        &self,
+        context: &mut SamplerContext,
+        buffer: &mut [f32],
+        input: &[f32],
+        volume: DensityVolume,
+        needed: &[u64],
+    ) -> Result<(), SampleError> {
+        let chosen = |in_range: bool| {
+            self.needed_by(input, volume, Some(needed), in_range)
+                .filter(|columns| columns.iter().any(|&column| column != 0))
+        };
+        let (inside, outside) = (&self.when_in_range, &self.when_out_of_range);
+        let (inside_needed, outside_needed) = match (chosen(true), chosen(false)) {
+            (None, None) => return Ok(()),
+            (Some(needed), None) => return inside.sample_needed(context, buffer, volume, &needed),
+            (None, Some(needed)) => return outside.sample_needed(context, buffer, volume, &needed),
+            (Some(inside_needed), Some(outside_needed)) => (inside_needed, outside_needed),
+        };
+        if let Some(value) = inside.uniform_value(context, volume) {
+            outside.sample_needed(context, buffer, volume, &outside_needed)?;
+            self.choose_constant(buffer, input, value, true);
+            return Ok(());
+        }
+        inside.sample_needed(context, buffer, volume, &inside_needed)?;
+        if let Some(value) = outside.uniform_value(context, volume) {
+            self.choose_constant(buffer, input, value, false);
+            return Ok(());
+        }
+        context.with_buffer(volume.size(), |context, scratch| {
+            outside.sample_needed(context, scratch, volume, &outside_needed)?;
+            self.choose(buffer, input, scratch);
+            Ok(())
         })
     }
 }
@@ -542,19 +573,23 @@ impl DensityValue {
         }
     }
     /// Samples the volume, or with `needed` only the Ys it sets ([`DensitySampler::sample_needed`]).
+    /// With `may_skip`, a mask that sets none makes no call.
     fn with_volume<T>(
         &self,
         context: &mut SamplerContext,
         volume: DensityVolume,
         needed: Option<&[u64]>,
+        may_skip: bool,
         use_values: impl FnOnce(&mut SamplerContext, Values<'_>) -> Result<T, SampleError>,
     ) -> Result<T, SampleError> {
         match self {
             Self::Constant(value) => use_values(context, Values::Constant(*value)),
             Self::Sampler(sampler) => context.with_buffer(volume.size(), |context, buffer| {
                 match needed {
-                    Some(needed) => sampler.sample_needed(context, buffer, volume, needed)?,
-                    None => sampler.sample_volume(context, buffer, volume)?,
+                    Some(needed) if !may_skip => {
+                        sampler.sample_needed(context, buffer, volume, needed)?;
+                    }
+                    needed => sample_with(&**sampler, context, buffer, volume, needed)?,
                 }
                 use_values(context, Values::Buffer(buffer))
             }),
@@ -679,10 +714,13 @@ impl LerpSampler {
         let first_needed = (self.first).needed(buffer, volume, needed, |alpha| alpha != 1.0);
         let second_needed = (self.second).needed(buffer, volume, needed, |alpha| alpha != 0.0);
         let (first_needed, second_needed) = (first_needed.as_deref(), second_needed.as_deref());
+        // A caller that reads the whole volume still gets the failure of an endpoint no alpha
+        // reads; one that asks for some Ys does not.
+        let may_skip = needed.is_some();
         self.first
-            .with_volume(context, volume, first_needed, |context, first| {
+            .with_volume(context, volume, first_needed, may_skip, |context, first| {
                 self.second
-                    .with_volume(context, volume, second_needed, |_, second| {
+                    .with_volume(context, volume, second_needed, may_skip, |_, second| {
                         let isa = super::arithmetic::density_bulk_isa();
                         match (first, second) {
                             (Values::Constant(a), Values::Constant(b)) => {

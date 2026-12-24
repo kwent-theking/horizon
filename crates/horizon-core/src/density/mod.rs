@@ -664,7 +664,8 @@ fn has_mismatched_cache(root: &Arc<dyn DensitySampler>, context: &SamplerContext
     }
     false
 }
-/// `sample_needed` with a mask of needed Ys, `sample_volume` without one.
+/// `sample_needed` with a mask of needed Ys, `sample_volume` without one. A mask that asks for
+/// no value makes no call: many samplers ignore the mask, and could fail or fill a cache.
 fn sample_with(
     sampler: &dyn DensitySampler,
     context: &mut SamplerContext,
@@ -673,9 +674,16 @@ fn sample_with(
     needed: Option<&[u64]>,
 ) -> Result<(), SampleError> {
     match needed {
+        Some(needed) if asks_for_nothing(needed, volume) => Ok(()),
         Some(needed) => sampler.sample_needed(context, buffer, volume, needed),
         None => sampler.sample_volume(context, buffer, volume),
     }
+}
+/// Whether `needed` is a [`usable_mask`] without a bit for any column of `volume`.
+fn asks_for_nothing(needed: &[u64], volume: DensityVolume) -> bool {
+    let [size_x, _, size_z] = volume.sizes();
+    usable_mask(needed, volume)
+        .is_some_and(|needed| needed[..size_x * size_z].iter().all(|&column| column == 0))
 }
 /// A [`DensitySampler::sample_needed`] mask that has a bit for every Y of every column of
 /// `volume`; any other mask means every value is needed.
