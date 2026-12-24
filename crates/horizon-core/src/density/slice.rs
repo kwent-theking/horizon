@@ -32,6 +32,16 @@ impl DensitySampler for SliceSampler {
     fn pointwise_inputs(&self) -> Option<Vec<&Arc<dyn DensitySampler>>> {
         Some(vec![&self.input])
     }
+    fn limits(
+        &self,
+        context: &mut SamplerContext,
+        volume: DensityVolume,
+    ) -> Result<Option<Limits>, SampleError> {
+        // A horizontal slice has no noise that varies with height.
+        matches!(self.axes, SliceAxes::Y(_))
+            .then(|| Limits::sampled(self, context, volume))
+            .transpose()
+    }
     fn sparse_batch_inputs<'a>(
         &'a self,
         _context: &'a SamplerContext,

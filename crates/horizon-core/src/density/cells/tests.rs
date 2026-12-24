@@ -210,3 +210,228 @@ fn graphs_that_need_the_whole_chunk_keep_it() {
     let sampler = binary(terrain([4, 8, 4]), terrain([8, 4, 8]), BinaryOp::Add);
     assert_terrain_is_the_whole_volume(&*sampler, WorldFields::default, &[], whole);
 }
+
+fn unary(input: Arc<dyn DensitySampler>, operation: UnaryOp) -> Arc<dyn DensitySampler> {
+    Arc::new(UnarySampler { input, operation })
+}
+
+fn slope([from, to]: [i32; 2], [low, high]: [f32; 2]) -> Arc<dyn DensitySampler> {
+    let tiling = TilingMode::ClampToEdge;
+    Arc::new(GradientSampler::new(Axis::Y, tiling, from, to, low, high))
+}
+
+fn between(
+    alpha: Arc<dyn DensitySampler>,
+    first: f32,
+    second: Arc<dyn DensitySampler>,
+) -> Arc<dyn DensitySampler> {
+    Arc::new(LerpSampler {
+        alpha,
+        first: DensityValue::Constant(first),
+        second: DensityValue::Sampler(second),
+    })
+}
+
+const SLOPED: usize = 60;
+
+/// The overworld's final density and its graph's parts: the depth below a rolling ground decides
+/// the sign, but for the noise around it, and caves, slides, thin tunnels and beards follow.
+fn overworld(seed: i64) -> (Arc<dyn DensitySampler>, Vec<Arc<dyn DensitySampler>>) {
+    let flat = |id: usize, base: f32| -> Arc<dyn DensitySampler> {
+        let noise = unary(noise(seed + id as i64), UnaryOp::Multiply(0.4));
+        let input = unary(noise, UnaryOp::Add(base));
+        Arc::new(SliceSampler {
+            input: Arc::new(CachingDensitySampler::new(id, input).unwrap()),
+            axes: SliceAxes::Y(0),
+        })
+    };
+    let minimum = BinaryOp::Minimum {
+        right_min: f32::NEG_INFINITY,
+    };
+    let depth = binary(
+        slope([-64, 320], [1.5, -1.5]),
+        flat(61, -0.5),
+        BinaryOp::Add,
+    );
+    let steep = binary(depth.clone(), flat(62, 5.0), BinaryOp::Multiply);
+    let steep = unary(
+        unary(steep, UnaryOp::LeakyRelu(0.25)),
+        UnaryOp::Multiply(4.0),
+    );
+    let rough = BlendedNoise {
+        xz_scale: 0.25,
+        y_scale: 0.125,
+        xz_factor: 80.0,
+        y_factor: 160.0,
+        smear_scale_multiplier: 8.0,
+    };
+    let rough: Arc<dyn DensitySampler> =
+        Arc::new(rough.compile(&mut LegacyRandom::new(seed)).unwrap());
+    let sloped = binary(steep.clone(), rough.clone(), BinaryOp::Add);
+    let sloped: Arc<dyn DensitySampler> =
+        Arc::new(CachingDensitySampler::new(SLOPED, sloped).unwrap());
+    let entrances = unary(noise(seed + 3), UnaryOp::Multiply(5.0));
+    let ground: Arc<dyn DensitySampler> = Arc::new(RangeChoiceSampler {
+        input: sloped.clone(),
+        min_inclusive: -1_000_000.0,
+        max_exclusive: 1.5625,
+        when_in_range: binary(sloped.clone(), entrances, minimum),
+        when_out_of_range: noise(seed + 4),
+    });
+    let top = between(slope([240, 256], [1.0, 0.0]), -0.078125, ground.clone());
+    let slides = between(slope([-64, -40], [0.0, 1.0]), 0.1171875, top.clone());
+    let blended = Arc::new(BlendDensitySampler {
+        input: slides.clone(),
+    });
+    let axis = |cell_size| graph::UpscaleAxis {
+        mode: graph::UpscaleMode::InterpolateLinear,
+        cell_size,
+    };
+    let coarse = unary(blended, UnaryOp::Multiply(0.64));
+    let upscaled = UpscaleSampler::new(coarse.clone(), [axis(4), axis(8), axis(4)]).unwrap();
+    let density = binary(
+        binary(
+            unary(Arc::new(upscaled), UnaryOp::Squeeze),
+            Arc::new(RangeChoiceSampler {
+                input: self::upscaled(seed + 5, [4, 8, 4]),
+                min_inclusive: -1_000_000.0,
+                max_exclusive: 0.0,
+                when_in_range: Arc::new(ConstantSampler(64.0)),
+                when_out_of_range: self::upscaled(seed + 6, [4, 8, 4]),
+            }),
+            minimum,
+        ),
+        Arc::new(ContextBoundSampler::new(WorldField::Beardifier)),
+        BinaryOp::Add,
+    );
+    let parts = vec![depth, steep, rough, sloped, ground, top, slides, coarse];
+    (density, parts)
+}
+
+/// Samples `sampler` over a chunk as terrain, and checks it against the whole volume: the sign
+/// where a value is negative above `limit`, every bit elsewhere. Returns the rows that are -1 in
+/// every column, and the number of levels at which the noise was sampled.
+fn assert_terrain_has_the_whole_volumes_signs(
+    sampler: &dyn DensitySampler,
+    fields: &WorldFields,
+    limit: i32,
+) -> (usize, usize) {
+    let volume = DensityVolume::new(CHUNK, [-16, -64, 32], [1; 3]).unwrap();
+    let mut expected = vec![0.0; volume.size()];
+    sampler
+        .sample_volume(
+            &mut SamplerContext::cached().with_world_fields(fields.clone()),
+            &mut expected,
+            volume,
+        )
+        .unwrap();
+    let mut context = SamplerContext::cached().with_world_fields(fields.clone());
+    let mut actual = vec![f32::NAN; volume.size()];
+    context
+        .sample_terrain(sampler, &mut actual, volume, limit)
+        .unwrap();
+    let rows = CHUNK[1] as usize;
+    let mut left_out = vec![true; rows];
+    for (index, (&actual, &expected)) in actual.iter().zip(&expected).enumerate() {
+        let row = index % rows;
+        let y = row as i32 - 64;
+        if actual.to_bits() != expected.to_bits() {
+            assert!(
+                y > limit && actual == -1.0 && expected < 0.0,
+                "value {index}"
+            );
+        }
+        left_out[row] &= actual == -1.0;
+    }
+    let noise = &context.caches.as_ref().unwrap()[SLOPED];
+    (
+        left_out.into_iter().filter(|&row| row).count(),
+        noise.volume.unwrap().sizes()[1],
+    )
+}
+
+#[test]
+fn rows_of_certain_air_are_left_out() {
+    let (sampler, _) = overworld(11);
+    let open = WorldFields::default();
+    let (rows, levels) = assert_terrain_has_the_whole_volumes_signs(&*sampler, &open, i32::MIN);
+    // The ground ends near y 64 and the noise cannot lift it by more than about 60 blocks.
+    assert!((160..280).contains(&rows), "{rows} rows");
+    assert_eq!(levels, (384 - rows) / 8 + 1);
+    // The aquifer reads exact values up to its limit, in whole cells.
+    let water = |limit| assert_terrain_has_the_whole_volumes_signs(&*sampler, &open, limit);
+    assert_eq!(water(199), (384 - 264, 34));
+    assert_eq!(water(200), (384 - 272, 35));
+    assert_eq!(water(318), (0, 49));
+    assert_eq!(water(i32::MAX), (0, 49));
+}
+
+#[test]
+fn beards_and_old_terrain_keep_the_rows_they_reach() {
+    let (sampler, _) = overworld(12);
+    let affected = StructureBounds::new([-10, 230, 30], [18, 259, 57]);
+    let piece = RigidPiece {
+        bounds: StructureBounds::new([-2, 242, 38], [6, 250, 45]).unwrap(),
+        adjustment: TerrainAdjustment::BeardThin,
+        ground_level_delta: 1,
+    };
+    let beard = Beardifier::new(vec![piece], Vec::new(), affected);
+    let fields = WorldFields::default().with_field(WorldField::Beardifier, Arc::new(beard));
+    // The rows up to y 259 fill cells up to y 263.
+    assert_eq!(
+        assert_terrain_has_the_whole_volumes_signs(&*sampler, &fields, i32::MIN),
+        (384 - 328, 42)
+    );
+
+    #[derive(Debug)]
+    struct OldTerrain;
+    impl DensityBlender for OldTerrain {
+        fn is_empty(&self) -> bool {
+            false
+        }
+        fn blend_density(&self, position: [i32; 3], input: f32) -> f32 {
+            input + if position[1] == 240 { 9.0 } else { 0.0 }
+        }
+    }
+    let old = WorldFields::default().with_blender(Arc::new(OldTerrain));
+    assert_eq!(
+        assert_terrain_has_the_whole_volumes_signs(&*sampler, &old, i32::MIN),
+        (0, 49)
+    );
+}
+
+#[test]
+fn limits_hold_for_every_sampled_value() {
+    let volumes = [
+        DensityVolume::new([5, 49, 5], [-16, -64, 32], [4, 8, 4]).unwrap(),
+        DensityVolume::new([5, 20, 5], [160, 96, -400], [4, 8, 4]).unwrap(),
+        DensityVolume::new([3, 48, 2], [7, 232, 9], [1; 3]).unwrap(),
+    ];
+    let mut known = 0;
+    for seed in 0..24 {
+        let (_, mut parts) = overworld(seed * 100);
+        // An alpha that covers everything from 0 to 1, and a product of two noises.
+        let alpha = unary(noise(seed), UnaryOp::Clamp { min: 0.0, max: 1.0 });
+        parts.push(between(alpha, -3.0, noise(seed + 1)));
+        parts.push(binary(noise(seed), noise(seed + 1), BinaryOp::Multiply));
+        for (sampler, volume) in parts.iter().flat_map(|part| volumes.map(|v| (part, v))) {
+            let mut context = SamplerContext::cached();
+            let Some(limits) = sampler.limits(&mut context, volume).unwrap() else {
+                continue;
+            };
+            let mut values = vec![0.0; volume.size()];
+            sampler
+                .sample_volume(&mut context, &mut values, volume)
+                .unwrap();
+            for (index, value) in values.iter().enumerate() {
+                let (lower, upper) = (limits.lower[index], limits.upper[index]);
+                assert!(
+                    lower <= *value && *value <= upper,
+                    "{value} is not from {lower} to {upper}: value {index} of {sampler:?}"
+                );
+                known += usize::from(upper.is_finite());
+            }
+        }
+    }
+    assert!(known > 100_000, "{known} known limits");
+}

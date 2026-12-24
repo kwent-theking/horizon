@@ -6,15 +6,17 @@ use super::*;
 #[derive(Debug)]
 pub(super) struct Tiles {
     pub coarse: DensityVolume,
-    pub corners: Vec<(usize, Vec<f32>)>,
+    /// `coarse` without the levels above every tile.
+    pub reached: DensityVolume,
+    pub corners: Vec<(usize, DensityVolume, Vec<f32>)>,
 }
 
 impl Tiles {
-    pub fn get(&self, key: usize) -> Option<&[f32]> {
+    pub fn get(&self, key: usize) -> Option<(DensityVolume, &[f32])> {
         self.corners
             .iter()
-            .find(|(id, _)| *id == key)
-            .map(|(_, v)| v.as_slice())
+            .find(|(id, ..)| *id == key)
+            .map(|(_, volume, v)| (*volume, v.as_slice()))
     }
 }
 
@@ -89,6 +91,7 @@ impl SamplerContext {
             )?;
             self.tiles = Some(Tiles {
                 coarse,
+                reached: coarse,
                 corners: Vec::new(),
             });
             let result = self.with_buffer(w * w * sy, |ctx, scratch| {
@@ -99,13 +102,14 @@ impl SamplerContext {
         }
         for (w, h) in [(4, 8), (8, 4)] {
             if self.splits_into_slabs(sampler, volume, [w, h, w]) {
-                return self.sample_slabs(sampler, output, volume, [w, h, w]);
+                return self.sample_slabs(sampler, output, volume, [w, h, w], negative_limit);
             }
         }
         sampler.sample_volume(self, output, volume)
     }
 
-    /// Whether [`Self::sample_slabs`] of `cell` gives `volume` the bits `sample_volume` gives it.
+    /// Whether [`Self::sample_slabs`] of `cell` gives the rows of `volume` that it samples the
+    /// bits `sample_volume` gives them.
     fn splits_into_slabs(
         &self,
         sampler: &dyn DensitySampler,
@@ -136,23 +140,36 @@ impl SamplerContext {
     /// [`DensitySampler::sample_volume`] one slab of cells along X at a time, so that the graph's
     /// scratch buffers are a slab and not the whole chunk. The interpolations still sample their
     /// corners over the whole chunk at once, and each block's value comes from the same
-    /// operations in the same order.
+    /// operations in the same order. The rows above [`Self::rows_to_sample`] are -1.
     fn sample_slabs(
         &mut self,
         sampler: &dyn DensitySampler,
         output: &mut [f32],
         volume: DensityVolume,
         cell: [i32; 3],
+        negative_limit: i32,
     ) -> Result<(), SampleError> {
+        let rows = self.rows_to_sample(sampler, volume, cell[1] as usize, negative_limit)?;
+        if rows == 0 {
+            output.fill(-1.0);
+            return Ok(());
+        }
         let sizes = volume.sizes().map(|size| size as i32);
         let [x, y, z] = volume.minimum();
-        let coarse = DensityVolume::new(
-            std::array::from_fn(|axis| sizes[axis] / cell[axis] + 1),
-            volume.minimum(),
-            cell,
-        )?;
+        let lattice = |rows: i32| {
+            DensityVolume::new(
+                [
+                    sizes[0] / cell[0] + 1,
+                    rows / cell[1] + 1,
+                    sizes[2] / cell[2] + 1,
+                ],
+                volume.minimum(),
+                cell,
+            )
+        };
         self.tiles = Some(Tiles {
-            coarse,
+            coarse: lattice(sizes[1])?,
+            reached: lattice(rows as i32)?,
             corners: Vec::new(),
         });
         // X is the buffer's outermost axis: a slab is one run of it.
@@ -162,14 +179,39 @@ impl SamplerContext {
             .zip(output.chunks_exact_mut(slab_size))
             .try_for_each(|(dx, output)| {
                 let slab = DensityVolume::new(
-                    [cell[0], sizes[1], sizes[2]],
+                    [cell[0], rows as i32, sizes[2]],
                     [x.wrapping_add(dx), y, z],
                     [1; 3],
                 )?;
-                sampler.sample_volume(self, output, slab)
+                sampler.sample_volume(self, &mut output[..slab.size()], slab)?;
+                fill_above(output, rows, volume.sizes()[1]);
+                Ok(())
             });
         self.tiles = None;
         result
+    }
+
+    /// How many of `volume`'s lowest rows, in whole cells, [`Self::sample_slabs`] samples: every
+    /// value above them is known to be negative and lies above `negative_limit`.
+    fn rows_to_sample(
+        &mut self,
+        sampler: &dyn DensitySampler,
+        volume: DensityVolume,
+        cell_height: usize,
+        negative_limit: i32,
+    ) -> Result<usize, SampleError> {
+        let height = volume.sizes()[1];
+        // `reached` is sound only for inputs that are pointwise without old terrain.
+        if self.fields.blend() {
+            return Ok(height);
+        }
+        let exact = i64::from(negative_limit) + 1 - i64::from(volume.minimum()[1]);
+        let exact = (exact.clamp(0, height as i64) as usize).next_multiple_of(cell_height);
+        if exact == height {
+            return Ok(height);
+        }
+        let negative = sampler.negative_from(self, limits::above(volume, exact)?)?;
+        Ok((exact + negative).next_multiple_of(cell_height))
     }
 
     fn sample_tiles(
@@ -244,6 +286,19 @@ impl SamplerContext {
             }
         }
         Ok(())
+    }
+}
+
+/// Moves the columns of `rows` values at the start of `output` to where columns of `height`
+/// values belong, and fills the rest of each with -1.
+fn fill_above(output: &mut [f32], rows: usize, height: usize) {
+    if rows == height {
+        return;
+    }
+    for column in (0..output.len() / height).rev() {
+        let start = column * height;
+        output.copy_within(column * rows..(column + 1) * rows, start);
+        output[start + rows..start + height].fill(-1.0);
     }
 }
 

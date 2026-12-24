@@ -925,3 +925,29 @@ fn batched_points_and_y0_match_scalar_get3_across_all_isas() {
         }
     }
 }
+
+#[test]
+fn samples_stay_well_inside_the_limit() {
+    let mut random = LegacyRandom::new(5);
+    let points = || {
+        (0..60_000).map(|i| {
+            let i = f64::from(i);
+            [i * 0.0137 - 400.0, i * 0.2371 - 7_000.0, 90.0 - i * 0.0719]
+        })
+    };
+    let largest = |sample: &dyn Fn([f64; 3]) -> f32| {
+        points().fold(0.0_f32, |largest, point| largest.max(sample(point).abs()))
+    };
+    let plain = PerlinNoise::new(&mut random);
+    assert!(largest(&|[x, y, z]| plain.get3(x, y, z)) < 0.9 * PERLIN_LIMIT);
+    // From the lowest to the highest octave of the overworld's terrain noise.
+    for scale in [0.0209, 0.334, 4.28, 684.412] {
+        let smeared = SmearedPerlinNoise::new(&mut random, scale);
+        assert_eq!(smeared.limit(), PERLIN_LIMIT);
+        assert!(largest(&|[x, y, z]| smeared.get3(x, y, z)) < 0.9 * PERLIN_LIMIT);
+    }
+    for scale in [0.0, -1.0, f64::NAN, f64::INFINITY] {
+        let smeared = SmearedPerlinNoise::new(&mut random, scale);
+        assert_eq!(smeared.limit(), f32::INFINITY);
+    }
+}

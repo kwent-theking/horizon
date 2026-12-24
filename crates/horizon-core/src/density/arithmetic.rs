@@ -427,6 +427,40 @@ impl DensitySampler for UnarySampler {
         (!matches!(self.operation, UnaryOp::Minimum(_) | UnaryOp::Maximum(_)))
             .then(|| vec![&self.input])
     }
+    fn limits(
+        &self,
+        context: &mut SamplerContext,
+        volume: DensityVolume,
+    ) -> Result<Option<Limits>, SampleError> {
+        // The result never falls when the input rises, so it keeps the order of the limits.
+        let rises = match self.operation {
+            UnaryOp::Add(value) => value.is_finite(),
+            UnaryOp::Multiply(factor) | UnaryOp::LeakyRelu(factor) => {
+                factor > 0.0 && factor.is_finite()
+            }
+            UnaryOp::Clamp { .. } => self.operation.validate_bounds().is_ok(),
+            _ => false,
+        };
+        if !rises {
+            return Ok(None);
+        }
+        let limits = self.input.limits(context, volume)?;
+        Ok(limits.map(|mut limits| {
+            self.operation.apply_bulk(&mut limits.lower);
+            self.operation.apply_bulk(&mut limits.upper);
+            limits
+        }))
+    }
+    fn negative_from(
+        &self,
+        context: &mut SamplerContext,
+        volume: DensityVolume,
+    ) -> Result<usize, SampleError> {
+        match self.operation {
+            UnaryOp::Squeeze => self.input.negative_from(context, volume),
+            _ => Ok(volume.sizes()[1]),
+        }
+    }
     fn sample_value(
         &self,
         context: &mut SamplerContext,
@@ -563,6 +597,67 @@ impl DensitySampler for BinarySampler {
     fn scalar_matches_volume_inputs(&self) -> Option<Vec<&Arc<dyn DensitySampler>>> {
         matches!(self.operation, BinaryOp::Add | BinaryOp::Subtract)
             .then(|| vec![&self.left, &self.right])
+    }
+    fn limits(
+        &self,
+        context: &mut SamplerContext,
+        volume: DensityVolume,
+    ) -> Result<Option<Limits>, SampleError> {
+        let left = self.left.limits(context, volume)?;
+        match (self.operation, left) {
+            // The minimum is never above an operand: one is enough for its upper limit.
+            (BinaryOp::Minimum { .. }, left) => {
+                let known = match left {
+                    Some(left) => Some(left),
+                    None => self.right.limits(context, volume)?,
+                };
+                Ok(known.map(|mut limits| {
+                    limits.lower.fill(f32::NEG_INFINITY);
+                    limits
+                }))
+            }
+            (BinaryOp::Add | BinaryOp::Multiply, Some(mut left)) => {
+                let Some(right) = self.right.limits(context, volume)? else {
+                    return Ok(None);
+                };
+                if matches!(self.operation, BinaryOp::Add) {
+                    self.operation.apply_bulk(&mut left.lower, &right.lower);
+                    self.operation.apply_bulk(&mut left.upper, &right.upper);
+                } else {
+                    left.multiply(&right);
+                }
+                Ok(Some(left))
+            }
+            _ => Ok(None),
+        }
+    }
+    fn negative_from(
+        &self,
+        context: &mut SamplerContext,
+        volume: DensityVolume,
+    ) -> Result<usize, SampleError> {
+        let mut rows = volume.sizes()[1];
+        match self.operation {
+            BinaryOp::Minimum { .. } => {
+                let left = self.left.negative_from(context, volume)?;
+                Ok(left.min(self.right.negative_from(context, volume)?))
+            }
+            BinaryOp::Add => {
+                // From the first row above everything that the right operand adds.
+                let mut negative = self.left.negative_from(context, volume)?;
+                while negative < rows {
+                    let middle = negative.midpoint(rows);
+                    let above = limits::above(volume, middle)?;
+                    if self.right.uniform_value(context, above) == Some(0.0) {
+                        rows = middle;
+                    } else {
+                        negative = middle + 1;
+                    }
+                }
+                Ok(rows)
+            }
+            _ => Ok(rows),
+        }
     }
     fn sample_value(
         &self,
