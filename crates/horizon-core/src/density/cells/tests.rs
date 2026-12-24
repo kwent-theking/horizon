@@ -435,3 +435,135 @@ fn limits_hold_for_every_sampled_value() {
     }
     assert!(known > 100_000, "{known} known limits");
 }
+
+/// Shaped like the overworld's densities of ore veins, through the compiler that adds slices to
+/// such a graph: some rows, where one slow noise is strong and two others are near zero.
+fn vein() -> Arc<dyn DensitySampler> {
+    use graph::{
+        DensityCompiler, DensityGraph, GraphBinary, GraphNode, GraphUnary, UpscaleAxis, UpscaleMode,
+    };
+    let mut graph = DensityGraph::new();
+    let noises = [(11, 0.01), (12, 0.05), (13, 0.05)].map(|(seed, scale)| {
+        let noise = Arc::new(NoiseSampler {
+            noise: Arc::new(PerlinNoise::new(&mut LegacyRandom::new(seed))),
+            xz_scale: scale,
+            y_scale: scale,
+        });
+        let range = Interval::symmetric(2.0).unwrap();
+        let input = graph.bind(noise, range, 7).unwrap();
+        let axes = [4, 8, 4].map(|cell_size| UpscaleAxis {
+            mode: UpscaleMode::InterpolateLinear,
+            cell_size,
+        });
+        graph.insert(GraphNode::Upscale { input, axes }).unwrap()
+    });
+    let mut node = |node| graph.insert(node).unwrap();
+    let choice = |input, [min, max]: [f32; 2], inside, outside| GraphNode::Choice {
+        input,
+        min,
+        max,
+        inside,
+        outside,
+    };
+    let math = |kind, left, right| GraphNode::Binary { kind, left, right };
+    let [nothing, ore, width, bottom, top, slope, least] =
+        [-1.0, 0.7, 0.15, -60.0, 40.0, 0.01, 0.45].map(|value| node(GraphNode::Constant(value)));
+
+    let strength = node(GraphNode::Cache(noises[0]));
+    let [a, b] = [noises[1], noises[2]].map(|input| {
+        node(GraphNode::Unary {
+            kind: GraphUnary::Abs,
+            input,
+        })
+    });
+    let ridges = node(math(GraphBinary::Maximum, a, b));
+    let ridges = node(math(GraphBinary::Subtract, width, ridges));
+    let mask = node(choice(strength, [-0.2, 0.2], nothing, ridges));
+    let mask = node(GraphNode::Cache(mask));
+
+    // The rows near the ends ask for more strength.
+    let y = node(GraphNode::Gradient {
+        axis: Axis::Y,
+        tiling: TilingMode::ClampToEdge,
+        from: -2048,
+        to: 2048,
+        low: -2048.0,
+        high: 2048.0,
+    });
+    let above = node(math(GraphBinary::Subtract, y, bottom));
+    let below = node(math(GraphBinary::Subtract, top, y));
+    let from_end = node(math(GraphBinary::Minimum, above, below));
+    let from_end = node(GraphNode::Clamp {
+        input: from_end,
+        min: 0.0,
+        max: 20.0,
+    });
+    let bonus = node(math(GraphBinary::Multiply, from_end, slope));
+    let bonus = node(math(GraphBinary::Subtract, bonus, least));
+    let strong = node(math(GraphBinary::Add, strength, bonus));
+
+    let strong = node(choice(strong, [0.0, 1_000_000.0], ore, nothing));
+    let masked = node(choice(mask, [0.0, 1_000_000.0], strong, nothing));
+    let root = node(choice(y, [-60.0, 40.0], masked, nothing));
+    DensityCompiler::new(graph).get_sampler(root).unwrap()
+}
+
+#[test]
+fn positive_rows_hold_every_positive_value_and_keep_its_bits() {
+    let sampler = vein();
+    let bits = |values: &[f32]| values.iter().map(|v| v.to_bits()).collect::<Vec<_>>();
+    let [mut empty, mut cut, mut positive] = [0; 3];
+    for chunk in 0..48 {
+        let [x, y, z] = [16 * chunk, -64, -48 * chunk];
+        let volume = DensityVolume::new([16, 114, 16], [x, y, z], [1; 3]).unwrap();
+        let height = volume.sizes()[1];
+        let mut whole = vec![0.0; volume.size()];
+        sampler
+            .sample_volume(&mut SamplerContext::cached(), &mut whole, volume)
+            .unwrap();
+        let mut context = SamplerContext::cached();
+        let rows = context.positive_rows(&*sampler, volume);
+        for column in whole.chunks_exact(height) {
+            let mut outside = column[..rows.start].iter().chain(&column[rows.end..]);
+            assert!(outside.all(|&value| value < 0.0), "{chunk} {rows:?}");
+        }
+        if rows.is_empty() {
+            empty += 1;
+            continue;
+        }
+        cut += usize::from(rows.len() < 100);
+        positive += whole.iter().filter(|&&value| value > 0.0).count();
+        let minimum = [x, y + rows.start as i32, z];
+        let part = DensityVolume::new([16, rows.len() as i32, 16], minimum, [1; 3]).unwrap();
+        let mut alone = vec![0.0; part.size()];
+        sampler
+            .sample_volume(&mut context, &mut alone, part)
+            .unwrap();
+        for (column, alone) in whole.chunks_exact(height).zip(alone.chunks(rows.len())) {
+            assert_eq!(bits(&column[rows.clone()]), bits(alone), "{chunk} {rows:?}");
+        }
+    }
+    assert!(
+        empty > 0 && cut > 0 && positive > 0,
+        "{empty} {cut} {positive}"
+    );
+}
+
+#[test]
+fn positive_rows_are_every_row_where_nothing_is_known() {
+    let rows = |sampler: &dyn DensitySampler, minimum| {
+        let volume = DensityVolume::new([16, 114, 16], minimum, [1; 3]).unwrap();
+        SamplerContext::cached().positive_rows(sampler, volume)
+    };
+    let below = |input| binary(input, Arc::new(ConstantSampler(-9.0)), BinaryOp::Add);
+    assert_eq!(rows(&ConstantSampler(-1.0), [0, -64, 0]), 0..0);
+    assert_eq!(rows(&*below(upscaled(1, [4, 8, 4])), [0, -64, 0]), 0..0);
+    assert_eq!(rows(&*below(upscaled(1, [8, 4, 8])), [0, -64, 0]), 0..0);
+    // Values around zero, a noise sampled at each block, cells of another size, NaN, and a
+    // volume that starts inside a cell.
+    assert_eq!(rows(&*upscaled(1, [4, 8, 4]), [0, -64, 0]), 0..114);
+    assert_eq!(rows(&*below(noise(1)), [0, -64, 0]), 0..114);
+    assert_eq!(rows(&*below(upscaled(1, [4, 4, 4])), [0, -64, 0]), 0..114);
+    assert_eq!(rows(&ConstantSampler(f32::NAN), [0, -64, 0]), 0..114);
+    assert_eq!(rows(&ConstantSampler(-1.0), [0, -63, 0]), 0..114);
+}

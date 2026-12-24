@@ -274,6 +274,15 @@ pub struct RangeChoiceSampler {
     pub when_out_of_range: Arc<dyn DensitySampler>,
 }
 impl RangeChoiceSampler {
+    /// Whether an input within these limits can take the branch for values inside the range, or
+    /// the one for values outside it.
+    fn can_take(&self, input: Interval, inside: bool) -> bool {
+        if inside {
+            !(input.max() < self.min_inclusive || input.min() >= self.max_exclusive)
+        } else {
+            !(input.min() >= self.min_inclusive && input.max() < self.max_exclusive)
+        }
+    }
     fn contains(&self, value: f32) -> bool {
         value >= self.min_inclusive && value < self.max_exclusive
     }
@@ -448,6 +457,46 @@ impl DensitySampler for RangeChoiceSampler {
             return Some(Interval::NAI);
         }
         Some(Interval::encapsulating(&[inside, outside]).ok()?.widened())
+    }
+    fn layer_ranges(
+        &self,
+        context: &mut SamplerContext,
+        lattice: DensityVolume,
+    ) -> Result<Option<Vec<Interval>>, SampleError> {
+        let Some(input) = self.input.layer_ranges(context, lattice)? else {
+            return Ok(None);
+        };
+        let mut ranges: Vec<Option<Interval>> = vec![None; input.len()];
+        // Each branch is asked only about the layers from the first to the last that can take it.
+        for (branch, inside) in [
+            (&self.when_in_range, true),
+            (&self.when_out_of_range, false),
+        ] {
+            let taken = |input: &Interval| self.can_take(*input, inside);
+            let (Some(first), Some(last)) =
+                (input.iter().position(taken), input.iter().rposition(taken))
+            else {
+                continue;
+            };
+            let layers = limits::layers(lattice, first..last + 1)?;
+            let Some(values) = branch.layer_ranges(context, layers)? else {
+                return Ok(None);
+            };
+            for ((range, input), value) in
+                ranges[first..].iter_mut().zip(&input[first..]).zip(values)
+            {
+                if taken(input) {
+                    *range = Some(match *range {
+                        None => value,
+                        Some(other) if other.is_nai() || value.is_nai() => Interval::NAI,
+                        Some(other) => {
+                            Interval::encapsulating(&[other, value]).unwrap_or(Interval::NAI)
+                        }
+                    });
+                }
+            }
+        }
+        Ok(ranges.into_iter().collect())
     }
 
     fn sample_value(

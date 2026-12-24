@@ -5,6 +5,8 @@ use crate::position::BlockPos;
 pub(super) struct CacheCell {
     pub(super) volume: Option<DensityVolume>,
     pub(super) buffer: Vec<f32>,
+    /// The input's answer to `layer_ranges` for a lattice.
+    ranges: Option<(DensityVolume, Vec<Interval>)>,
     value_key: i64,
     value: f32,
     active: bool,
@@ -14,6 +16,7 @@ impl Default for CacheCell {
         Self {
             volume: None,
             buffer: Vec::new(),
+            ranges: None,
             value_key: 0,
             value: f32::NAN,
             active: false,
@@ -94,6 +97,24 @@ impl DensitySampler for CachingDensitySampler {
         memo: &mut CellRangeMemo,
     ) -> Option<Interval> {
         self.input.cell_range_shared(context, cell, memo)
+    }
+    fn layer_ranges(
+        &self,
+        context: &mut SamplerContext,
+        lattice: DensityVolume,
+    ) -> Result<Option<Vec<Interval>>, SampleError> {
+        if !context.prepare_cache(self.id)? {
+            return self.input.layer_ranges(context, lattice);
+        }
+        if let Some((known, ranges)) = &context.caches.as_ref().unwrap()[self.id].ranges
+            && let Some(layers) = limits::layers_within(*known, lattice)
+        {
+            return Ok(Some(ranges[layers].to_vec()));
+        }
+        let ranges = self.input.layer_ranges(context, lattice)?;
+        let answer = ranges.clone().map(|ranges| (lattice, ranges));
+        context.caches.as_mut().unwrap()[self.id].ranges = answer;
+        Ok(ranges)
     }
 
     fn pointwise_inputs(&self) -> Option<Vec<&Arc<dyn DensitySampler>>> {

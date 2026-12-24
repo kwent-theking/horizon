@@ -133,6 +133,16 @@ impl DensitySampler for UpscaleSampler {
     ) -> Option<Vec<&'a dyn DensitySampler>> {
         self.linear.as_ref()?.slab_inputs(context, cell)
     }
+    fn layer_ranges(
+        &self,
+        context: &mut SamplerContext,
+        lattice: DensityVolume,
+    ) -> Result<Option<Vec<Interval>>, SampleError> {
+        match &self.linear {
+            Some(linear) => linear.layer_ranges(context, lattice),
+            None => Ok(None),
+        }
+    }
     fn negative_from(
         &self,
         context: &mut SamplerContext,

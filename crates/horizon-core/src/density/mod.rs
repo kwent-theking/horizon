@@ -548,6 +548,17 @@ pub trait DensitySampler: std::fmt::Debug + Send + Sync {
         Ok(None)
     }
 
+    /// Limits of the values `sample_volume` writes in each layer of interpolation cells, from the
+    /// lowest one: NAI where none are known. `lattice` holds the corners of the cells. An answer
+    /// also says that a layer gets the same bits in a volume without the layers around it.
+    fn layer_ranges(
+        &self,
+        _context: &mut SamplerContext,
+        _lattice: DensityVolume,
+    ) -> Result<Option<Vec<Interval>>, SampleError> {
+        Ok(None)
+    }
+
     /// The first row of `volume` from which up [`Self::limits`] show every value to be negative,
     /// or the number of rows.
     fn negative_from(
@@ -787,6 +798,13 @@ impl DensitySampler for ConstantSampler {
     ) -> Option<Interval> {
         Some(Interval::exact(self.0).ok()?.widened())
     }
+    fn layer_ranges(
+        &self,
+        context: &mut SamplerContext,
+        lattice: DensityVolume,
+    ) -> Result<Option<Vec<Interval>>, SampleError> {
+        limits::layer_by_layer(self, context, lattice)
+    }
 
     fn pointwise_inputs(&self) -> Option<Vec<&Arc<dyn DensitySampler>>> {
         Some(Vec::new())
@@ -922,6 +940,13 @@ impl DensitySampler for GradientSampler {
             hi = hi.max(v);
         }
         Some(Interval::new(lo, hi).ok()?.widened())
+    }
+    fn layer_ranges(
+        &self,
+        context: &mut SamplerContext,
+        lattice: DensityVolume,
+    ) -> Result<Option<Vec<Interval>>, SampleError> {
+        limits::layer_by_layer(self, context, lattice)
     }
 
     fn pointwise_inputs(&self) -> Option<Vec<&Arc<dyn DensitySampler>>> {

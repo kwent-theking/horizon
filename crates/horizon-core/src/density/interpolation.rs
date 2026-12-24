@@ -1623,6 +1623,46 @@ impl DensitySampler for InterpolatedSampler {
     ) -> Option<Vec<&'a dyn DensitySampler>> {
         (self.cell_size == cell).then(Vec::new)
     }
+    fn layer_ranges(
+        &self,
+        context: &mut SamplerContext,
+        lattice: DensityVolume,
+    ) -> Result<Option<Vec<Interval>>, SampleError> {
+        if !self.pointwise_input || context.sparse || lattice.steps() != self.cell_size {
+            return Ok(None);
+        }
+        let levels = lattice.sizes()[1];
+        context.with_buffer(lattice.size(), |context, corners| {
+            if !self.samples_from_lattice(context, corners, lattice)? {
+                self.input.sample_volume(context, corners, lattice)?;
+                // The blocks of these cells need the same corners.
+                if let Some(sampler) = self.identity {
+                    context.lattice.push(LatticeSamples {
+                        sampler,
+                        volume: lattice,
+                        values: Arc::from(&*corners),
+                    });
+                }
+            }
+            let mut limits = vec![[f32::INFINITY, f32::NEG_INFINITY]; levels];
+            for column in corners.chunks_exact(levels) {
+                for ([low, high], &corner) in limits.iter_mut().zip(column) {
+                    if corner.is_finite() {
+                        (*low, *high) = (low.min(corner), high.max(corner));
+                    } else {
+                        (*low, *high) = (f32::NEG_INFINITY, f32::INFINITY);
+                    }
+                }
+            }
+            // Between its corners a cell holds nothing beyond them but rounding.
+            let layer = |level: &[[f32; 2]]| {
+                let [[low, high], [above_low, above_high]] = [level[0], level[1]];
+                Interval::new(low.min(above_low), high.max(above_high))
+                    .map_or(Interval::NAI, Interval::widened)
+            };
+            Ok(Some(limits.windows(2).map(layer).collect()))
+        })
+    }
     fn negative_from(
         &self,
         context: &mut SamplerContext,

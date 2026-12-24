@@ -429,8 +429,25 @@ impl<R: horizon_core::random::RandomSource, S: MaterialSurfaceQueries>
         &self,
         fill: &super::SurfaceFill,
         top: BlockPos,
-        mut len: usize,
+        len: usize,
     ) -> usize {
+        // Only these rows can hold a vein.
+        let [low, high] = self.context.vein_rows;
+        let bottom = top.y.wrapping_sub(len as i32 - 1);
+        let (first, last) = (top.y.min(high), bottom.max(low));
+        if first < last {
+            return len;
+        }
+        let rows = (first - last) as usize + 1;
+        let misses = self.misses_down_from(fill, BlockPos::new(top.x, first, top.z), rows);
+        if misses == rows {
+            len
+        } else {
+            (top.y - first) as usize + misses
+        }
+    }
+    /// `prefilled_misses` over rows that the densities were sampled over.
+    fn misses_down_from(&self, fill: &super::SurfaceFill, top: BlockPos, mut len: usize) -> usize {
         let sources = &self.context.surface;
         for &key in fill.veins() {
             let Some(source) = sources.densities.get(key) else {

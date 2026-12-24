@@ -1,6 +1,7 @@
 //! Limits of density values that hold without sampling noise at every height, and the rows of a
-//! chunk they prove to be air.
+//! chunk they prove to be air or to hold no positive value.
 use super::*;
+use std::ops::Range;
 
 /// An upper limit below this is negative by more than any rounding.
 pub(super) const NEGATIVE: f32 = -1e-4;
@@ -74,6 +75,99 @@ impl Limits {
             };
         }
     }
+}
+
+impl SamplerContext {
+    /// The rows of `volume` where `sampler` can be positive, from the lowest layer of
+    /// interpolation cells that can hold such a value to the highest: every row where nothing is
+    /// known. Sampled without the other rows they get the same bits.
+    pub fn positive_rows(
+        &mut self,
+        sampler: &dyn DensitySampler,
+        volume: DensityVolume,
+    ) -> Range<usize> {
+        let rows = volume.sizes()[1];
+        for cell in [[4, 8, 4], [8, 4, 8]] {
+            let Some(lattice) = corners(volume, cell) else {
+                continue;
+            };
+            // A sampler that fails here fails, or not, when the volume is sampled.
+            let Ok(Some(ranges)) = sampler.layer_ranges(self, lattice) else {
+                continue;
+            };
+            let can_be_positive = |range: &Interval| range.is_nai() || range.max() >= NEGATIVE;
+            let first = ranges.iter().position(can_be_positive);
+            let last = ranges.iter().rposition(can_be_positive);
+            let height = cell[1] as usize;
+            return match (first, last) {
+                (Some(first), Some(last)) => first * height..rows.min((last + 1) * height),
+                _ => 0..0,
+            };
+        }
+        0..rows
+    }
+}
+
+/// The corners of the cells that `volume` is made of, if it is: only the top layer may be cut
+/// short.
+fn corners(volume: DensityVolume, cell: [i32; 3]) -> Option<DensityVolume> {
+    let steps = cell.map(|size| size as usize);
+    let [size_x, rows, size_z] = volume.sizes();
+    let whole = volume.steps() == [1; 3]
+        && (0..3).all(|axis| volume.minimum()[axis].rem_euclid(cell[axis]) == 0)
+        && size_x.is_multiple_of(steps[0])
+        && size_z.is_multiple_of(steps[2]);
+    if !whole {
+        return None;
+    }
+    let cells = [
+        size_x / steps[0],
+        rows.div_ceil(steps[1]),
+        size_z / steps[2],
+    ];
+    DensityVolume::new(cells.map(|count| count as i32 + 1), volume.minimum(), cell).ok()
+}
+
+/// [`DensitySampler::layer_ranges`] of a sampler that knows the limits of any blocks.
+pub(super) fn layer_by_layer(
+    sampler: &dyn DensitySampler,
+    context: &SamplerContext,
+    lattice: DensityVolume,
+) -> Result<Option<Vec<Interval>>, SampleError> {
+    let [size_x, levels, size_z] = lattice.sizes().map(|size| size as i32);
+    let [step_x, step_y, step_z] = lattice.steps();
+    let [x, _, z] = lattice.minimum();
+    (0..levels as usize - 1)
+        .map(|layer| {
+            let blocks = DensityVolume::new(
+                [(size_x - 1) * step_x, step_y, (size_z - 1) * step_z],
+                [x, lattice.coordinate(1, layer), z],
+                [1; 3],
+            )?;
+            Ok(sampler.cell_range(context, blocks, &mut CellRangeMemo::default()))
+        })
+        .collect()
+}
+
+/// The corners of some of the layers of cells whose corners `lattice` holds.
+pub(super) fn layers(
+    lattice: DensityVolume,
+    layers: Range<usize>,
+) -> Result<DensityVolume, DensityError> {
+    let [size_x, _, size_z] = lattice.sizes();
+    let [x, _, z] = lattice.minimum();
+    DensityVolume::new(
+        [size_x as i32, layers.len() as i32 + 1, size_z as i32],
+        [x, lattice.coordinate(1, layers.start), z],
+        lattice.steps(),
+    )
+}
+
+/// Which layers of `lattice` those of `part` are, if they are.
+pub(super) fn layers_within(lattice: DensityVolume, part: DensityVolume) -> Option<Range<usize>> {
+    let first = part.minimum()[1].checked_sub(lattice.minimum()[1])? / lattice.steps()[1];
+    let range = usize::try_from(first).ok()?..first as usize + part.sizes()[1] - 1;
+    (range.end < lattice.sizes()[1] && layers(lattice, range.clone()) == Ok(part)).then_some(range)
 }
 
 /// `volume` without its lowest `rows`, of which it has more.

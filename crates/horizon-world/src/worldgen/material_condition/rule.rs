@@ -6,11 +6,11 @@ use super::{
 use crate::{registry::BlockStateId, worldgen::DecodeError};
 use horizon_core::{
     density::{DensitySampler, SamplerContext},
-    noise::Noise,
+    noise::{DensityVolume, Noise},
     position::BlockPos,
     random::{PositionalRandom, RandomSource},
 };
-use std::{borrow::Cow, sync::Arc};
+use std::{borrow::Cow, ops::Range, sync::Arc};
 
 #[derive(Clone, Debug)]
 pub enum MaterialRule {
@@ -205,8 +205,9 @@ impl<R: RandomSource> CompiledRule<R> {
                 two_d,
             } => {
                 // The density is never positive there, and the chunk's volume
-                // need not hold it (`MaterialRule::ore_vein_top`).
-                if context.position.y < *low || context.position.y > *high {
+                // need not hold it (`MaterialRule::ore_vein_rows`).
+                let [first, last] = context.vein_rows;
+                if context.position.y < first.max(*low) || context.position.y > last.min(*high) {
                     return Ok(None);
                 }
                 // Densities use the context; randomness uses application coordinates.
@@ -504,36 +505,59 @@ impl MaterialRule {
     /// The highest y at which an ore vein of this rule can place a block
     /// (`MaterialRule::OreVein::positive_y`), `i32::MIN` without veins.
     pub fn ore_vein_top(&self) -> i32 {
-        self.ore_vein_top_within(0, &mut 0)
+        let mut top = i32::MIN;
+        let all = self.visit_ore_veins(0, &mut 0, &mut |_, [low, high]| {
+            if low <= high {
+                top = top.max(high);
+            }
+        });
+        if all { top } else { i32::MAX }
     }
-    fn ore_vein_top_within(&self, depth: usize, nodes: &mut usize) -> i32 {
+    /// The rows of `volume` from the lowest to the highest in which an ore vein
+    /// of this rule can place a block (`SamplerContext::positive_rows`).
+    pub(crate) fn ore_vein_rows(
+        &self,
+        context: &mut SamplerContext,
+        volume: DensityVolume,
+    ) -> Range<usize> {
+        let mut rows = 0..0;
+        let all = self.visit_ore_veins(0, &mut 0, &mut |density, _| {
+            let found = context.positive_rows(&**density, volume);
+            if rows.is_empty() {
+                rows = found;
+            } else if !found.is_empty() {
+                rows = rows.start.min(found.start)..rows.end.max(found.end);
+            }
+        });
+        if all { rows } else { 0..volume.sizes()[1] }
+    }
+    /// Shows `visit` every ore vein's density and `positive_y`. False for a rule
+    /// too large to compile (`CompiledRule::compile`), whose veins stay unknown.
+    fn visit_ore_veins(
+        &self,
+        depth: usize,
+        nodes: &mut usize,
+        visit: &mut dyn FnMut(&Arc<dyn DensitySampler>, [i32; 2]),
+    ) -> bool {
         *nodes += 1;
-        // Larger rules fail to compile (`CompiledRule::compile`); do not
-        // bound them.
         if depth >= 256 || *nodes > 65536 {
-            return i32::MAX;
+            return false;
         }
         match self {
-            Self::Block(_) | Self::Bandlands => i32::MIN,
-            Self::Reference(rule) => rule.ore_vein_top_within(depth + 1, nodes),
+            Self::Block(_) | Self::Bandlands => true,
+            Self::Reference(rule) => rule.visit_ore_veins(depth + 1, nodes, visit),
             Self::OreVein {
-                positive_y: [low, high],
+                density,
+                positive_y,
                 ..
             } => {
-                if low > high {
-                    i32::MIN
-                } else {
-                    *high
-                }
+                visit(density, *positive_y);
+                true
             }
             Self::Sequence(children) => {
-                let mut top = i32::MIN;
-                for child in children {
-                    top = top.max(child.ore_vein_top_within(depth + 1, nodes));
-                }
-                top
+                (children.iter()).all(|child| child.visit_ore_veins(depth + 1, nodes, visit))
             }
-            Self::Condition { then_run, .. } => then_run.ore_vein_top_within(depth + 1, nodes),
+            Self::Condition { then_run, .. } => then_run.visit_ore_veins(depth + 1, nodes, visit),
         }
     }
 }

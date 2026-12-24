@@ -32,6 +32,29 @@ impl DensitySampler for SliceSampler {
     fn pointwise_inputs(&self) -> Option<Vec<&Arc<dyn DensitySampler>>> {
         Some(vec![&self.input])
     }
+    fn layer_ranges(
+        &self,
+        context: &mut SamplerContext,
+        lattice: DensityVolume,
+    ) -> Result<Option<Vec<Interval>>, SampleError> {
+        let SliceAxes::Xz { x, z } = self.axes else {
+            return Ok(None);
+        };
+        if !is_pointwise(&self.input) {
+            return Ok(None);
+        }
+        // The column of cells that holds the one column of blocks.
+        let [_, levels, _] = lattice.sizes();
+        let steps = lattice.steps();
+        let corner = |block: i32, step: i32| block - block.rem_euclid(step);
+        let minimum = [
+            corner(x, steps[0]),
+            lattice.minimum()[1],
+            corner(z, steps[2]),
+        ];
+        let column = DensityVolume::new([2, levels as i32, 2], minimum, steps)?;
+        self.input.layer_ranges(context, column)
+    }
     fn limits(
         &self,
         context: &mut SamplerContext,

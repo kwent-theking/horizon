@@ -275,6 +275,9 @@ struct Context<S> {
     fold_possible: bool,
     biome: Option<Arc<str>>,
     biome_id: Option<u32>,
+    /// The lowest and highest y at which an ore vein's density can be positive
+    /// (`MaterialConditions::limit_ore_veins`).
+    vein_rows: [i32; 2],
 }
 struct CachedNoise {
     name: Arc<str>,
@@ -928,6 +931,7 @@ impl<R: RandomSource, S: MaterialSurfaceQueries> MaterialConditions<R, S> {
                 fold_possible,
                 biome: None,
                 biome_id: None,
+                vein_rows: [i32::MIN, i32::MAX],
             },
             conditions: Vec::new(),
             rules: Vec::new(),
@@ -943,6 +947,11 @@ impl<R: RandomSource, S: MaterialSurfaceQueries> MaterialConditions<R, S> {
         let index = self.conditions.len();
         self.conditions.push(compiled);
         Ok(index)
+    }
+    /// No ore vein's density is positive below or above these y, and the bound
+    /// densities' volume need not hold any other.
+    pub(crate) fn limit_ore_veins(&mut self, rows: [i32; 2]) {
+        self.context.vein_rows = rows;
     }
     pub fn update_xz(&mut self, x: i32, z: i32, gradient_x: i32, gradient_z: i32) {
         self.context.column_revision = self.context.column_revision.wrapping_add(1);
