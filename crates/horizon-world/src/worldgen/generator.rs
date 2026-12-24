@@ -2253,7 +2253,8 @@ enum SurfaceCell {
     Unknown,
     /// A corner lookup failed: only the original lookup may report errors.
     Lookup,
-    Uniform(BiomeId),
+    /// One biome, which this many cells below hold alone too, as far as known.
+    Uniform(BiomeId, u16),
     Mixed(u32),
 }
 struct MixedCell {
@@ -2333,7 +2334,7 @@ impl UniformSurfaceBiomes {
             cell
         };
         match cell {
-            SurfaceCell::Uniform(id) => Some(id),
+            SurfaceCell::Uniform(id, _) => Some(id),
             SurfaceCell::Mixed(index) => {
                 let mixed = &self.mixed[index as usize];
                 Some(mixed.biomes[BiomeZoom::select_corner(p, &mixed.jitter)])
@@ -2342,21 +2343,38 @@ impl UniformSurfaceBiomes {
         }
     }
     /// `get`, and the lowest y down to which the column has the same biome: the
-    /// end of a uniform cell, or the block itself.
+    /// end of the uniform cells below, or the block itself.
     fn run(&mut self, region: &impl BiomeGrid, p: BlockPos) -> Option<(BiomeId, i32)> {
         let id = self.get(region, p)?;
-        let below = match self.last.1 {
-            SurfaceCell::Uniform(_) => p.y.wrapping_sub(2) & 3,
-            _ => 0,
+        let ([x, y, z], SurfaceCell::Uniform(_, known)) = self.last else {
+            return Some((id, p.y));
         };
-        Some((id, p.y.wrapping_sub(below)))
+        let mut below = known;
+        while let SurfaceCell::Uniform(next, more) =
+            self.cell(region, [x, y.wrapping_sub(i32::from(below) + 1), z])
+            && next == id
+        {
+            below += more + 1;
+        }
+        if below != known {
+            self.last.1 = SurfaceCell::Uniform(id, below);
+            let slot = self.slot([x, y, z]).expect("a uniform cell is in `cells`");
+            self.cells[slot] = self.last.1;
+        }
+        let lowest = y.wrapping_sub(i32::from(below)).wrapping_shl(2);
+        Some((id, lowest.wrapping_add(2)))
+    }
+    /// The place of a cell in `cells`, if it has one.
+    fn slot(&self, base: [i32; 3]) -> Option<usize> {
+        let d: [i32; 3] = std::array::from_fn(|i| base[i].wrapping_sub(self.origin[i]));
+        ((0..5).contains(&d[0]) && (0..self.height).contains(&d[1]) && (0..5).contains(&d[2]))
+            .then(|| ((d[0] * 5 + d[2]) * self.height + d[1]) as usize)
     }
     fn cell(&mut self, region: &impl BiomeGrid, base: [i32; 3]) -> SurfaceCell {
-        let d: [i32; 3] = std::array::from_fn(|i| base[i].wrapping_sub(self.origin[i]));
-        if !(0..5).contains(&d[0]) || !(0..self.height).contains(&d[1]) || !(0..5).contains(&d[2]) {
+        let Some(slot) = self.slot(base) else {
             return SurfaceCell::Lookup;
-        }
-        let slot = &mut self.cells[((d[0] * 5 + d[2]) * self.height + d[1]) as usize];
+        };
+        let slot = &mut self.cells[slot];
         if *slot != SurfaceCell::Unknown {
             return *slot;
         }
@@ -2375,7 +2393,7 @@ impl UniformSurfaceBiomes {
             }
         }
         let value = if biomes.iter().all(|id| *id == biomes[0]) {
-            SurfaceCell::Uniform(biomes[0])
+            SurfaceCell::Uniform(biomes[0], 0)
         } else {
             self.mixed.push(MixedCell {
                 jitter: region.zoom().corner_jitter(base),
@@ -4985,9 +5003,10 @@ mod tests {
                     }
                     let region = BiomeRegion::new(chunks, seed).unwrap();
                     let mut cache = UniformSurfaceBiomes::new(pos, -64, 128);
-                    let mut hits = 0;
+                    let (mut hits, mut longest) = (0, 0);
                     for x in 0..16 {
                         for z in 0..16 {
+                            let mut last_run: Option<(BiomeId, i32)> = None;
                             // Include clamped Y, out-of-cache Y, and revisit each
                             // cached proof in the ordinary descending traversal.
                             for y in (-70..70).rev() {
@@ -4996,12 +5015,13 @@ mod tests {
                                 hits += usize::from(shortcut.is_some());
                                 let run = cache.run(&region, p);
                                 assert_eq!(run.map(|(id, _)| id), shortcut);
-                                if let Some((id, low)) = run {
-                                    for y in low..=y {
-                                        let p = BlockPos::new(p.x, y, p.z);
-                                        assert_eq!(region.biome(p).copied(), Ok(id));
-                                    }
+                                // The same run from each of its blocks, of
+                                // which each is compared with its biome below.
+                                if last_run.is_some_and(|(_, low)| low <= y) {
+                                    assert_eq!(run, last_run);
                                 }
+                                longest = longest.max(run.map_or(0, |(_, low)| y - low + 1));
+                                last_run = run;
                                 let actual = shortcut.map_or_else(|| region.biome(p).copied(), Ok);
                                 assert_eq!(actual, region.biome(p).copied());
                             }
@@ -5009,6 +5029,7 @@ mod tests {
                     }
                     if !mixed && pos.x != i32::MIN >> 4 {
                         assert!(hits > 0);
+                        assert!(longest > 128, "{longest}");
                     }
                 }
             }
@@ -5034,6 +5055,41 @@ mod tests {
             }
         }
         assert!(successes > 0 && failures > 0);
+    }
+
+    #[test]
+    fn a_biome_run_reaches_down_to_the_next_biome() {
+        use super::super::biome_chunk::BiomeChunk;
+        use std::convert::Infallible;
+
+        let pos = ChunkPos::new(-3, 5);
+        let chunks = (0..9)
+            .map(|i| {
+                let at = ChunkPos::new(pos.x + i % 3 - 1, pos.z + i / 3 - 1);
+                let mut chunk = BiomeChunk::new(at, -64, 128, BiomeId(7)).unwrap();
+                chunk
+                    .fill(-64, 63, |[_, y, _]| {
+                        Ok::<_, Infallible>(BiomeId(u32::from(y < -4)))
+                    })
+                    .unwrap();
+                chunk
+            })
+            .collect();
+        let region = BiomeRegion::new(chunks, 5).unwrap();
+        let mut cache = UniformSurfaceBiomes::new(pos, -64, 128);
+        for (x, z) in (0..256).map(|i| (i / 16, i % 16)) {
+            for y in (-64..64).rev() {
+                let p = BlockPos::new(pos.x * 16 + x, y, pos.z * 16 + z);
+                let lowest = match y {
+                    -14.. => -14,
+                    // The zoom mixes these blocks from both biomes.
+                    -18..=-15 => y,
+                    _ => -66,
+                };
+                let biome = *region.biome(p).unwrap();
+                assert_eq!(cache.run(&region, p), Some((biome, lowest)), "{p:?}");
+            }
+        }
     }
 
     /// `SurfaceBiomeRegion::new` rejects neighbor chunks whose `(min_y, height)`
