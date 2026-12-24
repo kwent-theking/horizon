@@ -7482,3 +7482,76 @@ fn cached_regions_are_answered_while_another_file_opens() {
     let found = ask(1, false).recv_timeout(wait).unwrap().unwrap();
     assert!(Arc::ptr_eq(&found, &created[0]));
 }
+
+#[test]
+fn heightmaps_of_whole_sections_match_those_read_block_by_block() {
+    use super::*;
+    /// The view without what it knows of whole sections.
+    struct ByBlock<'a>(HeightmapView<'a>);
+    impl HeightmapChunk for ByBlock<'_> {
+        type State = crate::assets::StateFacts;
+        fn min_y(&self) -> i32 {
+            self.0.min_y()
+        }
+        fn height(&self) -> i32 {
+            self.0.height()
+        }
+        fn highest_section_y(&self) -> i32 {
+            self.0.highest_section_y()
+        }
+        fn block_state(&self, x: i32, y: i32, z: i32) -> Self::State {
+            self.0.block_state(x, y, z)
+        }
+    }
+    let mut state = 0x9E37_79B9_7F4A_7C15_u64;
+    let mut random = |bound: u64| {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        state % bound
+    };
+    // Air, then blocks that some, all or none of the heightmaps stop at.
+    let facts: Vec<_> = (0..400)
+        .map(|i| (i == 0, i % 2 == 1, i % 3 == 1, i % 5 == 1))
+        .collect();
+    let tables = SaveTables::for_heightmaps(crate::assets::Properties::for_tests(&facts));
+    let shape = LevelShape::OVERWORLD;
+    let kinds = [
+        HeightmapType::WorldSurface,
+        HeightmapType::OceanFloor,
+        HeightmapType::MotionBlocking,
+        HeightmapType::MotionBlockingNoLeaves,
+    ];
+    for round in 0..60 {
+        let mut chunk = Chunk::empty(0, 0);
+        let filled = random(chunk.sections.len() as u64 + 1) as usize;
+        for section in &mut chunk.sections[..filled] {
+            let (first, distinct) = (random(400), [1, 2, 12, 40, 300][random(5) as usize]);
+            let air = random(3) * 40;
+            let values = std::array::from_fn(|_| {
+                if random(100) < air {
+                    0
+                } else {
+                    ((first + random(distinct)) % 400) as u32
+                }
+            });
+            let blocks = &mut Arc::make_mut(section).blocks;
+            *blocks = Section::from_blocks(&values);
+            if random(4) == 0 {
+                blocks.compress_words();
+            }
+        }
+        let view = || HeightmapView {
+            sections: &chunk.sections,
+            column_min_y: chunk.min_y(),
+            tables: &tables,
+            min_y: shape.min_y,
+            height: shape.height,
+        };
+        let mut maps = kinds.map(|kind| Heightmap::new(kind, shape.min_y, shape.height).unwrap());
+        let mut by_block = maps.clone();
+        Heightmap::prime(&view(), &mut maps.each_mut()).unwrap();
+        Heightmap::prime(&ByBlock(view()), &mut by_block.each_mut()).unwrap();
+        assert_eq!(maps, by_block, "round {round}");
+    }
+}
