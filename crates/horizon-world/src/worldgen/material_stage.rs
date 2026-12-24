@@ -679,7 +679,8 @@ where
                                     // bottom or the write bounds.
                                     if let BandRule::Fill(_, index) = band_rule {
                                         let fill = variants.fill(index);
-                                        if column.fills_runs(fill.block)
+                                        if fill.gradient.is_none()
+                                            && column.fills_runs(fill.block)
                                             && (fill.vein_count == 0
                                                 || worker
                                                     .veins_miss(fill, BlockPos::new(x, y, z))?)
@@ -1201,34 +1202,52 @@ where
                                     )),
                                 };
                                 // A fill is a fixed block preceded only by possible
-                                // ore veins. Stay inside this solid span and stop
-                                // before any mask entry, even if the filter might
-                                // reject it: calling the filter can have effects.
+                                // ore veins and a gradient. Stay inside this solid
+                                // span and stop before any mask entry, even if the
+                                // filter might reject it: calling the filter can
+                                // have effects.
                                 if fresh
                                     && !found_surface
-                                    && let Some(BandRule::Fill(_, id)) = band_rule
+                                    && let Some(BandRule::Fill(rule, id)) = band_rule
                                 {
                                     let fill = variants.fill(id);
+                                    // One block without a gradient is as cheap below.
+                                    let least = 1 + i32::from(fill.gradient.is_none());
                                     let mut low = band_low.max(by0.wrapping_add(ceiling.max(0)));
                                     for &(lo, hi) in column_runs {
                                         if lo <= y && hi >= low {
                                             low = hi.saturating_add(1);
                                         }
                                     }
-                                    if low < y {
+                                    if y - low + 1 >= least {
+                                        let top = BlockPos::new(bx, y, bz);
                                         let len = worker.prefilled_misses(
                                             fill,
-                                            BlockPos::new(bx, y, bz),
+                                            top,
                                             (y - low + 1) as usize,
-                                        );
-                                        if len > 1 {
-                                            blocks.is_uncarvable(fill.block)?;
-                                            let props = chunk.block_properties(fill.block);
-                                            if !props.is_air() && !props.has_fluid() {
-                                                chunk.fill_solid_run(
-                                                    bx, y, bz, len as i32, fill.block,
+                                        ) as i32;
+                                        if len >= least {
+                                            let mut opaque = true;
+                                            for state in std::iter::once(fill.block)
+                                                .chain(fill.gradient.map(|(_, block)| block))
+                                            {
+                                                blocks.is_uncarvable(state)?;
+                                                let props = chunk.block_properties(state);
+                                                opaque &= !props.is_air() && !props.has_fluid();
+                                            }
+                                            if opaque {
+                                                worker.gradient_runs(
+                                                    rule,
+                                                    fill,
+                                                    top,
+                                                    len,
+                                                    |y, len, state| {
+                                                        chunk
+                                                            .fill_solid_run(bx, y, bz, len, state)
+                                                            .map(drop)
+                                                    },
                                                 )?;
-                                                let more = len as i32 - 1;
+                                                let more = len - 1;
                                                 above = above.wrapping_add(more);
                                                 next -= more;
                                                 continue;
@@ -1239,7 +1258,8 @@ where
                                 let mut rule_result = match band_rule {
                                     None => None,
                                     Some(BandRule::Fill(_, id))
-                                        if variants.fill(id).vein_count == 0 =>
+                                        if variants.fill(id).vein_count == 0
+                                            && variants.fill(id).gradient.is_none() =>
                                     {
                                         Some(variants.fill(id).block)
                                     }

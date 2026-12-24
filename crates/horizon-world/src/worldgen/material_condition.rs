@@ -398,6 +398,20 @@ impl DepthRange {
             .wrapping_add(secondary)
     }
 }
+/// Whether a vertical gradient holds at `position`: always at and below `low`,
+/// never at and above `high`, and the less often the higher between them.
+fn gradient_holds(low: i32, high: i32, random: &impl PositionalRandom, position: BlockPos) -> bool {
+    let y = position.y;
+    if y <= low {
+        true
+    } else if y >= high {
+        false
+    } else {
+        let probability = 1.0
+            + ((f64::from(y) - f64::from(low)) / (f64::from(high) - f64::from(low))) * (0.0 - 1.0);
+        f64::from(random.at(position).next_float()) < probability
+    }
+}
 struct Compiled<R: RandomSource> {
     kind: Kind<R>,
     revision: i64,
@@ -854,17 +868,7 @@ impl<R: RandomSource> Compiled<R> {
                 stone <= range.limit(context)
             }
             Kind::Gradient { low, high, random } => {
-                let y = context.position.y;
-                if y <= *low {
-                    true
-                } else if y >= *high {
-                    false
-                } else {
-                    let probability = 1.0
-                        + ((f64::from(y) - f64::from(*low)) / (f64::from(*high) - f64::from(*low)))
-                            * (0.0 - 1.0);
-                    f64::from(random.at(context.position).next_float()) < probability
-                }
+                gradient_holds(*low, *high, random, context.position)
             }
             _ => unreachable!("all recursive and gradient definitions are compiled"),
         };

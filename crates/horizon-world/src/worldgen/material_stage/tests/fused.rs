@@ -231,7 +231,8 @@ fn gradient(name: &str, low: i32, high: i32) -> MaterialCondition {
         false_at_and_above: VerticalAnchor::Absolute(high),
     }
 }
-/// Shaped as the overworld's rule: a floor, a vein, the surface, then stone.
+/// Shaped as the overworld's rule: a floor, a vein, the surface, then deep and
+/// other stone.
 fn overworld_like(salt: u32, cut: bool) -> MaterialRule {
     let vein = |salt| -> Arc<dyn DensitySampler> {
         Arc::new(Vein {
@@ -262,6 +263,11 @@ fn overworld_like(salt: u32, cut: bool) -> MaterialRule {
                 condition(stone_depth(0, false, 0), MaterialRule::Block(GRASS)),
                 condition(stone_depth(0, true, 0), MaterialRule::Block(DIRT)),
             ]),
+        ),
+        // Across the top of the vein.
+        condition(
+            gradient("minecraft:deep", -4, 8),
+            MaterialRule::Block(MYCELIUM),
         ),
         MaterialRule::Block(STONE),
     ])

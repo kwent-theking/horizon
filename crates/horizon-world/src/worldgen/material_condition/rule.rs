@@ -1,7 +1,7 @@
 //! Compiled material rule composition, sharing the condition worker's context.
 use super::{
-    CachedNoise, Compiled, Context, DepthRange, Facts, MaterialCondition, MaterialConditions,
-    MaterialSurfaceQueries, PossibleBiomes, density::MaterialDensitySources,
+    CachedNoise, Compiled, Context, DepthRange, Facts, Kind, MaterialCondition, MaterialConditions,
+    MaterialSurfaceQueries, PossibleBiomes, density::MaterialDensitySources, gradient_holds,
 };
 use crate::{registry::BlockStateId, worldgen::DecodeError};
 use horizon_core::{
@@ -450,32 +450,44 @@ where
     /// veins and then it. Each vein begins with its first density, and a
     /// density that is not positive returns `None` before any random is drawn
     /// or another density is read, so a position every vein misses there gives
-    /// exactly `block`.
+    /// exactly `block`. One vertical gradient may stand among the veins: it
+    /// draws from its own random, so at those positions its block is given
+    /// where it holds, wherever it stands.
     fn fill(&self) -> Option<SurfaceFill> {
-        let (block, veins) = match self {
+        let (block, children) = match self {
             Self::Block(block) => (*block, &[][..]),
             Self::Sequence(children) => {
-                let (last, veins) = children.split_last()?;
+                let (last, children) = children.split_last()?;
                 match last {
-                    Self::Block(block) => (*block, veins),
+                    Self::Block(block) => (*block, children),
                     _ => return None,
                 }
             }
             _ => return None,
         };
-        if veins.len() > SurfaceFill::MAX_VEINS {
-            return None;
-        }
         let mut fill = SurfaceFill {
             block,
             veins: [0; SurfaceFill::MAX_VEINS],
-            vein_count: veins.len(),
+            vein_count: 0,
+            gradient: None,
         };
-        for (slot, vein) in fill.veins.iter_mut().zip(veins) {
-            let Self::OreVein { densities, .. } = vein else {
-                return None;
-            };
-            *slot = densities[0];
+        for (index, child) in children.iter().enumerate() {
+            match child {
+                Self::OreVein { densities, .. } => {
+                    *fill.veins.get_mut(fill.vein_count)? = densities[0];
+                    fill.vein_count += 1;
+                }
+                Self::Condition { condition, rule }
+                    if fill.gradient.is_none()
+                        && matches!(condition.kind, Kind::Gradient { .. }) =>
+                {
+                    let Self::Block(block) = **rule else {
+                        return None;
+                    };
+                    fill.gradient = Some((index, block));
+                }
+                _ => return None,
+            }
         }
         Some(fill)
     }
@@ -584,7 +596,7 @@ impl BandRule {
 }
 /// A rule that gives one block wherever none of its ore veins places one, and
 /// the veins that can stop it: `BandRule::Fill`'s run fill, tested through
-/// `MaterialConditions::veins_miss`.
+/// `MaterialConditions::veins_miss`. A gradient may mix a second block in.
 #[derive(Clone, Copy, Debug)]
 pub struct SurfaceFill {
     /// The block of every position no vein places one at.
@@ -592,6 +604,9 @@ pub struct SurfaceFill {
     /// The veins' first density bindings, in application order.
     pub veins: [usize; Self::MAX_VEINS],
     pub vein_count: usize,
+    /// The place of a vertical gradient in the rule, and the block it gives
+    /// where it holds instead of `block` (`MaterialConditions::gradient_runs`).
+    pub gradient: Option<(usize, BlockStateId)>,
 }
 impl SurfaceFill {
     /// Most veins one run fill tests.
@@ -825,6 +840,46 @@ where
             }
         }
         (low, variant.rule)
+    }
+    /// The blocks a fill of `rule` with a gradient gives the `len` blocks from
+    /// `top` down, where every vein misses: each run's top y, length and block.
+    pub(crate) fn gradient_runs<E>(
+        &self,
+        rule: usize,
+        fill: &SurfaceFill,
+        top: BlockPos,
+        len: i32,
+        mut write: impl FnMut(i32, i32, BlockStateId) -> Result<(), E>,
+    ) -> Result<(), E> {
+        let Some((index, block)) = fill.gradient else {
+            return write(top.y, len, fill.block);
+        };
+        let (low, high, random) = match &self.rules[rule] {
+            CompiledRule::Sequence(children) => match &children[index] {
+                CompiledRule::Condition { condition, .. } => match &condition.kind {
+                    Kind::Gradient { low, high, random } => (*low, *high, random),
+                    _ => unreachable!("`CompiledRule::fill` found a gradient there"),
+                },
+                _ => unreachable!("`CompiledRule::fill` found a condition there"),
+            },
+            _ => unreachable!("a fill with a gradient is a sequence"),
+        };
+        let block_at = |y| {
+            if gradient_holds(low, high, random, BlockPos::new(top.x, y, top.z)) {
+                block
+            } else {
+                fill.block
+            }
+        };
+        let (mut start, mut state) = (top.y, block_at(top.y));
+        for y in (top.y - len + 1..top.y).rev() {
+            let next = block_at(y);
+            if next != state {
+                write(start, start - y, state)?;
+                (start, state) = (y, next);
+            }
+        }
+        write(start, start - (top.y - len), state)
     }
     /// Whether every ore vein of `fill` places nothing at `position`: each
     /// begins with a density test, and a density that is not positive returns
