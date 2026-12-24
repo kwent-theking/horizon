@@ -12,6 +12,8 @@ pub struct InterpolatedSampler {
     /// The input is pointwise ([`is_pointwise`]), so its lattice samples can
     /// come from another volume over the same cells.
     pointwise_input: bool,
+    /// The same where no old terrain is blended in ([`is_pointwise_unblended`]).
+    pointwise_unblended: bool,
     /// `self.input.sample_value` and `self.input.sample_volume` produce bit-identical
     /// results at every position.
     scalar_matches_volume: bool,
@@ -36,6 +38,7 @@ impl InterpolatedSampler {
         }
         Ok(Self {
             pointwise_input: is_pointwise(&input),
+            pointwise_unblended: is_pointwise_unblended(&input),
             scalar_matches_volume: scalar_matches_volume(&input),
             identity: None,
             input,
@@ -422,16 +425,20 @@ impl InterpolatedSampler {
                 // never to the tiled graph. Reuse only this exact sampler.
                 let key = std::ptr::from_ref(self).addr();
                 if tiles.get(key).is_none() {
-                    let mut values = vec![0.0; tiles.coarse.size()];
-                    if !self.samples_from_lattice(context, &mut values, tiles.coarse)? {
-                        self.input
-                            .sample_volume(context, &mut values, tiles.coarse)?;
+                    let lattice = if self.pointwise_unblended {
+                        tiles.reached
+                    } else {
+                        tiles.coarse
+                    };
+                    let mut values = vec![0.0; lattice.size()];
+                    if !self.samples_from_lattice(context, &mut values, lattice)? {
+                        self.input.sample_volume(context, &mut values, lattice)?;
                     }
-                    tiles.corners.push((key, values));
+                    tiles.corners.push((key, lattice, values));
                 }
-                let values = tiles.get(key).unwrap();
-                let offset = tiles.coarse.index_of_block(minimum).unwrap();
-                let [_, sy, sz] = tiles.coarse.sizes();
+                let (lattice, values) = tiles.get(key).unwrap();
+                let offset = lattice.index_of_block(minimum).unwrap();
+                let [_, sy, sz] = lattice.sizes();
                 let [_, len, columns] = coarse.sizes();
                 for (i, dst) in samples.chunks_exact_mut(len).enumerate() {
                     let column = i / columns * sz + i % columns;
@@ -1616,6 +1623,43 @@ impl DensitySampler for InterpolatedSampler {
     ) -> Option<Vec<&'a dyn DensitySampler>> {
         (self.cell_size == cell).then(Vec::new)
     }
+    fn negative_from(
+        &self,
+        context: &mut SamplerContext,
+        volume: DensityVolume,
+    ) -> Result<usize, SampleError> {
+        let rows = volume.sizes()[1];
+        let sizes = volume.sizes().map(|size| size as i32);
+        let whole_cells = volume.steps() == [1; 3]
+            && (0..3).all(|axis| {
+                sizes[axis] % self.cell_size[axis] == 0
+                    && volume.minimum()[axis].rem_euclid(self.cell_size[axis]) == 0
+            });
+        if !whole_cells {
+            return Ok(rows);
+        }
+        let lattice = DensityVolume::new(
+            std::array::from_fn(|axis| sizes[axis] / self.cell_size[axis] + 1),
+            volume.minimum(),
+            self.cell_size,
+        )?;
+        let Some(limits) = self.input.limits(context, lattice)? else {
+            return Ok(rows);
+        };
+        // Everything between negative corners is negative: a corner counts for nothing or for
+        // at least one part in a cell of the result, which is far more than the rounding.
+        let level = limits
+            .upper
+            .chunks_exact(lattice.sizes()[1])
+            .map(|column| {
+                let last =
+                    (column.iter()).rposition(|&upper| upper.is_nan() || upper >= limits::NEGATIVE);
+                last.map_or(0, |level| level + 1)
+            })
+            .max()
+            .unwrap_or(0);
+        Ok(rows.min(level * self.cell_size[1] as usize))
+    }
     fn sparse_batch_inputs<'a>(
         &'a self,
         context: &'a SamplerContext,
@@ -1638,9 +1682,9 @@ impl DensitySampler for InterpolatedSampler {
         let Some(tiles) = &context.tiles else {
             return Some(Interval::NAI);
         };
-        let samples = tiles.get(std::ptr::from_ref(self).addr())?;
-        let offset = tiles.coarse.index_of_block(cell.minimum())?;
-        let [_, sy, sz] = tiles.coarse.sizes();
+        let (lattice, samples) = tiles.get(std::ptr::from_ref(self).addr())?;
+        let offset = lattice.index_of_block(cell.minimum())?;
+        let [_, sy, sz] = lattice.sizes();
         let mut lo = f32::INFINITY;
         let mut hi = f32::NEG_INFINITY;
         for column in [0, sy, sz * sy, (sz + 1) * sy] {

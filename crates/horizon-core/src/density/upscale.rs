@@ -133,6 +133,16 @@ impl DensitySampler for UpscaleSampler {
     ) -> Option<Vec<&'a dyn DensitySampler>> {
         self.linear.as_ref()?.slab_inputs(context, cell)
     }
+    fn negative_from(
+        &self,
+        context: &mut SamplerContext,
+        volume: DensityVolume,
+    ) -> Result<usize, SampleError> {
+        match &self.linear {
+            Some(linear) => linear.negative_from(context, volume),
+            None => Ok(volume.sizes()[1]),
+        }
+    }
     fn sample_value(
         &self,
         context: &mut SamplerContext,

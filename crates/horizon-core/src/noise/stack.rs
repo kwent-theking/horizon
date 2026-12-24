@@ -1,4 +1,4 @@
-use super::perlin::{MIN_LAYER_BATCH, sum_layers_y0};
+use super::perlin::{MIN_LAYER_BATCH, PERLIN_LIMIT, sum_layers_y0};
 use super::{DensityError, DensityVolume, NanRange, PerlinNoise, SimplexNoise, SmearedPerlinNoise};
 use std::any::Any;
 use std::sync::Arc;
@@ -7,6 +7,11 @@ use std::sync::Arc;
 /// volume traversal when vanilla has a distinct bulk arithmetic path.
 pub trait Noise: Any + std::fmt::Debug + Send + Sync {
     fn range(&self) -> Result<[f32; 2], NanRange>;
+    /// No sample is larger than this, or smaller than its negation. Vanilla's declared range of
+    /// a smeared noise is much wider than what it can reach.
+    fn limit(&self) -> f32 {
+        f32::INFINITY
+    }
     fn get2(&self, x: f64, z: f64) -> f32;
     fn get3(&self, x: f64, y: f64, z: f64) -> f32;
     fn add_to_volume(
@@ -63,6 +68,9 @@ impl Noise for PerlinNoise {
     fn range(&self) -> Result<[f32; 2], NanRange> {
         Ok(PerlinNoise::range(self))
     }
+    fn limit(&self) -> f32 {
+        PERLIN_LIMIT
+    }
     fn get2(&self, x: f64, z: f64) -> f32 {
         PerlinNoise::get2(self, x, z)
     }
@@ -98,6 +106,9 @@ impl Noise for PerlinNoise {
 impl Noise for SmearedPerlinNoise {
     fn range(&self) -> Result<[f32; 2], NanRange> {
         SmearedPerlinNoise::range(self)
+    }
+    fn limit(&self) -> f32 {
+        SmearedPerlinNoise::limit(self)
     }
     fn get2(&self, x: f64, z: f64) -> f32 {
         SmearedPerlinNoise::get2(self, x, z)
@@ -202,6 +213,7 @@ pub struct NoiseStack {
     fast: FastLayers,
     y0_fast_path: bool,
     range: [f32; 2],
+    limit: f32,
 }
 
 impl NoiseStack {
@@ -218,6 +230,9 @@ impl NoiseStack {
 impl Noise for NoiseStack {
     fn range(&self) -> Result<[f32; 2], NanRange> {
         Ok(self.range)
+    }
+    fn limit(&self) -> f32 {
+        self.limit
     }
     fn get2(&self, x: f64, z: f64) -> f32 {
         let mut value = 0.0;
@@ -538,11 +553,16 @@ impl NoiseStackBuilder {
             }),
             _ => false,
         };
+        let limit: f32 = (self.layers.iter())
+            .map(|layer| layer.amplitude.abs() * layer.noise.limit())
+            .sum();
         Ok(NoiseStack {
             layers: self.layers.clone(),
             fast,
             y0_fast_path,
             range,
+            // The factor covers the rounding of the sum, here and in a sample.
+            limit: limit * 1.0001,
         })
     }
 }

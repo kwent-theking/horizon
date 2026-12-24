@@ -63,6 +63,12 @@ impl WorldFields {
         self.blender = Some(blender);
         self
     }
+    /// Whether old terrain may change these densities.
+    pub(super) fn blend(&self) -> bool {
+        self.samplers[WorldField::BlendAlpha as usize].is_some()
+            || self.samplers[WorldField::BlendOffset as usize].is_some()
+            || self.blender.as_ref().is_some_and(|b| !b.is_empty())
+    }
 }
 impl SamplerContext {
     pub fn with_world_fields(mut self, fields: WorldFields) -> Self {
@@ -104,6 +110,9 @@ impl DensitySampler for ContextBoundSampler {
             .as_ref()
             .unwrap_or(&self.fallback);
         Some((single_y, vec![resolved]))
+    }
+    fn unblended_inputs(&self) -> Option<Vec<&Arc<dyn DensitySampler>>> {
+        (self.field != WorldField::Beardifier).then(|| vec![&self.fallback])
     }
     fn cell_range(
         &self,
@@ -170,6 +179,19 @@ impl DensitySampler for BlendDensitySampler {
         single_y: bool,
     ) -> Option<(bool, Vec<&'a Arc<dyn DensitySampler>>)> {
         Some((single_y, vec![&self.input]))
+    }
+    fn unblended_inputs(&self) -> Option<Vec<&Arc<dyn DensitySampler>>> {
+        Some(vec![&self.input])
+    }
+    fn limits(
+        &self,
+        context: &mut SamplerContext,
+        volume: DensityVolume,
+    ) -> Result<Option<Limits>, SampleError> {
+        if context.fields.blend() {
+            return Ok(None);
+        }
+        self.input.limits(context, volume)
     }
     fn scalar_matches_volume_inputs(&self) -> Option<Vec<&Arc<dyn DensitySampler>>> {
         Some(vec![&self.input])

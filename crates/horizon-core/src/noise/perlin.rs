@@ -2290,6 +2290,10 @@ impl CornerTerms {
     }
 }
 
+/// A corner gives a sum of two distances from it, and a sample is a mean of corners: distances
+/// up to 1 cannot give more. No sample comes near this, which leaves room for rounding.
+pub(super) const PERLIN_LIMIT: f32 = 2.0;
+
 #[derive(Clone, Debug)]
 pub struct SmearedPerlinNoise {
     base: PerlinNoise,
@@ -2312,6 +2316,15 @@ impl SmearedPerlinNoise {
             Err(super::NanRange)
         } else {
             Ok([-bound, bound])
+        }
+    }
+    /// The smear lowers the distance in Y by at most that distance, and by less than a 1e-6th
+    /// of its scale more: distances stay up to 1.
+    pub(super) fn limit(&self) -> f32 {
+        if self.fudge_y_scale > 0.0 && self.fudge_y_scale < 1e4 {
+            PERLIN_LIMIT
+        } else {
+            f32::INFINITY
         }
     }
     pub fn get2(&self, x: f64, z: f64) -> f32 {

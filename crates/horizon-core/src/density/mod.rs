@@ -33,9 +33,11 @@ pub use program::{
     compare_bit_exact, decide_tier,
 };
 mod interval;
+mod limits;
 mod upscale;
 pub use interpolation::InterpolatedSampler;
 pub use interval::{Interval, IntervalError};
+pub use limits::Limits;
 pub use upscale::UpscaleSampler;
 pub(crate) use upscale::upscale_range;
 mod rounding;
@@ -536,6 +538,26 @@ pub trait DensitySampler: std::fmt::Debug + Send + Sync {
         None
     }
 
+    /// Limits of the values `sample_volume` writes, rounding included, when they are known
+    /// without sampling noise at every height. This samples nothing `sample_volume` would not.
+    fn limits(
+        &self,
+        _context: &mut SamplerContext,
+        _volume: DensityVolume,
+    ) -> Result<Option<Limits>, SampleError> {
+        Ok(None)
+    }
+
+    /// The first row of `volume` from which up [`Self::limits`] show every value to be negative,
+    /// or the number of rows.
+    fn negative_from(
+        &self,
+        _context: &mut SamplerContext,
+        volume: DensityVolume,
+    ) -> Result<usize, SampleError> {
+        Ok(volume.sizes()[1])
+    }
+
     /// [`Self::sample_volume`] for a caller that reads only the Ys set in `needed`: bit `y` of
     /// `needed[column]`, X/Z columns in buffer order. The other values may differ.
     fn sample_needed(
@@ -555,6 +577,10 @@ pub trait DensitySampler: std::fmt::Debug + Send + Sync {
     /// conservative answer.
     fn pointwise_inputs(&self) -> Option<Vec<&Arc<dyn DensitySampler>>> {
         None
+    }
+    /// Like [`Self::pointwise_inputs`], for a chunk that does not blend with old terrain.
+    fn unblended_inputs(&self) -> Option<Vec<&Arc<dyn DensitySampler>>> {
+        self.pointwise_inputs()
     }
     /// `Some(inputs)` when `sample_volume` over a chunk gives every block the bits it gives over
     /// a slab of whole `cell`s of that chunk, whenever `inputs` do. An interpolation of that
@@ -600,13 +626,25 @@ pub trait DensitySampler: std::fmt::Debug + Send + Sync {
 }
 /// Whether every sampler reachable from `root` is pointwise.
 pub fn is_pointwise(root: &Arc<dyn DensitySampler>) -> bool {
+    every_sampler_has(root, <dyn DensitySampler>::pointwise_inputs)
+}
+/// [`is_pointwise`] for a chunk that does not blend with old terrain.
+fn is_pointwise_unblended(root: &Arc<dyn DensitySampler>) -> bool {
+    every_sampler_has(root, <dyn DensitySampler>::unblended_inputs)
+}
+type Inputs<'a> = Option<Vec<&'a Arc<dyn DensitySampler>>>;
+/// Whether `inputs` answers for every sampler it reaches from `root`.
+fn every_sampler_has(
+    root: &Arc<dyn DensitySampler>,
+    inputs: for<'a> fn(&'a (dyn DensitySampler + 'static)) -> Inputs<'a>,
+) -> bool {
     let mut seen = std::collections::HashSet::new();
     let mut stack = vec![root];
     while let Some(sampler) = stack.pop() {
         if !seen.insert(Arc::as_ptr(sampler) as *const () as usize) {
             continue;
         }
-        match sampler.pointwise_inputs() {
+        match inputs(&**sampler) {
             Some(inputs) => stack.extend(inputs),
             None => return false,
         }
@@ -634,18 +672,7 @@ fn is_sparse_batchable(
     true
 }
 fn scalar_matches_volume(root: &Arc<dyn DensitySampler>) -> bool {
-    let mut seen = std::collections::HashSet::new();
-    let mut stack = vec![root];
-    while let Some(sampler) = stack.pop() {
-        if !seen.insert(Arc::as_ptr(sampler) as *const () as usize) {
-            continue;
-        }
-        match sampler.scalar_matches_volume_inputs() {
-            Some(inputs) => stack.extend(inputs),
-            None => return false,
-        }
-    }
-    true
+    every_sampler_has(root, <dyn DensitySampler>::scalar_matches_volume_inputs)
 }
 fn has_mismatched_cache(root: &Arc<dyn DensitySampler>, context: &SamplerContext) -> bool {
     if context.caches.is_none() {
@@ -773,6 +800,13 @@ impl DensitySampler for ConstantSampler {
     fn uniform_value(&self, _: &SamplerContext, _: DensityVolume) -> Option<f32> {
         Some(self.0)
     }
+    fn limits(
+        &self,
+        _: &mut SamplerContext,
+        volume: DensityVolume,
+    ) -> Result<Option<Limits>, SampleError> {
+        Ok(Some(Limits::uniform(self.0, self.0, volume.size())))
+    }
     fn sample_volume(
         &self,
         _: &mut SamplerContext,
@@ -899,6 +933,13 @@ impl DensitySampler for GradientSampler {
     fn sample_value(&self, _: &mut SamplerContext, position: [i32; 3]) -> Result<f32, SampleError> {
         self.compute(position[self.axis as usize])
     }
+    fn limits(
+        &self,
+        context: &mut SamplerContext,
+        volume: DensityVolume,
+    ) -> Result<Option<Limits>, SampleError> {
+        Limits::sampled(self, context, volume).map(Some)
+    }
     fn sample_volume(
         &self,
         _: &mut SamplerContext,
@@ -952,6 +993,14 @@ pub struct NoiseSampler {
 impl DensitySampler for NoiseSampler {
     fn pointwise_inputs(&self) -> Option<Vec<&Arc<dyn DensitySampler>>> {
         Some(Vec::new())
+    }
+    fn limits(
+        &self,
+        _: &mut SamplerContext,
+        volume: DensityVolume,
+    ) -> Result<Option<Limits>, SampleError> {
+        let limit = self.noise.limit();
+        Ok(Some(Limits::uniform(-limit, limit, volume.size())))
     }
     fn sample_value(
         &self,

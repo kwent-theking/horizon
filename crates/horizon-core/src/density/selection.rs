@@ -382,6 +382,39 @@ impl DensitySampler for RangeChoiceSampler {
             &self.when_out_of_range,
         ])
     }
+    fn limits(
+        &self,
+        context: &mut SamplerContext,
+        volume: DensityVolume,
+    ) -> Result<Option<Limits>, SampleError> {
+        let Some(input) = self.input.limits(context, volume)? else {
+            return Ok(None);
+        };
+        let in_range = |index: usize| {
+            input.lower[index] >= self.min_inclusive && input.upper[index] < self.max_exclusive
+        };
+        let out_of_range = |index: usize| {
+            input.upper[index] < self.min_inclusive || input.lower[index] >= self.max_exclusive
+        };
+        // Rows are left out from the top down: only the branch taken there matters.
+        let top = volume.size() - 1;
+        let branch = if in_range(top) {
+            &self.when_in_range
+        } else if out_of_range(top) {
+            &self.when_out_of_range
+        } else {
+            return Ok(None);
+        };
+        let limits = branch.limits(context, volume)?;
+        Ok(limits.map(|mut limits| {
+            if in_range(top) {
+                limits.keep(in_range);
+            } else {
+                limits.keep(out_of_range);
+            }
+            limits
+        }))
+    }
     fn scalar_matches_volume_inputs(&self) -> Option<Vec<&Arc<dyn DensitySampler>>> {
         Some(vec![
             &self.input,
@@ -541,6 +574,16 @@ impl DensityValue {
             Self::Sampler(sampler) => sampler.sample_value(context, position),
         }
     }
+    fn limits(
+        &self,
+        context: &mut SamplerContext,
+        volume: DensityVolume,
+    ) -> Result<Option<Limits>, SampleError> {
+        match self {
+            Self::Constant(value) => ConstantSampler(*value).limits(context, volume),
+            Self::Sampler(sampler) => sampler.limits(context, volume),
+        }
+    }
     /// Samples the volume, or with `needed` only the Ys it sets ([`DensitySampler::sample_needed`]).
     fn with_volume<T>(
         &self,
@@ -609,6 +652,44 @@ impl DensitySampler for LerpSampler {
     }
     fn scalar_matches_volume_inputs(&self) -> Option<Vec<&Arc<dyn DensitySampler>>> {
         self.pointwise_inputs()
+    }
+    fn limits(
+        &self,
+        context: &mut SamplerContext,
+        volume: DensityVolume,
+    ) -> Result<Option<Limits>, SampleError> {
+        let Some(alpha) = self.alpha.limits(context, volume)? else {
+            return Ok(None);
+        };
+        let Some(mut limits) = self.first.limits(context, volume)? else {
+            return Ok(None);
+        };
+        let Some(second) = self.second.limits(context, volume)? else {
+            return Ok(None);
+        };
+        for index in 0..volume.size() {
+            let ends = (alpha.lower[index], alpha.upper[index]);
+            if ends == (0.0, 0.0) {
+                continue;
+            }
+            let (lower, upper) = (&mut limits.lower[index], &mut limits.upper[index]);
+            let (low, high) = (second.lower[index], second.upper[index]);
+            (*lower, *upper) = if ends == (1.0, 1.0) {
+                (low, high)
+            } else if ends.0 >= 0.0 && ends.1 <= 1.0 && low <= high && lower <= upper {
+                // A mean of both. Rounding can only take it past them for an alpha near 1.
+                let (low, high) = (low.min(*lower), high.max(*upper));
+                let rounding = if ends.1 > 0.999 {
+                    low.abs().max(high.abs()) * 1e-6
+                } else {
+                    0.0
+                };
+                (low - rounding, high + rounding)
+            } else {
+                (f32::NEG_INFINITY, f32::INFINITY)
+            };
+        }
+        Ok(Some(limits))
     }
     fn cell_range(
         &self,
