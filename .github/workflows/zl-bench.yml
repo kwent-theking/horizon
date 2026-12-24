@@ -1,0 +1,120 @@
+name: zlib levels
+on:
+  push:
+    branches: ['ci/zl-bench']
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: windows-latest
+    timeout-minutes: 15
+    steps:
+      - shell: bash
+        run: |
+          mkdir -p zl/src && cd zl
+          cat > Cargo.toml <<'T'
+          [package]
+          name = "zl"
+          version = "0.0.0"
+          edition = "2024"
+          [dependencies]
+          flate2 = { version = "=1.1.11", default-features = false, features = ["zlib-rs", "runtime_detection"] }
+          zlib-rs = "=0.6.10"
+          sirocco = "=0.4.2"
+          zenflate = "=0.6.1"
+          [profile.release]
+          lto = "thin"
+          codegen-units = 1
+          T
+          cat > src/main.rs <<'R'
+          //! zl STEP FILE.mca...: size and time of zlib levels on the raw records of every STEP-th chunk, one thread.
+          use flate2::{Compress, Compression, Decompress, FlushCompress, FlushDecompress};
+          use std::time::Instant;
+          fn main() {
+              let mut args = std::env::args().skip(1);
+              let step: usize = args.next().unwrap().parse().unwrap();
+              let mut raw = Vec::new();
+              for file in args {
+                  let b = std::fs::read(file).unwrap();
+                  for i in (0..1024).step_by(step) {
+                      let o = u32::from_be_bytes(b[i * 4..i * 4 + 4].try_into().unwrap());
+                      if o == 0 { continue; }
+                      let s = (o >> 8) as usize * 4096;
+                      let n = u32::from_be_bytes(b[s..s + 4].try_into().unwrap()) as usize;
+                      if b[s + 4] != 2 { continue; }
+                      let mut out = Vec::with_capacity(4 << 20);
+                      Decompress::new(true).decompress_vec(&b[s + 5..s + 4 + n], &mut out, FlushDecompress::Finish).unwrap();
+                      out.shrink_to_fit();
+                      raw.push(out);
+                  }
+              }
+              let n = raw.len() as f64;
+              println!("chunks {} raw KB each {:.1}", raw.len(), raw.iter().map(Vec::len).sum::<usize>() as f64 / n / 1024.0);
+              let mut out = Vec::with_capacity(4 << 20);
+              for round in 0..2 {
+                  for level in [6u32, 5, 4, 3, 2, 1] {
+                      let mut z = Compress::new(Compression::new(level), true);
+                      let (mut bytes, mut sectors, mut time) = (0usize, 0usize, 0.0f64);
+                      for r in &raw {
+                          out.clear();
+                          let t = Instant::now();
+                          z.reset();
+                          z.compress_vec(r, &mut out, FlushCompress::Finish).unwrap();
+                          time += t.elapsed().as_secs_f64();
+                          bytes += out.len();
+                          sectors += (out.len() + 5).div_ceil(4096);
+                          if round == 0 {
+                              let mut back = Vec::with_capacity(r.len() + 64);
+                              Decompress::new(true).decompress_vec(&out, &mut back, FlushDecompress::Finish).unwrap();
+                              assert!(back == *r);
+                          }
+                      }
+                      println!("round {round} zlib-rs level {level} KB {:.2} sectors {:.3} ms {:.3}", bytes as f64 / n / 1024.0, sectors as f64 / n, time * 1000.0 / n);
+                  }
+                  for level in [9u8, 8, 7, 6, 5, 4, 3, 2, 1] {
+                      let mut z = sirocco::deflate::Encoder::new(sirocco::Format::Zlib, sirocco::deflate::Level::new(level));
+                      let mut buf = vec![0u8; 4 << 20];
+                      let (mut bytes, mut sectors, mut time) = (0usize, 0usize, 0.0f64);
+                      for r in &raw {
+                          let t = Instant::now();
+                          z.reset();
+                          let p = z.compress(r, &mut buf, sirocco::deflate::Flush::Finish);
+                          time += t.elapsed().as_secs_f64();
+                          assert!(p.done);
+                          let len = p.output.len();
+                          bytes += len;
+                          sectors += (len + 5).div_ceil(4096);
+                          if round == 0 {
+                              let mut back = Vec::with_capacity(r.len() + 64);
+                              Decompress::new(true).decompress_vec(&buf[..len], &mut back, FlushDecompress::Finish).unwrap();
+                              assert!(back == *r);
+                          }
+                      }
+                      println!("round {round} sirocco level {level} KB {:.2} sectors {:.3} ms {:.3}", bytes as f64 / n / 1024.0, sectors as f64 / n, time * 1000.0 / n);
+                  }
+                  for level in [9u32, 7, 6, 5, 4, 3, 2, 1] {
+                      let mut z = zenflate::Compressor::new(zenflate::CompressionLevel::libdeflate(level));
+                      let mut buf = vec![0u8; 4 << 20];
+                      let (mut bytes, mut sectors, mut time) = (0usize, 0usize, 0.0f64);
+                      for r in &raw {
+                          let t = Instant::now();
+                          let len = z.zlib_compress(r, &mut buf, zenflate::Unstoppable).unwrap();
+                          time += t.elapsed().as_secs_f64();
+                          bytes += len;
+                          sectors += (len + 5).div_ceil(4096);
+                          if round == 0 {
+                              let mut back = Vec::with_capacity(r.len() + 64);
+                              Decompress::new(true).decompress_vec(&buf[..len], &mut back, FlushDecompress::Finish).unwrap();
+                              assert!(back == *r);
+                          }
+                      }
+                      println!("round {round} zenflate level {level} KB {:.2} sectors {:.3} ms {:.3}", bytes as f64 / n / 1024.0, sectors as f64 / n, time * 1000.0 / n);
+                  }
+              }
+          }
+          R
+          cargo build --release
+      - uses: actions/upload-artifact@v4
+        with:
+          name: zl
+          path: zl/target/release/zl.exe
