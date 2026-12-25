@@ -1,0 +1,44 @@
+name: structure-check
+on:
+  push:
+    branches: [claude/project-thread-rm0xpv]
+permissions:
+  contents: read
+env:
+  SHA: ed38beaace62be752f9ccbc0e3aeaf8f5b76b8fc
+  CARGO_TERM_COLOR: never
+jobs:
+  game:
+    if: github.repository == 'kwent-theking/horizon'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 110
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with: {path: scripts, persist-credentials: false}
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with: {ref: 'ed38beaace62be752f9ccbc0e3aeaf8f5b76b8fc', path: src, persist-credentials: false}
+      - name: Packages
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq libxkbcommon-x11-dev libwayland-dev libx11-xcb-dev libfontconfig-dev libvulkan-dev libasound2-dev libudev-dev mesa-vulkan-drivers openjdk-25-jdk-headless xvfb mold > /dev/null
+      # Only programs built from the source, no game files.
+      - id: bins
+        uses: actions/cache@v4
+        with: {path: bins, key: 'structure-check-ed38beaace62be752f9ccbc0e3aeaf8f5b76b8fc'}
+      - if: steps.bins.outputs.cache-hit != 'true'
+        working-directory: src
+        run: |
+          sudo fallocate -l 12G /mnt/extra.swap && sudo chmod 600 /mnt/extra.swap && sudo mkswap /mnt/extra.swap >/dev/null && sudo swapon /mnt/extra.swap
+          rustup update stable --no-self-update >/dev/null 2>&1; rustc --version
+          CARGO_INCREMENTAL=0 cargo build --locked --profile fast -p horizon-game -p horizon-ctl -p horizon-prepare 2>&1 | tail -5
+          mkdir -p ../bins && cp target/fast/{horizon-client,horizon-ctl,horizon-prepare} ../bins/
+      - name: Download and prepare the game outside the checkout
+        run: |
+          export JAVA_HOME=/usr/lib/jvm/java-25-openjdk-amd64
+          python3 scripts/fetch.py "$RUNNER_TEMP/mc" 26.4.1
+          bins/horizon-prepare --prepare --root src --minecraft-dir "$RUNNER_TEMP/mc" --server-jar "$RUNNER_TEMP/mc/server.jar" --java-home $JAVA_HOME --output "$RUNNER_TEMP/res" 2>&1 | tail -8
+      - name: Play
+        run: |
+          s=$(mktemp -d /tmp/play.XXXX); mkdir -p $s/game
+          export HORIZON_HOME=$s/home HORIZON_LAUNCHER_HOME=$s/launcher XDG_DATA_HOME=$s/data XDG_CONFIG_HOME=$s/config HORIZON_LAUNCHER_NO_SELF_UPDATE=1 HORIZON_NO_AUDIO=1
+          timeout 1200 xvfb-run -a python3 scripts/play.py bins "$RUNNER_TEMP/res" $s || { tail -40 $s/ctl*.log; exit 1; }
