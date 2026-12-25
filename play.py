@@ -15,14 +15,14 @@ def cmd(text):
     print("cmd", text[:60], "->", ctl("command", text)[:200], flush=True); time.sleep(.6)
 def stand():
     for _ in range(8):
-        cmd("tp @s 0.5 151 2.5 180 30"); time.sleep(1.5)
+        cmd("tp @s 0.5 151 2.5 180 30"); cmd("fill -3 150 -3 9 150 9 stone"); cmd("tp @s 0.5 151 2.5 180 30"); time.sleep(1.5)
         text = ctl("state"); pos = re.search(r'"(?:pos|position)":\s*(\[[^]]*\]|\{[^}]*\})', text)
-        print("at", pos and pos.group(1), "|", ctl("messages", 3)[:500], flush=True)
+        print("at", pos and pos.group(1), flush=True)
         if pos and re.search(r"\b15[0-2]\.", pos.group(1)): return
 launch()
 print(ctl("resume", check=False)[:200])
 cmd("gamerule advance_time false"); cmd("gamemode creative")
-cmd("fill -3 150 -3 9 150 9 stone"); stand()
+stand()
 def blocks(kind): cmd(f"fill 1 151 0 3 151 0 {kind}")
 blocks("gold_block")
 cmd('setblock 0 151 0 structure_block[mode=save]{mode:"SAVE",name:"demo:house/small",posX:1,posY:0,posZ:0,sizeX:3,sizeY:1,sizeZ:1,ignoreEntities:1b,rotation:"NONE",mirror:"NONE",integrity:1.0f,author:"x",metadata:""}')
