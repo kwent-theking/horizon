@@ -1,5 +1,5 @@
 # Saves a structure in the real game and prints what happened to its file: names, modes and hashes only.
-import hashlib, json, os, pathlib, subprocess, sys, time
+import hashlib, json, os, pathlib, re, subprocess, sys, time
 bins, resources, scratch = (pathlib.Path(a).resolve() for a in sys.argv[1:4])
 sock = scratch / "ctl.sock"
 def ctl(*args, check=True, timeout=400):
@@ -8,14 +8,21 @@ def ctl(*args, check=True, timeout=400):
     if check and r.returncode: raise SystemExit(f"ctl {args}: {text[-3000:]}")
     return text
 def launch():
-    print("launch:", ctl("launch", "--game", bins / "horizon-client", "--world", "W", "--creative", "--offscreen", "--wait",
+    print("launch:", ctl("launch", "--game", bins / "horizon-client", "--world", "W", "--creative", "--seed", "1", "--offscreen", "--wait",
                          "--resources", resources, "--game-dir", scratch / "game")[:300], flush=True)
     ctl("wait-ready", 300)
 def cmd(text):
-    ctl("command", text); time.sleep(.4)
+    print("cmd", text[:60], "->", ctl("command", text)[:200], flush=True); time.sleep(.6)
+def stand():
+    for _ in range(8):
+        cmd("tp @s 0.5 151 2.5 180 30"); time.sleep(1.5)
+        text = ctl("state"); pos = re.search(r'"(?:pos|position)":\s*(\[[^]]*\]|\{[^}]*\})', text)
+        print("at", pos and pos.group(1), "|", ctl("messages", 3)[:500], flush=True)
+        if pos and re.search(r"\b15[0-2]\.", pos.group(1)): return
 launch()
+print(ctl("resume", check=False)[:200])
 cmd("gamerule advance_time false"); cmd("gamemode creative")
-cmd("fill -3 150 -3 9 150 9 stone"); cmd("tp @s 0.5 151 2.5 180 30"); time.sleep(2)
+cmd("fill -3 150 -3 9 150 9 stone"); stand()
 def blocks(kind): cmd(f"fill 1 151 0 3 151 0 {kind}")
 blocks("gold_block")
 cmd('setblock 0 151 0 structure_block[mode=save]{mode:"SAVE",name:"demo:house/small",posX:1,posY:0,posZ:0,sizeX:3,sizeY:1,sizeZ:1,ignoreEntities:1b,rotation:"NONE",mirror:"NONE",integrity:1.0f,author:"x",metadata:""}')
@@ -49,7 +56,7 @@ last = ctl("messages", 1); h.chmod(0o755)
 print(f"\n## 5 emerald, the folder can't be listed: must save\nchat: {last}\nsmall.nbt {sha('small.nbt')} mode {oct(small.stat().st_mode & 0o777)}")
 print("left in the folder:", sorted(p.name for p in h.iterdir()))
 ctl("quit"); time.sleep(5)
-launch(); ctl("command", "tp @s 0.5 151 2.5 180 30"); time.sleep(2)
+launch(); stand()
 cmd("place template demo:house/small 5 151 5"); time.sleep(1)
 print("\n## 6 after a restart\n", ctl("blocks", 5, 151, 5, 7, 151, 5)); ctl("quit")
 print("\n## log lines about structures")

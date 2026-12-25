@@ -23,7 +23,7 @@ jobs:
           sudo apt-get install -y -qq libxkbcommon-x11-dev libwayland-dev libx11-xcb-dev libfontconfig-dev libvulkan-dev libasound2-dev libudev-dev mesa-vulkan-drivers openjdk-25-jdk-headless xvfb mold > /dev/null
       # Only programs built from the source, no game files.
       - id: bins
-        uses: actions/cache@v4
+        uses: actions/cache/restore@v4
         with: {path: bins, key: 'structure-check-ed38beaace62be752f9ccbc0e3aeaf8f5b76b8fc'}
       - if: steps.bins.outputs.cache-hit != 'true'
         working-directory: src
@@ -32,6 +32,9 @@ jobs:
           rustup update stable --no-self-update >/dev/null 2>&1; rustc --version
           CARGO_INCREMENTAL=0 cargo build --locked --profile fast -p horizon-game -p horizon-ctl -p horizon-prepare 2>&1 | tail -5
           mkdir -p ../bins && cp target/fast/{horizon-client,horizon-ctl,horizon-prepare} ../bins/
+      - if: steps.bins.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with: {path: bins, key: 'structure-check-ed38beaace62be752f9ccbc0e3aeaf8f5b76b8fc'}
       - name: Download and prepare the game outside the checkout
         run: |
           export JAVA_HOME=/usr/lib/jvm/java-25-openjdk-amd64
