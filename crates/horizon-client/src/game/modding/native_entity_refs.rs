@@ -1960,6 +1960,19 @@ pub(super) mod tests {
         role: super::super::execution_role::ExecutionRole,
         test: impl FnOnce(&mut super::Game<'_>),
     ) {
+        let mut test = Some(test);
+        with_loaded_game(root, role, &mut |game| {
+            (test.take().expect("the fixture runs its test once"))(game);
+        });
+    }
+
+    /// [`with_game_role`]'s body, compiled once: thousands of tests use the fixture, and a generic
+    /// one is compiled again for each of their closures.
+    fn with_loaded_game(
+        root: std::path::PathBuf,
+        role: super::super::execution_role::ExecutionRole,
+        test: &mut dyn FnMut(&mut super::Game<'_>),
+    ) {
         use super::super::{Audio, Game, Options, Progress, Settings, load_resources};
         use mod_api::Authority;
 

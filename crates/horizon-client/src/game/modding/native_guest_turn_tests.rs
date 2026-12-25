@@ -23,57 +23,63 @@ pub(in crate::game) fn with_guests_at(
     test: impl FnOnce(&mut super::Game<'_>),
 ) {
     super::native_entity_refs::tests::with_game_at(root, |game| {
-        let settings = LanSettings {
-            port: 0,
-            guest_commands: false,
-            force_game_mode: false,
-        };
-        let net = NetConfig {
-            listen: false,
-            announce: false,
-            lod_distance: 0,
-            ..NetConfig::lan(0, String::new(), 2)
-        };
-        let config = HubConfig {
-            default_game_mode: 0,
-            guest_commands: false,
-            force_game_mode: false,
-            hardcore: false,
-            view_distance: 2,
-            simulation_distance: 2,
-            dimension: game.dim.id().to_owned(),
-            allow_flight: true,
-            seed: 0,
-            max_players: 2,
-            integrated: true,
-            levels: game.level_shapes,
-            level_seeds: game.levels.runtime.seeds(),
-        };
-        game.lan_host(settings, net, config).unwrap();
-        for id in [12, 13] {
-            let (tx, _rx) = std::sync::mpsc::channel();
-            let mut guest = Guest::new(
-                Joined {
-                    conn: id,
-                    uuid: u128::from(id),
-                    name: format!("guest{id}"),
-                    properties: Vec::new(),
-                    info: ClientInformation::new(8),
-                    brand: String::new(),
-                    sender: PlayerSender::new(tx, Arc::new(AtomicUsize::new(0))),
-                    latency: Arc::new(AtomicI32::new(0)),
-                    address: "127.0.0.1:1".parse().unwrap(),
-                    expected: false,
-                },
-                id as i32,
-                [3.0, 64.0, 5.0],
-                10,
-            );
-            guest.placed = true;
-            game.lan.as_mut().unwrap().hub.guests.push(guest);
-        }
+        add_guests(game);
         test(game);
     });
+}
+
+/// Hosts `game` with two placed guests, 12 and 13. Apart from [`with_guests_at`], which is
+/// compiled again for each test's closure.
+fn add_guests(game: &mut super::Game<'_>) {
+    let settings = LanSettings {
+        port: 0,
+        guest_commands: false,
+        force_game_mode: false,
+    };
+    let net = NetConfig {
+        listen: false,
+        announce: false,
+        lod_distance: 0,
+        ..NetConfig::lan(0, String::new(), 2)
+    };
+    let config = HubConfig {
+        default_game_mode: 0,
+        guest_commands: false,
+        force_game_mode: false,
+        hardcore: false,
+        view_distance: 2,
+        simulation_distance: 2,
+        dimension: game.dim.id().to_owned(),
+        allow_flight: true,
+        seed: 0,
+        max_players: 2,
+        integrated: true,
+        levels: game.level_shapes,
+        level_seeds: game.levels.runtime.seeds(),
+    };
+    game.lan_host(settings, net, config).unwrap();
+    for id in [12, 13] {
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let mut guest = Guest::new(
+            Joined {
+                conn: id,
+                uuid: u128::from(id),
+                name: format!("guest{id}"),
+                properties: Vec::new(),
+                info: ClientInformation::new(8),
+                brand: String::new(),
+                sender: PlayerSender::new(tx, Arc::new(AtomicUsize::new(0))),
+                latency: Arc::new(AtomicI32::new(0)),
+                address: "127.0.0.1:1".parse().unwrap(),
+                expected: false,
+            },
+            id as i32,
+            [3.0, 64.0, 5.0],
+            10,
+        );
+        guest.placed = true;
+        game.lan.as_mut().unwrap().hub.guests.push(guest);
+    }
 }
 
 #[test]

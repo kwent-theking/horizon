@@ -4,6 +4,16 @@ pub use mod_vocab::testing::*;
 /// Run with these mods and their controller and pose registrations on this thread.
 /// Nested scopes and unwinding restore the preceding immutable lookup tables and Parts snapshot.
 pub fn with_mods<R>(mods: crate::Mods, f: impl FnOnce() -> R) -> R {
+    let mut f = Some(f);
+    let mut result = None;
+    run_with_mods(mods, &mut || {
+        result = f.take().map(|f| f());
+    });
+    result.expect("with_mods runs its closure once")
+}
+
+/// [`with_mods`]' body, compiled once rather than for each test's closure.
+fn run_with_mods(mods: crate::Mods, f: &mut dyn FnMut()) {
     crate::__private::initialize().expect("test registration requires the mod API runtime");
     let (controllers, poses) = crate::parts::registered_controllers(&mods);
     mod_vocab::testing::with_parts_scope(|| {

@@ -151,6 +151,11 @@ debug = 0
 [profile.test.package.horizon-client-render]
 debug = "line-tables-only"
 
+# The largest crate here: LLVM starts on smaller modules sooner and holds fewer of them at once.
+# On 4 cores (Rust 1.97) its unit tests built in 161 s with 256 units and 170 s with the default 16.
+[profile.test.package.horizon-client]
+codegen-units = 256
+
 # The 512 MiB jar-boundary test still hashes every byte; run the hash kernel optimized.
 # Likewise, the API generator repeatedly parses the game's sources with syn.
 # These dependencies stay cached in CI, unlike workspace test binaries.
