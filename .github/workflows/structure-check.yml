@@ -5,7 +5,7 @@ on:
 permissions:
   contents: read
 env:
-  SHA: ed38beaace62be752f9ccbc0e3aeaf8f5b76b8fc
+  SHA: 74e93fee9c8e1837e88a4d397126922ad7b1fcf7
   CARGO_TERM_COLOR: never
 jobs:
   game:
@@ -16,7 +16,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with: {path: scripts, persist-credentials: false}
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-        with: {ref: 'ed38beaace62be752f9ccbc0e3aeaf8f5b76b8fc', path: src, persist-credentials: false}
+        with: {ref: '74e93fee9c8e1837e88a4d397126922ad7b1fcf7', path: src, persist-credentials: false}
       - name: Packages
         run: |
           sudo apt-get update -qq
@@ -24,7 +24,7 @@ jobs:
       # Only programs built from the source, no game files.
       - id: bins
         uses: actions/cache/restore@v4
-        with: {path: bins, key: 'structure-check-ed38beaace62be752f9ccbc0e3aeaf8f5b76b8fc'}
+        with: {path: bins, key: 'structure-check-74e93fee9c8e1837e88a4d397126922ad7b1fcf7'}
       - if: steps.bins.outputs.cache-hit != 'true'
         working-directory: src
         run: |
@@ -34,7 +34,7 @@ jobs:
           mkdir -p ../bins && cp target/fast/{horizon-client,horizon-ctl,horizon-prepare} ../bins/
       - if: steps.bins.outputs.cache-hit != 'true'
         uses: actions/cache/save@v4
-        with: {path: bins, key: 'structure-check-ed38beaace62be752f9ccbc0e3aeaf8f5b76b8fc'}
+        with: {path: bins, key: 'structure-check-74e93fee9c8e1837e88a4d397126922ad7b1fcf7'}
       - name: Download and prepare the game outside the checkout
         run: |
           export JAVA_HOME=/usr/lib/jvm/java-25-openjdk-amd64
